@@ -21,7 +21,7 @@ lens_config:
 job_registry_config:
   reconcile_interval_sec: 5                     # VM gate: multiple scans within the bounded drain window
   job_db_path: /var/JobLens/job.db              # LevelDB 数据库目录 (作业持久化)
-  auto_discovery_types: [condor]          # 本集成预设显式启用自动发现/采集
+  auto_discovery_types: [condor, slurm]          # 本集成预设显式启用自动发现/采集
 
 # ============================================================
 # HTCondor 作业监视器 (C3 陷阱: auto_add_condorjob=true 时必填)
