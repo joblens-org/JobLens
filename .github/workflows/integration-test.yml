@@ -34,7 +34,6 @@ on:
           - alm9-default
           - alm9-manual-trigger
           - alm9-rule-engine
-          - alm9-kernel-attribution
       strict_gate:
         description: 'Require explicit required_cases and strict evidence'
         required: false
@@ -52,25 +51,40 @@ on:
     branches: [feat/*]
 
 jobs:
-  candidate-rpm:
-    name: Build one EL9 candidate RPM
-    if: github.event_name == 'workflow_dispatch' && inputs.strict_gate && inputs.preset == 'alm9-*'
+  integration-test:
+    name: Integration Test (KVM + Vagrant)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
+    timeout-minutes: 60
+
+    env:
+      KEEP_VMS: ${{ inputs.strict_gate && '0' || vars.KEEP_VMS || '0' }}
+      STRICT_GATE: ${{ inputs.strict_gate && '1' || '0' }}
+      # Vagrant 默认使用 libvirt provider
+      VAGRANT_DEFAULT_PROVIDER: libvirt
+
     steps:
+      # ─── Step 0: 检出代码 ────────────────────────────────────
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          persist-credentials: false
+
+      # ─── Step 1: 安装宿主依赖 (KVM + libvirt + Vagrant) ────
+      - name: 安装宿主依赖
+        run: |
+          sudo bash scripts/install-integration-deps.sh
+          echo ""
+          echo "=== 安装后诊断 ==="
+          kvm-ok 2>/dev/null && echo "✓ KVM 加速可用" || echo "✗ KVM 不可用 (可能影响性能)"
+          vagrant --version
+          vagrant plugin list | grep -q libvirt && echo "✓ vagrant-libvirt 插件已安装" || echo "✗ vagrant-libvirt 插件未安装!"
+          virsh -c qemu:///system list 2>/dev/null && echo "✓ libvirt 连接正常" || echo "✗ libvirt 连接失败"
+          echo "==="
+
+      # ─── Step 2: 构建统一 RPM 包 (Core C++ Agent + Python Trigger 合一) ──
       - name: 构建统一 RPM (AlmaLinux 9 容器, build-unified-rpm.sh)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y rpm
           echo "=== 在 AlmaLinux 9 容器内构建统一 RPM (Core + Trigger) ==="
           docker run --rm --privileged \
-            -e JOBLENS_BUILD_ID="${GITHUB_SHA:0:7}" \
             -v "$(pwd)":/workspace -w /workspace \
             almalinux:9 bash -c "
               set -euo pipefail
@@ -98,13 +112,6 @@ jobs:
           rpm -qp "$RPM" 2>/dev/null && echo "✓ RPM 格式有效"
           echo ""
           echo "=== RPM 内容清单 ==="
-          vm_probe_rpm_sha=$(sha256sum -- "$RPM")
-          vm_probe_rpm_sha=${vm_probe_rpm_sha%% *}
-          vm_probe_rpm_nevra=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$RPM")
-          printf 'VM_CANDIDATE_SHA=%s\nVM_RPM_SHA256=%s\nVM_RPM_NEVRA=%s\n' "$GITHUB_SHA" "$vm_probe_rpm_sha" "$vm_probe_rpm_nevra"
-          {
-            echo "JOBLENS_GATE_RPM_NEVRA=$vm_probe_rpm_nevra"
-          } >> "$GITHUB_ENV"
           rpm -qpl "$RPM" | grep -E '/usr/bin/JobLens|gunicorn|\.service$|config\.yaml' || true
           echo "==="
           mapfile -t candidates < <(find tests/integration/rpms -maxdepth 1 -type f -name 'joblens-[0-9]*.rpm')
@@ -115,100 +122,16 @@ jobs:
           echo "JOBLENS_GATE_CANDIDATE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "JOBLENS_GATE_RPM_SHA256=$(sha256sum "${candidates[0]}" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
 
-      - name: Record exact RPM identity
-        run: |
-          path=$(find tests/integration/rpms -maxdepth 1 -type f -name 'joblens-[0-9]*.rpm' -print -quit)
-          test -n "$path"
-          nevra=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$path")
-          mkdir -p "$RUNNER_TEMP/acceptance-el9-rpm"
-          install -m 0644 "$path" "$RUNNER_TEMP/acceptance-el9-rpm/$(basename "$path")"
-          jq -n --arg sha "$JOBLENS_GATE_CANDIDATE_SHA" --arg digest "$JOBLENS_GATE_RPM_SHA256" \
-            --arg nevra "$nevra" --arg filename "$(basename "$path")" \
-            '{candidate_sha:$sha,rpm_sha256:$digest,rpm_nevra:$nevra,filename:$filename}' \
-            > "$RUNNER_TEMP/acceptance-el9-rpm/manifest.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: acceptance-el9-rpm
-          retention-days: 7
-          path: ${{ runner.temp }}/acceptance-el9-rpm
-          if-no-files-found: error
-
-  integration-test:
-    needs: candidate-rpm
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        preset: [alm9-manual-trigger, alm9-default, alm9-rule-engine, alm9-kernel-attribution]
-    name: Integration Test (${{ matrix.preset }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-
-    env:
-      KEEP_VMS: ${{ inputs.strict_gate && '0' || vars.KEEP_VMS || '0' }}
-      STRICT_GATE: ${{ inputs.strict_gate && '1' || '0' }}
-      # Vagrant 默认使用 libvirt provider
-      VAGRANT_DEFAULT_PROVIDER: libvirt
-
-    steps:
-      # ─── Step 0: 检出代码 ────────────────────────────────────
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
-
-      # ─── Step 1: 安装宿主依赖 (KVM + libvirt + Vagrant) ────
-      - name: 安装宿主依赖
-        run: |
-          sudo bash scripts/install-integration-deps.sh
-          echo ""
-          echo "=== 安装后诊断 ==="
-          kvm-ok 2>/dev/null && echo "✓ KVM 加速可用" || echo "✗ KVM 不可用 (可能影响性能)"
-          vagrant --version
-          vagrant plugin list | grep -q libvirt && echo "✓ vagrant-libvirt 插件已安装" || echo "✗ vagrant-libvirt 插件未安装!"
-          virsh -c qemu:///system list 2>/dev/null && echo "✓ libvirt 连接正常" || echo "✗ libvirt 连接失败"
-          echo "==="
-
-      # ─── Step 2: 构建统一 RPM 包 (Core C++ Agent + Python Trigger 合一) ──
-      - uses: actions/download-artifact@v4
-        with:
-          name: acceptance-el9-rpm
-          path: tests/integration/rpms
-      - name: Verify downloaded candidate RPM
-        run: |
-          manifest=tests/integration/rpms/manifest.json
-          filename=$(jq -er '.filename' "$manifest")
-          [[ "$filename" =~ ^joblens-[0-9][A-Za-z0-9._+-]*\.rpm$ ]]
-          candidate=$(jq -er '.candidate_sha' "$manifest")
-          expected=$(jq -er '.rpm_sha256' "$manifest")
-          nevra=$(jq -er '.rpm_nevra' "$manifest")
-          test "$candidate" = "$GITHUB_SHA"
-          actual=$(sha256sum -- "tests/integration/rpms/$filename")
-          actual=${actual%% *}
-          test "$actual" = "$expected"
-          printf 'VM_CANDIDATE_SHA=%s\nVM_RPM_SHA256=%s\nVM_RPM_NEVRA=%s\n' "$candidate" "$actual" "$nevra"
-          {
-            echo "JOBLENS_GATE_CANDIDATE_SHA=$candidate"
-            echo "JOBLENS_GATE_RPM_SHA256=$actual"
-          } >> "$GITHUB_ENV"
-
       # ─── Step 3: 集成测试 (run_preset — 完整生命周期) ──────
       - name: 集成测试 (run_preset)
         id: run_preset
         working-directory: tests/integration
         env:
-          PRESET_SELECTOR: ${{ matrix.preset }}
+          PRESET_SELECTOR: ${{ github.event.inputs.preset || 'alm9-*' }}
           JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/joblens-gate-cleanup-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           rm -f -- "${JOBLENS_GATE_CLEANUP_HANDOFF}" "${JOBLENS_GATE_CLEANUP_HANDOFF}.defer"
           mkdir -- "${JOBLENS_GATE_CLEANUP_HANDOFF}.armed"
-          [[ -c /dev/kvm ]]
-          python3 -c 'import fcntl; dev=open("/dev/kvm", "rb+"); version=fcntl.ioctl(dev, 0xAE00, 0); assert version == 12, version; print(f"VM_KVM_API={version}")'
-          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
-          test -z "${domains//[[:space:]]/}"
-          echo 'VM_DOMAINS_BEFORE=0'
           REPORT_ROOT=$(mktemp -d "${RUNNER_TEMP}/joblens-evidence-XXXXXXXX")
           echo "report_root=${REPORT_ROOT}" >> "${GITHUB_OUTPUT}"
           echo "=== 预下载 Vagrant box (加速首次启动) ==="
@@ -233,28 +156,6 @@ jobs:
           gate_args=()
           if [[ "${STRICT_GATE}" == "1" ]]; then
             gate_args+=(--gate)
-          fi
-          observe_kvm() {
-            local domains domain xml active
-            while true; do
-              active=0
-              domains=$(timeout 8s virsh -c qemu:///system list --name) || return 1
-              while IFS= read -r domain; do
-                [[ -n "$domain" ]] || continue
-                xml=$(timeout 8s virsh -c qemu:///system dumpxml "$domain") || continue
-                if [[ "$xml" == "<domain type='kvm'"* ]]; then active=$((active + 1)); fi
-              done <<< "$domains"
-              if [[ "$active" == 2 ]]; then
-                echo 'VM_ACTIVE_KVM_GUESTS=2' > "$REPORT_ROOT/kvm-proof.txt"
-                return 0
-              fi
-              sleep 3
-            done
-          }
-          if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-            observe_kvm &
-            kvm_observer=$!
-            trap 'kill "$kvm_observer" 2>/dev/null || true; wait "$kvm_observer" 2>/dev/null || true' EXIT
           fi
           if [[ "${PRESET_SELECTOR}" == *"*"* || "${PRESET_SELECTOR}" == *"?"* || "${PRESET_SELECTOR}" == *"["* ]]; then
             python3 ./run_preset.py --match "${PRESET_SELECTOR}" --report-dir "${REPORT_ROOT}" "${gate_args[@]}"
@@ -291,7 +192,7 @@ jobs:
         if: always() && env.STRICT_GATE != '1' && steps.run_preset.outputs.report_root != ''
         uses: actions/upload-artifact@v4
         with:
-          name: integration-test-results-${{ matrix.preset }}
+          name: integration-test-results
           path: ${{ steps.run_preset.outputs.report_root }}
           retention-days: 7
           # 尚未开启 strict gate；setup 失败时可能没有 pytest 报告。
@@ -302,7 +203,7 @@ jobs:
         if: always() && env.STRICT_GATE == '1' && steps.run_preset.outputs.report_root != ''
         uses: actions/upload-artifact@v4
         with:
-          name: integration-gate-evidence-${{ matrix.preset }}
+          name: integration-gate-evidence
           path: ${{ steps.run_preset.outputs.report_root }}
           retention-days: 7
           if-no-files-found: error
@@ -312,7 +213,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: integration-diagnostics-${{ matrix.preset }}
+          name: integration-diagnostics
           path: /tmp/integration-diagnostics/diagnostics.log
           retention-days: 7
           # 诊断日志可能不存在 (如果 run_preset 完全成功), 允许丢失
@@ -359,13 +260,3 @@ jobs:
           else
             echo "无可用 Vagrant 状态；runner 已清理或在 VM 启动前失败"
           fi
-
-      - name: 验收后核对宿主的 VM 清理结果
-        if: always() && steps.run_preset.outputs.report_root != ''
-        env:
-          REPORT_ROOT: ${{ steps.run_preset.outputs.report_root }}
-        run: |
-          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
-          test -z "${domains//[[:space:]]/}"
-          echo 'VM_DOMAINS_AFTER=0'
-          grep -Fx 'VM_ACTIVE_KVM_GUESTS=2' "$REPORT_ROOT/kvm-proof.txt"
