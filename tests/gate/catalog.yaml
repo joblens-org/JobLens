@@ -6,6 +6,19 @@ risk_paths:
 checks:
   - {id: python.trigger, kind: pytest, layer: [function, module], target: trigger/tests, when: [always]}
   - {id: core.registry, kind: core_runner, layer: [function, module], target: tests/integration/run_registry_tests.sh, suite: all, when: [always]}
+  - {id: core.collection-rpc, kind: core_runner, layer: [module], target: tests/integration/run_collection_rpc_test.sh, when: [always]}
+  - {id: core.watcher-scan, kind: core_runner, layer: [module], target: tests/integration/run_watcher_scan_test.sh, when: [always]}
+  - {id: core.execution, kind: core_runner, layer: [function, module], target: tests/integration/run_execution_tests.sh, suite: all, when: [always]}
+  - {id: core.scheduler, kind: core_runner, layer: [function, module], target: tests/integration/run_scheduler_tests.sh, when: [always]}
+  - {id: core.output, kind: core_runner, layer: [function, module], target: tests/integration/run_output_tests.sh, when: [always]}
+  - {id: core.writer-hot-path, kind: core_runner, layer: [function, module], target: tests/integration/run_writer_hot_path_tests.sh, when: [always]}
+  - {id: core.writer-retry, kind: core_runner, layer: [function, module], target: tests/integration/run_writer_retry_test.sh, when: [always]}
+  - {id: core.rule-sandbox, kind: core_runner, layer: [function, module], target: tests/integration/run_rule_engine_sandbox_test.sh, when: [always]}
+  - {id: core.group-fields, kind: core_runner, layer: [function, module], target: tests/integration/run_group_fields_test.sh, when: [always]}
+  - {id: core.cpumem, kind: core_runner, layer: [function, module], target: tests/integration/run_cpumem_test.sh, when: [always]}
+  - {id: core.net-usage, kind: core_runner, layer: [function, module], target: tests/integration/run_net_usage_test.sh, when: [always]}
+  - {id: core.new-io-cache, kind: core_runner, layer: [function, module], target: tests/integration/run_new_io_cache_test.sh, when: [always]}
+  - {id: core.power-cache, kind: core_runner, layer: [function, module], target: tests/integration/run_power_cache_test.sh, when: [always]}
   - {id: vm.manual, kind: vm_preset, layer: [vm], target: alm9-manual-trigger, when: [always]}
   - {id: vm.auto, kind: vm_preset, layer: [vm], target: alm9-default, when: [always]}
   - {id: vm.rules, kind: vm_preset, layer: [vm], target: alm9-rule-engine, when: [rules]}

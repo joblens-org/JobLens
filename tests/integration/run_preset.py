@@ -418,24 +418,8 @@ def cleanup_runtime_state(reason: str) -> None:
         print("  ℹ VM 不在运行状态，跳过运行时清理", flush=True)
         return
 
-    _print_vm_section(
-        "controller",
-        "清理 HTCondor 队列",
-        "echo '=== before condor_q ==='; condor_q -all 2>&1 || true; "
-        "condor_rm -all 2>&1 || true; sleep 2; "
-        "echo '=== after condor_q ==='; condor_q -all 2>&1 || true",
-        timeout=30,
-    )
-    _print_vm_section(
-        "controller",
-        "清理 Slurm 队列",
-        "echo '=== before squeue ==='; squeue 2>&1 || true; "
-        "sudo scancel -u vagrant 2>&1 || true; "
-        "sudo scancel -u root 2>&1 || true; "
-        "for job_id in $(squeue -h -o '%A' 2>/dev/null | sort -u); do sudo scancel ${job_id} 2>&1 || true; done; "
-        "sleep 2; echo '=== after squeue ==='; squeue 2>&1 || true",
-        timeout=30,
-    )
+    # Each pytest fixture removes its own submitted scheduler IDs; never cancel
+    # unrelated jobs when an operator elected to reuse the VMs.
     _print_vm_section(
         "worker",
         "重置 JobLens 运行时状态",
@@ -1239,6 +1223,38 @@ def resolve_rpm_glob(pattern: str) -> Path:
     return matches[0].resolve()
 
 
+def gate_candidate_rpm(pattern: str, expected_sha256: str) -> Path:
+    """Accept exactly one direct candidate and verify its bytes before any VM work."""
+    rpm_dir = SCRIPT_DIR / "rpms"
+    candidates = sorted(rpm_dir.glob("joblens-[0-9]*.rpm"))
+    selected = list(SCRIPT_DIR.glob(pattern))
+    if (len(candidates) != 1 or len(selected) != 1 or selected[0] != candidates[0] or
+            candidates[0].is_symlink() or not candidates[0].is_file()):
+        raise ValueError("gate requires exactly one candidate RPM directly in rpms/")
+    digest = hashlib.sha256()
+    with candidates[0].open("rb") as package:
+        for chunk in iter(lambda: package.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected_sha256:
+        raise ValueError("candidate RPM SHA256 mismatch")
+    return candidates[0].resolve()
+
+
+def pytest_child_environment() -> dict[str, str]:
+    """Read the guest RPM token without putting it in argv, files, or logs."""
+    command = ("set +x; sudo sed -n "
+               "'s/^JOBLENS_TRIGGER_TOKEN=\\([[:xdigit:]]\\{48\\}\\|[[:xdigit:]]\\{64\\}\\)$/\\1/p' "
+               "/etc/JobLens/secrets.env")
+    result = subprocess.run(["vagrant", "ssh", "worker", "-c", command], cwd=SCRIPT_DIR,
+                            capture_output=True, text=True, timeout=15, check=False)
+    token = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"(?:[0-9a-fA-F]{48}|[0-9a-fA-F]{64})", token):
+        raise ValueError("cannot obtain a unique valid guest Trigger token")
+    child = os.environ.copy()
+    child["JOBLENS_TRIGGER_TOKEN"] = token
+    return child
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # 主编排函数
 # ══════════════════════════════════════════════════════════════════════════
@@ -1431,7 +1447,8 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
     rpms_dir = SCRIPT_DIR / "rpms"
     rpms_dir.mkdir(exist_ok=True)
 
-    unified_rpm = resolve_rpm_glob(os.environ["UNIFIED_RPM_PATTERN"])
+    unified_rpm = (gate_candidate_rpm(os.environ["UNIFIED_RPM_PATTERN"], state["rpm_sha256"])
+                   if state["gate"] else resolve_rpm_glob(os.environ["UNIFIED_RPM_PATTERN"]))
 
     if unified_rpm.parent.resolve() != rpms_dir.resolve():
         subprocess.run(["cp", str(unified_rpm), str(rpms_dir / unified_rpm.name)], check=True)
@@ -1463,11 +1480,12 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
     # ── 5f: JobLens 部署 ──
     print("--- 5f: JobLens 部署 ---")
     try:
+        gate_args = f" --expected-sha256={state['rpm_sha256']}" if state["gate"] else ""
         _redacted_ssh("worker",
-                    f"sudo bash /vagrant/provisioning/joblens/deploy.sh"
-                    f" --rpm-path=/vagrant/rpms/{unified_rpm.name}"
-                    f" --core-config=/vagrant/.runtime/joblens_core.yaml"
-                    f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml")
+                     f"sudo bash /vagrant/provisioning/joblens/deploy.sh"
+                     f" --rpm-path=/vagrant/rpms/{unified_rpm.name}"
+                     f" --core-config=/vagrant/.runtime/joblens_core.yaml"
+                     f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml{gate_args}")
     except subprocess.CalledProcessError:
         fatal("joblens/deploy.sh 失败")
     print("✓ JobLens 部署完成")
@@ -1520,7 +1538,7 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
             fatal("hosted execution requires --report-dir")
         try:
             with tempfile.TemporaryDirectory(prefix="joblens-ssh-") as run_dir:
-                child_env = os.environ.copy()
+                child_env = pytest_child_environment()
                 child_env["JOBLENS_TEST_SSH_CONFIG"] = str(_write_ssh_config(Path(run_dir)))
                 raw_log = Path(run_dir) / "pytest.log"
                 raw_junit = Path(run_dir) / "junit.xml"
@@ -1566,7 +1584,7 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
     assert report_path is not None
     with tempfile.TemporaryDirectory(prefix="joblens-gate-") as run_dir:
         ssh_path = _write_ssh_config(Path(run_dir))
-        child_env = os.environ.copy()
+        child_env = pytest_child_environment()
         child_env["JOBLENS_TEST_SSH_CONFIG"] = str(ssh_path)
         # Ignore external pytest configuration capable of deselecting or changing tests.
         child_env.pop("PYTEST_ADDOPTS", None)
@@ -1806,6 +1824,12 @@ def verify_selected_reports(selector: str, report_root: Path, gate: bool) -> Non
                 result = json.loads((directory / "verdict.json").read_text(encoding="utf-8"))
                 if result.get("result") != "PASS":
                     raise ValueError("gate verdict not passing")
+                candidate = os.environ.get("JOBLENS_GATE_CANDIDATE_SHA", "").lower()
+                digest = os.environ.get("JOBLENS_GATE_RPM_SHA256", "").lower()
+                if (not re.fullmatch(r"[0-9a-f]{40}", candidate) or
+                        not re.fullmatch(r"[0-9a-f]{64}", digest) or
+                        result.get("candidate_sha") != candidate or result.get("rpm_sha256") != digest):
+                    raise ValueError("gate report provenance does not match this candidate")
                 from gate_evidence import require_passing_cases
                 require_passing_cases(directory / "junit.xml", result.get("required_cases"))
             else:
@@ -1882,10 +1906,9 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
             for env_name, field, length in (("JOBLENS_GATE_CANDIDATE_SHA", "candidate_sha", 40),
                                              ("JOBLENS_GATE_RPM_SHA256", "rpm_sha256", 64)):
                 value = os.environ.get(env_name, "")
-                if value:
-                    if not re.fullmatch(rf"[0-9a-fA-F]{{{length}}}", value):
-                        raise ValueError(f"invalid {env_name}")
-                    state[field] = value.lower()
+                if not re.fullmatch(rf"[0-9a-fA-F]{{{length}}}", value):
+                    raise ValueError(f"missing or invalid {env_name}")
+                state[field] = value.lower()
             if os.environ.get("DRY_RUN", "0") == "1":
                 state["stage"] = "dry_run"
                 raise ValueError("DRY_RUN cannot produce gate evidence")
@@ -1907,6 +1930,7 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                 path = SCRIPT_DIR / node.split("::", 1)[0]
                 if not path.is_file() or not path.resolve().is_relative_to((SCRIPT_DIR / "test_cases").resolve()):
                     raise ValueError(f"required test file missing or outside test_cases: {node}")
+            gate_candidate_rpm(data.get("joblens", {}).get("rpm_path", ""), state["rpm_sha256"])
             private_state = Path(tempfile.mkdtemp(prefix="joblens-vagrant-"))
             state["private_state"] = private_state
             os.environ["VAGRANT_DOTFILE_PATH"] = str(private_state)

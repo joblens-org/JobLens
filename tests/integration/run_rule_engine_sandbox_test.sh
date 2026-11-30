@@ -6,6 +6,7 @@
 #   bash tests/integration/run_rule_engine_sandbox_test.sh [build-dir]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
@@ -42,4 +43,4 @@ ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_d
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/test.o\"}
 command=${command/ -o JobLens / -o \"$work\/test\" }
 (cd "$build"; bash -c "$command")
-timeout 60 "$work/test"
+gate_run_test 60 "$work/test"

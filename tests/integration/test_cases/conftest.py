@@ -12,11 +12,8 @@ from typing import Generator, Optional
 
 import pytest
 
-try:
-    utils = importlib.import_module("test_cases.utils")
-except ModuleNotFoundError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    utils = importlib.import_module("utils")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+utils = importlib.import_module("utils")
 
 CONTROLLER_HOST = utils.CONTROLLER_HOST
 FILEWRITER_OUTPUT_PATHS = utils.build_filewriter_paths
@@ -180,44 +177,39 @@ def joblens_api(request: pytest.FixtureRequest) -> JobLensAPI:
 # ── 内部清理辅助函数 ──────────────────────────────────────────────────
 
 def _cleanup_condor(controller: RemoteClient) -> None:
-    try:
-        submit_user = os.environ.get("JOBLENS_TEST_CONDOR_USER", "").strip()
-
-        def as_user(command: str) -> str:
-            if not submit_user:
-                return command
-            return f"su - {shlex.quote(submit_user)} -c {shlex.quote(command)}"
-
-        controller.run(as_user("condor_rm -all 2>/dev/null || true"), hide=True, warn=True)
-        # 单 slot 环境：等作业真正离队，避免下一个测试的作业排队到超时。
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            result = controller.run(
-                as_user("condor_q -allusers -af ClusterId 2>/dev/null"),
-                hide=True, warn=True,
-            )
-            if not (result.stdout or "").strip():
-                break
-            time.sleep(1)
-        time.sleep(2)
-    except Exception as e:
-        print(f"[cleanup] condor cleanup failed: {type(e).__name__}: {e}",
-              file=sys.stderr, flush=True)
+    for job in list(utils.OWNED_CONDOR_JOBS):
+        assert re.fullmatch(r"[1-9]\d*(?:\.\d+)?", job)
+        result = controller.run(utils._scheduler_user(f"condor_rm {job}"), hide=True, warn=True, timeout=10)
+        if not result.ok:
+            query = controller.run(f"condor_q {job} -autoformat ClusterId", hide=True, timeout=10)
+            assert not query.stdout.strip(), f"failed to remove Condor job {job}"
+        utils.OWNED_CONDOR_JOBS.remove(job)
 
 
 def _cleanup_slurm(controller: RemoteClient) -> None:
-    try:
-        controller.run(
-            "sudo scancel -u vagrant 2>/dev/null || true; "
-            "sudo scancel -u root 2>/dev/null || true; "
-            "for job_id in $(squeue -h -o '%A' 2>/dev/null | sort -u); "
-            "do sudo scancel ${job_id} 2>/dev/null || true; done; "
-            "sleep 2",
-            hide=True,
-            warn=True,
-        )
-    except Exception:
-        pass
+    for job in list(utils.OWNED_SLURM_JOBS):
+        assert job.isdecimal() and int(job) > 0
+        result = controller.run(f"scancel {job}", hide=True, warn=True, timeout=10)
+        if not result.ok:
+            query = controller.run(f"squeue -h -j {job}", hide=True, timeout=10)
+            assert not query.stdout.strip(), f"failed to cancel Slurm job {job}"
+        utils.OWNED_SLURM_JOBS.remove(job)
+
+
+@pytest.fixture
+def gate_workloads(controller: RemoteClient, worker: RemoteClient):
+    """Track and clean only the scheduler jobs created by this test."""
+    paths = []
+    def submit(scheduler: str, duration: int = 100):
+        with utils.phase_deadline(f"{scheduler} submit/RUNNING/PID pairing", 120):
+            workload = utils.start_gate_workload(controller, worker, scheduler, duration)
+        paths.append(workload.evidence_path)
+        return workload
+    yield submit
+    _cleanup_condor(controller)
+    _cleanup_slurm(controller)
+    for path in paths:
+        worker.run(f"rm -f {shlex.quote(path)} {shlex.quote(path + '.tmp')}", hide=True, timeout=10)
 
 
 def _wait_ebpf_ready(worker: RemoteClient, timeout: float = 15.0) -> None:

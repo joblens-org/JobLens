@@ -56,6 +56,7 @@ CORE_CONFIG=""
 TRIGGER_CONFIG=""
 CONFIG_DEST="/etc/JobLens"
 OUTPUT_LOG="/var/log/joblens/output.log"
+EXPECTED_SHA256=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -98,6 +99,10 @@ while [[ $# -gt 0 ]]; do
         --output-log)
             OUTPUT_LOG="$2"
             shift 2
+            ;;
+        --expected-sha256=*)
+            EXPECTED_SHA256="${1#*=}"
+            shift
             ;;
         --help|-h)
             usage
@@ -142,7 +147,20 @@ echo "==> STEP 1: 安装统一 RPM 包"
 
 echo "  统一 RPM: ${RPM_PATH}"
 
+if [[ -n "${EXPECTED_SHA256}" ]]; then
+    [[ "${EXPECTED_SHA256}" =~ ^[[:xdigit:]]{64}$ ]] || fatal "无效的候选 RPM SHA256"
+    actual_sha256=$(sha256sum "${RPM_PATH}")
+    [[ "${actual_sha256%% *}" == "${EXPECTED_SHA256,,}" ]] || fatal "候选 RPM SHA256 不匹配"
+    CANDIDATE_NEVRA=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "${RPM_PATH}")
+    CANDIDATE_NAME=$(rpm -qp --qf '%{NAME}' "${RPM_PATH}")
+    [[ -n "${CANDIDATE_NEVRA}" && "${CANDIDATE_NAME}" == "joblens" ]] || fatal "候选 RPM 身份无效"
+fi
 dnf install -y "${RPM_PATH}"
+if [[ -n "${EXPECTED_SHA256}" ]]; then
+    INSTALLED_NEVRA=$(rpm -q --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "${CANDIDATE_NAME}")
+    [[ "${INSTALLED_NEVRA}" == "${CANDIDATE_NEVRA}" ]] || fatal "安装后的 RPM NEVRA 不匹配候选"
+    echo "  已验证候选 RPM NEVRA: ${CANDIDATE_NEVRA}"
+fi
 
 echo "  PASS: RPM 安装完成"
 

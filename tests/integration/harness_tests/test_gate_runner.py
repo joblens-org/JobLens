@@ -1,5 +1,6 @@
 """Run the real orchestration with VM boundaries replaced by offline doubles."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -42,16 +43,22 @@ def gate_setup(tmp_path, monkeypatch):
         'import pytest\n@pytest.mark.parametrize("scheduler", ["condor", "slurm"])\n'
         'def test_work(scheduler):\n    assert scheduler in ("condor", "slurm")\n'
     )
-    for name in ("core.yaml", "trigger.yaml", "joblens.rpm"):
+    for name in ("core.yaml", "trigger.yaml"):
         (tmp_path / name).write_text("fixture")
+    (tmp_path / "rpms").mkdir()
+    rpm = tmp_path / "rpms/joblens-1.0-1.x86_64.rpm"
+    rpm.write_text("fixture")
+    digest = hashlib.sha256(rpm.read_bytes()).hexdigest()
+    monkeypatch.setenv("JOBLENS_GATE_CANDIDATE_SHA", "a" * 40)
+    monkeypatch.setenv("JOBLENS_GATE_RPM_SHA256", digest)
     preset = tmp_path / "fixture.yaml"
-    preset.write_text(yaml.safe_dump({"name": "fixture", "tests": {"required_cases": [CASE],
+    preset.write_text(yaml.safe_dump({"name": "fixture", "joblens": {"rpm_path": "rpms/joblens-[0-9]*.rpm"}, "tests": {"required_cases": [CASE],
                          "pytest_args": "--collect-only", "pytest_files": ["unused"]}}))
     env = {
         "NODES_JSON_COMMON": "[]", "NODES_JSON_SLURM": "[]",
         "CONTROLLER_IP": "127.0.0.1", "WORKER_IP": "127.0.0.1", "CONDOR_REPO_URL": "",
         "HTCONDOR_ENABLED": "false", "SLURM_ENABLED": "false", "JOBLENS_NODES": "controller,worker",
-        "UNIFIED_RPM_PATTERN": "joblens.rpm", "CORE_CONFIG_PATH": str(tmp_path / "core.yaml"),
+        "UNIFIED_RPM_PATTERN": "rpms/joblens-[0-9]*.rpm", "CORE_CONFIG_PATH": str(tmp_path / "core.yaml"),
         "TRIGGER_CONFIG_PATH": str(tmp_path / "trigger.yaml"), "PYTEST_FILES": "unused",
         "PYTEST_ARGS": "--collect-only", "PYTHONPATH": str(INTEGRATION),
         "CONTROLLER_BOX": "fake/box", "CONTROLLER_CPUS": "2", "CONTROLLER_MEMORY": "2048", "CONTROLLER_DISK": "20",
@@ -69,8 +76,9 @@ def gate_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(run_preset, "prepare_environment", lambda path: {})
     monkeypatch.setattr(run_preset, "generate_vagrantfile", lambda: None)
     monkeypatch.setattr(run_preset, "vagrant_ssh", lambda *a, **kw: None)
-    monkeypatch.setattr(run_preset, "resolve_rpm_glob", lambda pattern: tmp_path / "joblens.rpm")
+    monkeypatch.setattr(run_preset, "resolve_rpm_glob", lambda pattern: rpm)
     monkeypatch.setattr(run_preset, "run_demo_preflight", lambda: True)
+    monkeypatch.setattr(run_preset, "pytest_child_environment", lambda: dict(os.environ))
     monkeypatch.setattr(run_preset, "_diagnose_scheduler", lambda *args: None)
     commands = []
 
@@ -108,7 +116,8 @@ def test_real_pytest_gate_passes_parameter_case_with_no_preset_options(gate_setu
     assert result["result"] == "PASS"
     assert result["required_cases"] == [CASE]
     assert result["case_outcomes"][CASE] == "passed"
-    assert result["candidate_sha"] is None and result["rpm_sha256"] is None
+    assert result["candidate_sha"] == "a" * 40
+    assert result["rpm_sha256"] == hashlib.sha256(b"fixture").hexdigest()
     assert (reports / "fixture/junit.xml").is_file()
     assert "1 passed" in (reports / "fixture/pytest.log").read_text()
     invocation = next(args for args, _, _ in commands if isinstance(args, list) and "pytest" in args)
@@ -240,10 +249,10 @@ def test_keyboard_interrupt_cannot_publish_pass(gate_setup, monkeypatch, stage):
 def test_gate_records_supplied_candidate_and_rpm_digests(gate_setup, monkeypatch):
     _, reports, _ = gate_setup
     monkeypatch.setenv("JOBLENS_GATE_CANDIDATE_SHA", "a" * 40)
-    monkeypatch.setenv("JOBLENS_GATE_RPM_SHA256", "b" * 64)
+    monkeypatch.setenv("JOBLENS_GATE_RPM_SHA256", hashlib.sha256(b"fixture").hexdigest())
     run_preset.run_preset("fixture", gate=True, report_dir=reports)
     assert verdict(reports)["candidate_sha"] == "a" * 40
-    assert verdict(reports)["rpm_sha256"] == "b" * 64
+    assert verdict(reports)["rpm_sha256"] == hashlib.sha256(b"fixture").hexdigest()
 
 
 @pytest.mark.parametrize("name,value", [
@@ -374,7 +383,7 @@ def test_gate_failure_evidence_does_not_persist_supplied_credential(gate_setup, 
         'import os\ndef test_work():\n    print(os.environ["JOBLENS_TRIGGER_TOKEN"])\n'
         '    assert False, os.environ["JOBLENS_TRIGGER_TOKEN"]\n'
     )
-    preset.write_text(yaml.safe_dump({"tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
+    preset.write_text(yaml.safe_dump({"joblens": {"rpm_path": "rpms/joblens-[0-9]*.rpm"}, "tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
     with pytest.raises(SystemExit):
         run_preset.run_preset("fixture", gate=True, report_dir=reports)
     for path in (reports / "fixture").iterdir():
@@ -1132,7 +1141,7 @@ def test_real_strict_marker_override_xpass_makes_verdict_fail(gate_setup):
         'import pytest\n@pytest.mark.xfail(strict=False, reason="known")\n'
         'def test_work():\n    assert True\n'
     )
-    preset.write_text(yaml.safe_dump({"tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
+    preset.write_text(yaml.safe_dump({"joblens": {"rpm_path": "rpms/joblens-[0-9]*.rpm"}, "tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
     with pytest.raises(SystemExit):
         run_preset.run_preset("fixture", gate=True, report_dir=reports)
     result = verdict(reports)
@@ -1338,7 +1347,7 @@ def test_pytest_timeout_reaps_blocking_descendant_before_verdict(gate_setup, mon
         f'    open({str(pidfile)!r}, "w").write(str(p.pid))\n'
         '    time.sleep(30)\n'
     )
-    preset.write_text(yaml.safe_dump({"tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
+    preset.write_text(yaml.safe_dump({"joblens": {"rpm_path": "rpms/joblens-[0-9]*.rpm"}, "tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
     monkeypatch.setattr(run_preset, "PYTEST_TIMEOUT", 1.0, raising=False)
     started = time.monotonic()
     with pytest.raises(SystemExit):
@@ -1368,7 +1377,7 @@ def test_pytest_interruption_stops_descendant_before_cleanup(gate_setup, monkeyp
         f'    open({str(pidfile)!r}, "w").write(str(p.pid))\n'
         '    time.sleep(30)\n'
     )
-    preset.write_text(yaml.safe_dump({"tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
+    preset.write_text(yaml.safe_dump({"joblens": {"rpm_path": "rpms/joblens-[0-9]*.rpm"}, "tests": {"required_cases": ["test_cases/test_sample.py::test_work"]}}))
     finished = threading.Event()
     def interrupt_when_ready():
         if not finished.wait(0.05):

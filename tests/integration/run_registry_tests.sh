@@ -9,6 +9,7 @@
 # implementation tasks add binding and policy suites here.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 suite="all"
 build=""
@@ -84,7 +85,7 @@ link_test() {
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$name.o\"}
     command=${command/ -o JobLens / -o \"$work\/$name\" }
     (cd "$build"; bash -c "$command")
-    timeout 120 "$work/$name" "$work/$name-data"
+    gate_run_test 120 "$work/$name" "$work/$name-data"
 }
 
 run_identity() {

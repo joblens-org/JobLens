@@ -3,6 +3,7 @@
 # 需要先构建成功；SKIP_BUILD=1 可跳过重新构建。
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -100,7 +101,7 @@ run_test() {
     local command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$name.o\"}
     command=${command/ -o JobLens / -o \"$work\/$name\" }
     (cd "$build"; bash -c "$command")
-    timeout 120 "$work/$name" "$config"
+    gate_run_test 120 "$work/$name" "$config"
 }
 
 cat > "$work/wm_lifecycle.yaml" <<EOF

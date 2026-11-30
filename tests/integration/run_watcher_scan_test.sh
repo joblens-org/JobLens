@@ -15,6 +15,7 @@
 # an unavailable event source is reported as an explicit pass note.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 if [[ $# -ge 1 ]]; then
     build=$1
@@ -71,4 +72,4 @@ command=${command/ -o JobLens / -o \"$work\/job_watcher_scan_test\" }
 (cd "$build"; bash -c "$command")
 
 # The test creates its own fixture root below the given prefix and removes it.
-timeout 180 "$work/job_watcher_scan_test" "$work/fixture"
+gate_run_test 180 "$work/job_watcher_scan_test" "$work/fixture"

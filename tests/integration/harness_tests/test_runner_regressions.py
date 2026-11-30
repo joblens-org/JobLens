@@ -34,6 +34,7 @@ def offline_runner(monkeypatch, tmp_path):
     monkeypatch.setattr(run_preset, "validate_preset", lambda path: True)
     monkeypatch.setattr(run_preset, "prepare_environment", lambda path: {})
     monkeypatch.setattr(run_preset, "generate_vagrantfile", lambda: None)
+    monkeypatch.setattr(run_preset, "pytest_child_environment", lambda: dict(__import__("os").environ))
     monkeypatch.setattr(run_preset, "vagrant_ssh", lambda *args, **kwargs: None)
     monkeypatch.setattr(run_preset, "resolve_rpm_glob", lambda pattern: tmp_path / "joblens.rpm")
     commands = []

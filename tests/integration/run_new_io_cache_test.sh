@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -27,8 +28,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 ${CXX:-c++} -std=c++17 -O2 -Wall -Wextra $joblens_test_werror -I"$root/include" \
     "$root/tests/integration/new_io_fd_index_test.cpp" -o "$work/index_test"
-"$work/index_test"
-cmake --build "$build" -j 2
+gate_run_test 30 "$work/index_test"
+if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
 link=""
 while IFS= read -r command; do
     if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
@@ -46,4 +47,10 @@ command=${command/ -o JobLens / $wraps -o \"$work\/test\" }
 (cd "$build"; bash -c "$command")
 clang -g -O2 -target bpf -I"$build/include" -I"$root/include" \
     -c "$root/tests/integration/new_io_cache_maps.bpf.c" -o "$work/maps.bpf.o"
-timeout 30 "$work/test" "$work/maps.bpf.o" "${@:2}"
+args=("${@:2}")
+# Fast gates use the existing map fixture; direct invocations retain their
+# kernel-map default, and explicit arguments always take precedence.
+if [[ ${JOBLENS_GATE_FAST:-0} == 1 && ${#args[@]} == 0 ]]; then
+    args=(--map-fixture)
+fi
+gate_run_test 30 "$work/test" "$work/maps.bpf.o" "${args[@]}"

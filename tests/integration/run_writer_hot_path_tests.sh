@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -41,5 +42,5 @@ for test in writer_buffer_test writer_batch_test; do
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$test.o\"}
     command=${command/ -o JobLens / -o \"$work\/$test\" }
     (cd "$build"; bash -c "$command")
-    timeout 45 "$work/$test" "$root/tests/integration/es_writer_retry_test.yaml"
+    gate_run_test 45 "$work/$test" "$root/tests/integration/es_writer_retry_test.yaml"
 done

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -25,7 +26,7 @@ if [ -n "${JOBLENS_TEST_SANITIZER:-}" ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cmake --build "$build" -j 2
+if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
 link=""
 while IFS= read -r command; do
     if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
@@ -43,4 +44,4 @@ command=${command/ -o JobLens / $wraps -o \"$work\/test\" }
 (cd "$build"; bash -c "$command")
 clang -g -O2 -target bpf -I"$build/include" -I"$root/include" \
     -c "$root/tests/integration/power_cache_maps.bpf.c" -o "$work/maps.bpf.o"
-timeout 30 "$work/test" "$work/maps.bpf.o" "$work/runtime"
+gate_run_test 30 "$work/test" "$work/maps.bpf.o" "$work/runtime"

@@ -4,6 +4,7 @@
 # SKIP_BUILD=1 跳过本 runner 自身的 cmake --build（头文件改动后仍需重建对象）。
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 work=$(mktemp -d)
@@ -27,4 +28,4 @@ c++ -std=c++17 -O0 -g -DSPDLOG_COMPILED_LIB -DYAML_CPP_STATIC_DEFINE -DHAS_STRIN
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$test.o\"}
 command=${command/ -o JobLens / -o \"$work\/$test\" }
 (cd "$build"; bash -c "$command")
-timeout 60 "$work/$test" "$work"
+gate_run_test 60 "$work/$test" "$work"

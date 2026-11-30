@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -25,7 +26,7 @@ if [ -n "${JOBLENS_TEST_SANITIZER:-}" ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cmake --build "$build" -j 2
+if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
 link=""
 while IFS= read -r command; do
     if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
@@ -42,5 +43,5 @@ for test in es_writer_retry_test perf_counter_call_count_test; do
     command=${command/ -o JobLens / -o \"$work\/$test\" }
     if [[ "$test" == es_writer_retry_test ]]; then command=${command/ -o / -Wl,--wrap=curl_easy_perform -o }; fi
     (cd "$build"; bash -c "$command")
-    timeout 45 "$work/$test" "$root/tests/integration/es_writer_retry_test.yaml"
+    gate_run_test 45 "$work/$test" "$root/tests/integration/es_writer_retry_test.yaml"
 done

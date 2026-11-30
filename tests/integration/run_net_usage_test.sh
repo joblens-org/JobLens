@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -25,7 +26,7 @@ if [ -n "${JOBLENS_TEST_SANITIZER:-}" ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cmake --build "$build" -j 2
+if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
 link=""
 while IFS= read -r command; do
     if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
@@ -37,8 +38,12 @@ ${CXX:-c++} -std=c++17 -O0 -g $joblens_test_defines \
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/test.o\"}
 command=${command/ -o JobLens / -Wl,--wrap=stat -Wl,--wrap=send -Wl,--wrap=recv -o \"$work\/test\" }
 (cd "$build"; bash -c "$command")
-timeout 30 strace -f -s 256 -e trace=openat,sendto,write -o "$work/trace" "$work/test"
-python3 - "$work/trace" <<'PY'
+# Only the optional syscall-count gate is skipped; the same binary always runs.
+if [[ ${JOBLENS_SYSCALL_TRACE:-1} == 0 ]]; then
+    gate_run_test 30 "$work/test"
+else
+    timeout 30 strace -f -s 256 -e trace=openat,sendto,write -o "$work/trace" "$work/test"
+    python3 - "$work/trace" <<'PY'
 import collections
 import re
 import sys
@@ -66,8 +71,12 @@ assert dict(phases['unknown_namespace']) == dict(fd_scans=2, net_tables=8, tcp_q
 assert dict(phases['without_netlink']) == dict(fd_scans=1, net_tables=4), dict(phases['without_netlink'])
 print('Verified one FD scan/PID, one table set/namespace and one query/shared TCP socket')
 PY
+fi
 if command -v unshare >/dev/null 2>&1 && unshare --user --map-root-user --net true 2>/dev/null; then
     timeout 30 unshare --user --map-root-user "$work/test" --namespace-race
+elif [[ ${JOBLENS_REQUIRE_NETNS:-0} == 1 ]]; then
+    printf '%s\n' 'FAIL namespace switch regression: user/network namespaces are unavailable' >&2
+    exit 1
 else
     printf '%s\n' 'SKIP namespace switch regression: user/network namespaces are unavailable'
 fi

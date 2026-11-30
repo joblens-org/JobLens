@@ -35,7 +35,7 @@ on:
           - alm9-manual-trigger
           - alm9-rule-engine
       strict_gate:
-        description: 'Require explicit required_cases and strict evidence (not yet configured in current presets)'
+        description: 'Require explicit required_cases and strict evidence'
         required: false
         default: false
         type: boolean
@@ -114,6 +114,13 @@ jobs:
           echo "=== RPM 内容清单 ==="
           rpm -qpl "$RPM" | grep -E '/usr/bin/JobLens|gunicorn|\.service$|config\.yaml' || true
           echo "==="
+          mapfile -t candidates < <(find tests/integration/rpms -maxdepth 1 -type f -name 'joblens-[0-9]*.rpm')
+          if [ "${#candidates[@]}" -ne 1 ]; then
+            echo "expected exactly one candidate RPM" >&2
+            exit 1
+          fi
+          echo "JOBLENS_GATE_CANDIDATE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "JOBLENS_GATE_RPM_SHA256=$(sha256sum "${candidates[0]}" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
 
       # ─── Step 3: 集成测试 (run_preset — 完整生命周期) ──────
       - name: 集成测试 (run_preset)

@@ -9,6 +9,7 @@
 # through a temporary AF_UNIX socket.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
@@ -54,7 +55,7 @@ link_test() {
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$name.o\"}
     command=${command/ -o JobLens / -o \"$work\/$name\" }
     (cd "$build"; bash -c "$command")
-    timeout 120 "$work/$name" "$work/$name-data"
+    gate_run_test 120 "$work/$name" "$work/$name-data"
 }
 
 link_test "$root/tests/integration/collection_rpc_test.cpp" collection_rpc_test
