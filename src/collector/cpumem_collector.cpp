@@ -27,7 +27,6 @@
 #include "core/collector_registry.hpp"
 #include "writer/prometheus_exporter_writer.hpp"
 #include "common/utils.hpp"
-#include "common/procfs.hpp"
 
 namespace {
 
@@ -485,8 +484,6 @@ std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job) {
                       job.JobID, pids.size(), pss_max_processes);
     }
     for (int pid : pids) {
-        if (job.subtype == JobSubType::Condor &&
-            read_proc_ppid("/proc", pid) != manager_of(job).pid) continue;
         if (! Utils::is_process_running(pid)){
             continue;
         }
