@@ -8,8 +8,6 @@
 # Usage:
 #   bash tests/integration/run_event_bpf_test.sh [build-dir]
 set -euo pipefail
-printf '%s\n' 'SKIP negative control: required probe was never executed' >&2
-exit 77
 root=$(cd "$(dirname "$0")/../.." && pwd)
 
 build=${1:-"$root/build"}
