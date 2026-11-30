@@ -515,6 +515,8 @@ log    = /tmp/condor_test.log
         submit_cmd = f"su - {shlex.quote(submit_user)} -c {shlex.quote(submit_cmd)}"
     pending = _pending_submission("condor")
     result = controller.run(submit_cmd, hide=True)
+    if not result.ok:
+        return "unknown"
     for line in result.stdout.splitlines():
         match = re.search(r"submitted to cluster\s+([1-9]\d*)\.?\s*$", line, re.IGNORECASE)
         if match:
@@ -538,6 +540,8 @@ def submit_slurm_job(
         f"sbatch --wrap='sleep {sleep_seconds}' --output=/tmp/slurm_test.out",
         hide=True,
     )
+    if not result.ok:
+        return "unknown"
     for line in result.stdout.splitlines():
         match = re.fullmatch(r"\s*Submitted batch job\s+([1-9]\d*)\s*", line)
         if match:
@@ -727,8 +731,11 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
         controller.run(f"cat > {shlex.quote(base + '.sub')}", in_stream=io.StringIO(submit), hide=True, timeout=10)
         OWNED_SUBMISSION_PATHS.update(base + suffix for suffix in (".sub", ".out", ".err", ".log"))
         pending = _pending_submission("condor")
-        out = controller.run(_scheduler_user(f"condor_submit -terse {shlex.quote(base + '.sub')}"),
-                             hide=True, timeout=20).stdout.strip()
+        result = controller.run(_scheduler_user(f"condor_submit -terse {shlex.quote(base + '.sub')}"),
+                                hide=True, timeout=20)
+        if not result.ok:
+            raise RuntimeError("condor submit outcome unconfirmed")
+        out = result.stdout.strip()
         native = out.split()[0]
         if " - " in out:
             native = out.split(" - ", 1)[0].strip()
@@ -743,8 +750,11 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
         OWNED_SUBMISSION_PATHS.update(base + suffix for suffix in (".sbatch", ".out"))
         oversubscribe = "--oversubscribe " if slurm_oversubscribe else ""
         pending = _pending_submission("slurm")
-        out = controller.run(f"sbatch {oversubscribe}--parsable --output={shlex.quote(base + '.out')} "
-                             f"{shlex.quote(base + '.sbatch')}", hide=True, timeout=20).stdout.strip()
+        result = controller.run(f"sbatch {oversubscribe}--parsable --output={shlex.quote(base + '.out')} "
+                                f"{shlex.quote(base + '.sbatch')}", hide=True, timeout=20)
+        if not result.ok:
+            raise RuntimeError("slurm submit outcome unconfirmed")
+        out = result.stdout.strip()
         native = out.split(";", 1)[0]
         assert native.isdecimal() and int(native) > 0, f"slurm submit: {out}"
         OWNED_SLURM_JOBS.add(native)

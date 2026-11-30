@@ -184,7 +184,7 @@ def _cleanup_condor(controller: RemoteClient) -> None:
         controller.run(utils._scheduler_user(f"condor_rm {job}"), hide=True, warn=True, timeout=10)
         def absent() -> bool:
             query = controller.run(f"condor_q {job} -autoformat ClusterId", hide=True, timeout=10)
-            return not query.stdout.strip()
+            return query.ok and not query.stdout.strip()
         utils.wait_phase(f"cleanup Condor {job}", absent, 30)
         utils.OWNED_CONDOR_JOBS.remove(job)
 
@@ -195,7 +195,7 @@ def _cleanup_slurm(controller: RemoteClient) -> None:
         controller.run(f"scancel {job}", hide=True, warn=True, timeout=10)
         def absent() -> bool:
             query = controller.run(f"squeue -h -j {job}", hide=True, timeout=10)
-            return not query.stdout.strip()
+            return query.ok and not query.stdout.strip()
         utils.wait_phase(f"cleanup Slurm {job}", absent, 30)
         utils.OWNED_SLURM_JOBS.remove(job)
 

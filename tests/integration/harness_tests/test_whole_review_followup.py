@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 import run_preset
 import yaml
+from fabric import Connection
+from invoke import Result
 
 from test_gate_runner import gate_setup  # noqa: F401
 from test_m3_collection_helpers import utils  # noqa: F401
@@ -18,6 +20,156 @@ from test_m3_r2 import _conftest
 
 ROOT = Path(__file__).resolve().parents[3]
 REAL_PREFLIGHT = run_preset.run_demo_preflight
+
+
+@pytest.fixture
+def fabric_scheduler(utils, monkeypatch):
+    """Use real Fabric/Invoke and RemoteClient; replace only the SSH channel."""
+    import threading
+
+    from fabric.runners import Result as FabricResult
+
+    commands = []
+    results = []
+    state = {"scheduler": "condor", "entry": "ordinary", "submit_code": 0,
+             "query_code": 0, "query_output": ""}
+
+    class Channel:
+        def __init__(self):
+            self.ready = threading.Event()
+            self.closed = threading.Event()
+            self.output = b""
+            self.code = 0
+
+        def exec_command(self, command):
+            commands.append(command)
+            if "condor_submit" in command or "sbatch " in command:
+                if state["scheduler"] == "condor":
+                    output = ("42.0 - 42.0\n" if state["entry"] == "gate" else
+                              "1 job(s) submitted to cluster 42.\n")
+                else:
+                    output = "42;cluster\n" if state["entry"] == "gate" else "Submitted batch job 42\n"
+                self.output = output.encode()
+                self.code = state["submit_code"]
+            elif "condor_q " in command or "squeue " in command:
+                self.output = state["query_output"].encode()
+                self.code = state["query_code"]
+            self.ready.set()
+
+        def recv(self, count):
+            if self.output:
+                output, self.output = self.output, b""
+                return output
+            return b""
+
+        def recv_stderr(self, count):
+            return b""
+
+        def exit_status_ready(self):
+            return self.ready.is_set()
+
+        def recv_exit_status(self):
+            return self.code
+
+        def sendall(self, data):
+            return None
+
+        def shutdown_write(self):
+            return None
+
+        def close(self):
+            self.closed.set()
+
+    class RecordingConnection(Connection):
+        def run(self, *args, **kwargs):
+            result = super().run(*args, **kwargs)
+            results.append(result)
+            return result
+
+        def sudo(self, *args, **kwargs):
+            result = super().sudo(*args, **kwargs)
+            results.append(result)
+            return result
+
+    connection = RecordingConnection("controller.invalid")
+    connection.config.runners.remote = utils._PhaseRemote
+    connection.config.run.warn = True
+    connection.config.run.in_stream = False
+    monkeypatch.setattr(connection, "open", lambda: None)
+    monkeypatch.setattr(connection, "create_session", Channel)
+    client = object.__new__(utils.RemoteClient)
+    client._conn = connection
+
+    def check_results():
+        assert results and all(isinstance(result, (Result, FabricResult)) for result in results)
+
+    return SimpleNamespace(client=client, state=state, commands=commands, results=results,
+                           check_results=check_results)
+
+
+@pytest.mark.parametrize("scheduler", ["condor", "slurm"])
+@pytest.mark.parametrize("entry", ["ordinary", "gate"])
+def test_nonzero_submit_with_valid_id_remains_unconfirmed(
+    utils, monkeypatch, tmp_path, fabric_scheduler, scheduler, entry):
+    config = _conftest(utils, monkeypatch)
+    assert fabric_scheduler.client._conn.config.run.warn is True
+    marker = tmp_path / "clean"
+    monkeypatch.setenv("JOBLENS_TEST_CLEANUP_STATUS", str(marker))
+    fabric_scheduler.state.update(scheduler=scheduler, entry=entry, submit_code=1)
+
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return Result(stdout="", exited=0)
+
+    client = fabric_scheduler.client
+    if entry == "gate":
+        # Stop exactly before PID pairing; old code wrongly reaches this point.
+        monkeypatch.setattr(utils, "wait_phase", lambda *args: True)
+        try:
+            utils.start_gate_workload(client, Worker(), scheduler)
+        except (AssertionError, RuntimeError):
+            pass
+    else:
+        submit = utils.submit_condor_job if scheduler == "condor" else utils.submit_slurm_job
+        assert submit(client) == "unknown"
+    fabric_scheduler.check_results()
+    assert fabric_scheduler.results[-1].exited == 1
+    assert len(utils.PENDING_SUBMISSIONS) == 1
+    assert not utils.OWNED_CONDOR_JOBS and not utils.OWNED_SLURM_JOBS
+    session = SimpleNamespace(exitstatus=0)
+    config.pytest_sessionfinish(session, 0)
+    assert not marker.exists() and session.exitstatus != 0
+    assert not any("condor_rm" in command or "scancel" in command for command in fabric_scheduler.commands)
+
+
+@pytest.mark.parametrize("scheduler", ["condor", "slurm"])
+@pytest.mark.parametrize("query_code,output,clean", [(1, "", False), (0, "42\n", False), (0, "", True)])
+def test_queue_absence_requires_successful_empty_result(
+    utils, monkeypatch, tmp_path, fabric_scheduler, scheduler, query_code, output, clean):
+    config = _conftest(utils, monkeypatch)
+    assert fabric_scheduler.client._conn.config.run.warn is True
+    marker = tmp_path / "clean"
+    monkeypatch.setenv("JOBLENS_TEST_CLEANUP_STATUS", str(marker))
+    fabric_scheduler.state.update(scheduler=scheduler, query_code=query_code, query_output=output)
+    owned = utils.OWNED_CONDOR_JOBS if scheduler == "condor" else utils.OWNED_SLURM_JOBS
+    owned.add("42")
+    monkeypatch.setattr(config, "RemoteClient", lambda host: fabric_scheduler.client)
+
+    def bounded_once(phase, check, timeout):
+        if not check():
+            raise utils.PhaseTimeout(f"{phase}: unconfirmed")
+
+    monkeypatch.setattr(utils, "wait_phase", bounded_once)
+    session = SimpleNamespace(exitstatus=0)
+    config.pytest_sessionfinish(session, 0)
+    fabric_scheduler.check_results()
+    assert fabric_scheduler.results[-1].exited == query_code
+    assert marker.exists() is clean
+    assert (session.exitstatus == 0) is clean
+    assert (not owned) is clean
+    assert any(("condor_rm 42" if scheduler == "condor" else "scancel 42") in cmd
+               for cmd in fabric_scheduler.commands)
+    assert not any("condor_rm -all" in cmd or "scancel -u" in cmd for cmd in fabric_scheduler.commands)
 
 
 @pytest.mark.parametrize("scheduler", ["condor", "slurm"])
