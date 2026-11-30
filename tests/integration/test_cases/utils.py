@@ -116,9 +116,47 @@ JOBLENS_LOCK_PATH = "/var/JobLens/JobLens.lock"
 
 # ── 5. 第三方 imports (必须在 fast-fail 路径之后) ────────────────────────
 import requests          # noqa: E402
+from fabric.runners import Remote as FabricRemote  # noqa: E402
 
 
 # ── 6. RemoteClient ────────────────────────────────────────────────────
+
+class IncompleteRemoteResult(RuntimeError):
+    """The SSH command did not provide a trustworthy remote exit status."""
+
+
+class _PhaseRemote(FabricRemote):
+    """Recalculate the timer only after Fabric's session/exec handshake."""
+
+    def start_timer(self, timeout: float) -> None:
+        current = _phase_remaining()
+        if current is not None:
+            phase, remaining, _ = current
+            active_alarm = signal.getitimer(signal.ITIMER_REAL)[0]
+            if active_alarm:
+                remaining = min(remaining, active_alarm)
+            if remaining <= 0:
+                raise PhaseTimeout(f"{phase} timed out before SSH command timer")
+            budget = max(remaining * 0.5, remaining - min(0.1, remaining * 0.5))
+            self._phase_limited = timeout is None or timeout > budget
+            timeout = min(timeout, budget) if timeout is not None else budget
+            self.opts["timeout"] = timeout
+        super().start_timer(timeout)
+
+    def run(self, command: str, **kwargs: Any) -> Any:
+        try:
+            return super().run(command, **kwargs)
+        except importlib.import_module("invoke.exceptions").CommandTimedOut as exc:
+            if getattr(self, "_phase_limited", False):
+                raise PhaseTimeout("remote command exhausted remaining phase budget") from exc
+            raise
+
+
+def _require_remote_result(result: Any) -> Any:
+    status = getattr(result, "exited", None)
+    if type(status) is not int or not 0 <= status <= 255:
+        raise IncompleteRemoteResult("remote command did not return a valid exit status")
+    return result
 
 class RemoteClient:
     """基于 fabric.Connection 的远程主机操作封装，通过 SSH config 解析 Vagrant 连接.
@@ -134,6 +172,8 @@ class RemoteClient:
         if ssh_config and "config" not in kwargs:
             kwargs["config"] = fabric.Config(runtime_ssh_path=ssh_config)
         self._conn = connection_cls(host, **kwargs)
+        # Per connection only: preserve existing credentials, SSH config and sudo policy.
+        self._conn.config.runners.remote = _PhaseRemote
 
     def run(self, command: str, **kwargs: Any) -> Any:
         """在远程主机上运行命令."""
@@ -158,9 +198,13 @@ class RemoteClient:
             budget = max(remaining * 0.5, remaining - min(0.1, remaining * 0.5))
             kwargs["timeout"] = min(float(requested), budget) if requested is not None else budget
         try:
-            return getattr(self._conn, method)(command, **kwargs)
+            result = getattr(self._conn, method)(command, **kwargs)
+            if isinstance(self._conn, importlib.import_module("fabric").Connection):
+                _require_remote_result(result)
+            return result
         except importlib.import_module("invoke.exceptions").CommandTimedOut as exc:
-            if current is None or (requested is not None and float(requested) <= budget):
+            if current is None or (requested is not None and float(requested) <= budget
+                                   and time.monotonic() < phase_deadline_at):
                 raise
             wait = phase_deadline_at - time.monotonic()
             if wait > 0:
@@ -400,6 +444,7 @@ def read_sample_increment(worker: RemoteClient, offset: int) -> tuple[int, List[
     assert size >= offset, f"FileWriter output truncated: {size} < {offset}"
     # Leave a partial trailing line for the next read.
     data = payload["data"]
+    assert len(data.encode("utf-8")) == size - offset, "incomplete FileWriter read"
     complete = data.rsplit("\n", 1)[0] + "\n" if "\n" in data else ""
     consumed = len(complete.encode("utf-8"))
     return offset + consumed, parse_jsonl(complete)

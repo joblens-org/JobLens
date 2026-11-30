@@ -79,6 +79,27 @@ def test_control_summary_cannot_contain_targets_distinct_io(monkeypatch):
         flow.assert_control_summary_isolated(baseline[:1], clean, 8, target)
 
 
+def test_control_summary_rejects_one_way_megabyte_contamination(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    baseline = ["NewIOUsageCollector job_id=8 rchar=271360 wchar=22528 syscr=70 syscw=12"] * 2
+    polluted = baseline + ["NewIOUsageCollector job_id=8 rchar=1319936 wchar=22528 syscr=326 syscw=12"]
+    with pytest.raises(AssertionError, match="summary"):
+        flow.assert_control_summary_isolated(baseline, polluted, 8, [(0, 0, 0, 0), (4194304, 4194304, 1024, 1024)])
+
+
+def test_stable_baseline_requires_new_samples_spanning_window(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    a = "NewIOUsageCollector job_id=8 rchar=271360 wchar=22528 syscr=70 syscw=12"
+    tracker = flow.ControlBaseline(8, 3.0)
+    assert tracker.observe([a, a], 0.0) is None
+    assert tracker.observe([a, a], 4.0) is None
+    assert tracker.observe([a, a, a], 4.1) is not None
+    with pytest.raises(AssertionError, match="changed"):
+        tracker.observe([a.replace("rchar=271360", "rchar=0"), a, a], 5.0)
+
+
 @pytest.mark.parametrize("scheduler", ["condor", "slurm"])
 def test_io_workload_reuses_shared_submit_and_pairing(monkeypatch, scheduler):
     calls = []

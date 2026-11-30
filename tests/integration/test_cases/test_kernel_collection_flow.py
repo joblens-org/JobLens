@@ -104,11 +104,43 @@ def _job_summaries(lines: list[str], job_id: int) -> list[tuple[int, int, int, i
     return values
 
 
+class ControlBaseline:
+    """Only newly appended B summaries can establish a stable observation window."""
+
+    def __init__(self, job_id: int, stable_seconds: float):
+        self.job_id = job_id
+        self.stable_seconds = stable_seconds
+        self.count = 0
+        self.value = None
+        self.since = None
+        self.last_lines = []
+
+    def observe(self, lines: list[str], now: float):
+        assert lines[:len(self.last_lines)] == self.last_lines, "control baseline output changed"
+        self.last_lines = list(lines)
+        values = _job_summaries(lines, self.job_id)
+        assert len(values) >= self.count, "control summary stream truncated"
+        previous_count = self.count
+        for row in values[self.count:]:
+            current = row[:2]
+            if current != self.value:
+                self.value = current
+                self.since = now
+        self.count = len(values)
+        if (self.count > previous_count and self.count >= 2 and self.since is not None and
+                now - self.since >= self.stable_seconds):
+            return lines
+        return None
+
+
 def assert_control_summary_isolated(baseline_lines: list[str], after_lines: list[str],
                                     job_id: int, target_progress: list[tuple[int, int, int, int]]) -> bool:
     baseline = _job_summaries(baseline_lines, job_id)
     after = _job_summaries(after_lines, job_id)
     assert len(baseline) >= 2 and baseline[-1][:2] == baseline[-2][:2], f"control baseline not stable: {baseline}"
+    assert len(after_lines) > len(baseline_lines) and after_lines[:len(baseline_lines)] == baseline_lines, (
+        "control baseline output window changed"
+    )
     assert len(after) > len(baseline), "control summary has no post-IO sample"
     target_delta = tuple(b - a for a, b in zip(target_progress[0], target_progress[-1]))
     assert target_delta[0] >= 1024 * 1024 and target_delta[1] >= 1024 * 1024, (
@@ -119,7 +151,12 @@ def assert_control_summary_isolated(baseline_lines: list[str], after_lines: list
         assert all(value >= 0 for value in delta), f"control summary regressed: {delta}"
     # The caller takes B's complete snapshot only after A's growth window.
     delta = deltas[-1]
-    assert delta[0] < target_delta[0] // 2 and delta[1] < target_delta[1] // 2, (
+    # B is the independently paired CPU-only workload. Its startup IO was
+    # excluded by the stable baseline; allow 128 KiB per direction afterward,
+    # independent of A's volume. This rejects one-way contamination even when
+    # A produces arbitrarily large traffic. Syscall counts are not precise IO
+    # budgets and remain monotonic-only.
+    assert delta[0] < 128 * 1024 and delta[1] < 128 * 1024, (
         f"control summary contaminated by target IO: control_delta={delta} target_delta={target_delta}"
     )
     # Also reject an earlier contaminated snapshot even if A later grows much
@@ -165,23 +202,18 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
     # Keep startup/attachment IO outside the clean window.  Two equal job
     # snapshots after both workloads attach establish the control baseline.
     offset = utils.sample_offset(worker)
-    baseline_since = None
+    baseline_tracker = ControlBaseline(control_id, 3.0)
+    baseline_end = 0
     def stable_baseline():
-        nonlocal baseline_since
+        nonlocal baseline_end
         lines = _read_newio_window(worker, offset)
-        values = _job_summaries(lines, control_id)
-        current = values[-1][:2] if values else None
-        if current is None:
-            return None
-        if len(values) < 2 or values[-2][:2] != current:
-            baseline_since = (current, time.monotonic())
-            return None
-        if baseline_since is None or baseline_since[0] != current:
-            baseline_since = (current, time.monotonic())
-            return None
-        return lines if len(values) >= 2 and time.monotonic() - baseline_since[1] >= 3 else None
+        result = baseline_tracker.observe(lines, time.monotonic())
+        if result:
+            baseline_end = offset + len(("\n".join(result) + "\n").encode("utf-8"))
+        return result
     baseline_lines = utils.wait_phase("stable control NewIO baseline before target IO", stable_baseline, 60)
     start_path = target.evidence_path + '.io-start'
+    summary_evidence = {}
     def evidence():
         lines = _read_newio_window(worker, offset)
         assert_no_cross_attribution(lines, control_id, target.worker["pid"])
@@ -191,23 +223,27 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         assert has_job_snapshot(lines, control_id), "control has no NewIO job snapshot"
         assert progress[-1][0] - progress[0][0] >= 1024 * 1024
         assert progress[-1][1] - progress[0][1] >= 1024 * 1024
-        observed_control = len(_job_summaries(lines, control_id))
+        return progress, len(_job_summaries(lines, control_id))
+    print(f"NewIO control baseline job={control_id} byte_window=[{offset},{baseline_end}) "
+          f"summaries={len(_job_summaries(baseline_lines, control_id))}", flush=True)
+    with _started_io(worker, start_path):
+        progress, observed_control = utils.wait_phase("production NewIO PID/job counter growth", evidence, 90)
         def control_after_target():
             latest = _read_newio_window(worker, offset)
             if len(_job_summaries(latest, control_id)) <= observed_control:
                 return None
-            return assert_control_summary_isolated(baseline_lines, latest, control_id, progress)
-        utils.wait_phase("control summary through target IO", control_after_target, 10)
-        return progress
-    with _started_io(worker, start_path):
-        progress = utils.wait_phase("production NewIO PID/job counter growth", evidence, 90)
+            return latest
+        control_lines = utils.wait_phase("control summary through target IO", control_after_target, 10)
+        assert_control_summary_isolated(baseline_lines, control_lines, control_id, progress)
+        summary_evidence["baseline"] = _job_summaries(baseline_lines, control_id)[-1]
+        summary_evidence["after"] = _job_summaries(control_lines, control_id)[-1]
         lines = _read_newio_window(worker, offset)
         assert_no_cross_attribution(lines, control_id, target.worker["pid"])
         assert_no_file_cross_attribution(lines, control_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
         stat = worker.run(f"cat /proc/{target.worker['pid']}/stat", hide=True, timeout=10).stdout
         assert int(stat.rsplit(") ", 1)[1].split()[19]) == target.worker["start_ticks"]
         print(f"NewIO target={target.identity} job={target_id} pid={target.worker} progress={progress} "
-              f"control={control.identity} job={control_id}", flush=True)
+              f"control={control.identity} job={control_id} summary={summary_evidence}", flush=True)
         for workload in (target, control):
             utils.release_gate_workload(worker, workload)
         for workload in (target, control):

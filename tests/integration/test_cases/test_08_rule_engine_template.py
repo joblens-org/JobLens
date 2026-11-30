@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import json
 import shlex
 import time
 import uuid
@@ -42,10 +43,7 @@ return {
   description = "集成测试模板：所有 Condor 作业通过规则引擎并追加采集器",
   priority = 10,
   condition = function(job)
-    return {
-      passed = job.subtype == "Condor" and job.sub_attr.cluster_id ~= nil,
-      collectors = {"cpumem_collector"}
-    }
+    return job.subtype == "Condor" and job.sub_attr.cluster_id ~= nil, "cpumem_collector"
   end
 }
 """
@@ -57,10 +55,7 @@ return {
   description = "集成测试模板：所有 Slurm 作业通过规则引擎并追加采集器",
   priority = 10,
   condition = function(job)
-    return {
-      passed = job.subtype == "Slurm" and job.sub_attr.job_id ~= nil,
-      collectors = {"cpumem_collector"}
-    }
+    return job.subtype == "Slurm" and job.sub_attr.job_id ~= nil, "cpumem_collector"
   end
 }
 """
@@ -72,10 +67,7 @@ return {
   description = "集成测试模板：校验 Condor sub_attr.owner 字段可被多个规则共同读取",
   priority = 20,
   condition = function(job)
-    return {
-      passed = job.subtype == "Condor" and job.sub_attr.owner ~= nil,
-      collectors = {"cpumem_collector"}
-    }
+    return job.subtype == "Condor" and job.sub_attr.owner ~= nil, "cpumem_collector"
   end
 }
 """
@@ -87,10 +79,7 @@ return {
   description = "集成测试模板：校验第二条 Condor 规则与第一条规则共同通过",
   priority = 10,
   condition = function(job)
-    return {
-      passed = job.JobNativeID ~= nil and job.JobNativeID ~= "",
-      collectors = {"cpumem_collector"}
-    }
+    return job.JobNativeID ~= nil and job.JobNativeID ~= "", "cpumem_collector"
   end
 }
 """
@@ -103,10 +92,7 @@ return {
   priority = 20,
   condition = function(job)
     local ok = pcall(function() return require("os") end)
-    return {
-      passed = not ok,
-      collectors = {"cpumem_collector"}
-    }
+    return not ok, "cpumem_collector"
   end
 }
 """
@@ -119,10 +105,7 @@ return {
   priority = 10,
   condition = function(job)
     local ok = pcall(function() return load("return true") end)
-    return {
-      passed = not ok,
-      collectors = {"cpumem_collector"}
-    }
+    return not ok, "cpumem_collector"
   end
 }
 """
@@ -139,10 +122,7 @@ return {{
       f:write("sandbox escape")
       f:close()
     end
-    return {{
-      passed = false,
-      collectors = {{}}
-    }}
+    return false
   end
 }}
 """
@@ -160,11 +140,11 @@ def _write_rule_engine_template(worker: RemoteClient, scheduler: str) -> str:
 
 
 def _write_rules(worker: RemoteClient, rules: dict[str, str]) -> None:
-    worker.sudo(f"rm -rf {RULES_DIR} && mkdir -p {RULES_DIR}", hide=True)
+    worker.sudo(f"mkdir -p {RULES_DIR}", hide=True)
     for filename, code in rules.items():
         rule_path = f"{RULES_DIR}/{filename}"
         write_rule_command = f"cat > {rule_path} <<'EOF'\n{code.strip()}\nEOF\n"
-        worker.sudo(write_rule_command, hide=True)
+        worker.sudo("sh -c " + shlex.quote(write_rule_command), hide=True)
 
 
 def _restart_joblens_for_rule_engine(worker: RemoteClient) -> None:
@@ -174,7 +154,10 @@ def _restart_joblens_for_rule_engine(worker: RemoteClient) -> None:
 
 
 def _restore_rule_engine_template(worker: RemoteClient) -> None:
-    worker.sudo(f"rm -rf {RULES_DIR}", hide=True, warn=True)
+    for filename in ("condor_job_template.lua", "slurm_job_template.lua", "condor_job_owner.lua",
+                     "condor_job_native_id.lua", "condor_job_sandbox_require_os.lua",
+                     "condor_job_sandbox_load.lua", "condor_job_sandbox_write.lua"):
+        worker.sudo(f"rm -f {shlex.quote(RULES_DIR + '/' + filename)}", hide=True, warn=True)
 
 
 def _write_selected_rule(worker: RemoteClient, scheduler: str, token: str, code: str) -> str:
@@ -336,6 +319,14 @@ def _assert_unregistered(records: list[dict[str, object]], identity: dict[str, s
                    for row in records), f"pre-existing job record for {identity}"
 
 
+def _assert_no_rejected_process_samples(samples: list[dict], processes: list[dict]) -> None:
+    identities = {(p["pid"], p["start_ticks"]) for p in processes}
+    assert not any((process.get("pid"), process.get("starttime")) in identities
+                   for row in samples for process in row.get("process_data", [])), (
+        f"rejected process appeared in collector output: {identities}"
+    )
+
+
 def _assert_rejection_evidence(log: str, token: str, scheduler: str, native_id: str,
                                baseline: dict, complete: dict, records: list[dict], samples: list[dict],
                                rejected_job_ids: set[int] | None = None,
@@ -367,7 +358,46 @@ def _assert_rejection_evidence(log: str, token: str, scheduler: str, native_id: 
     assert not created, f"target registered during observation: {scheduler} {native_id}, JobIDs={created}"
     assert complete["last_scan_complete"] is True and complete["pass_count"] > baseline["pass_count"]
     assert complete["not_admitted_by_rule"] > baseline["not_admitted_by_rule"]
-    assert complete.get("admission_errors", 0) == baseline.get("admission_errors", 0), "admission errors increased"
+    assert complete["admission_errors"] == baseline["admission_errors"], "admission errors increased"
+
+
+def _assert_reconcile_window(log_json: str, token: str, scheduler: str, native_id: str,
+                             identity: dict[str, str], baseline: dict, complete: dict,
+                             boundary_ms: int) -> None:
+    """Require target's new rule evaluation within the reported completed scan."""
+    start = int(complete["last_scan_start_ms"])
+    end = int(complete["last_scan_success_ms"])
+    assert complete["last_scan_complete"] and boundary_ms < start <= end, "no completed scan after window"
+    assert complete["pass_count"] > baseline["pass_count"]
+    assert complete["not_admitted_by_rule"] > baseline["not_admitted_by_rule"]
+    assert complete["admission_errors"] == baseline["admission_errors"], "admission errors increased"
+    # Rejected targets are retried every scan. Observing them in this exact
+    # completed scan avoids joining a prior event callback to a later counter.
+    marker = (f"RuleEngine: [Lua] integration-{token}:{native_id}:false:"
+              f"{identity['clusterName']}:{identity.get('clusterTag', '')}:{identity.get('step_id', '')}")
+    observed = False
+    for line in log_json.splitlines():
+        entry = json.loads(line)
+        usec = int(entry["__REALTIME_TIMESTAMP"])
+        message = entry["MESSAGE"]
+        assert f"admission evaluation failed for '{native_id}'" not in message, "target admission evaluation error"
+        if start * 1000 <= usec < (end + 1) * 1000 and message.endswith(marker):
+            observed = True
+    assert observed, f"target identity evaluation not in completed scan window: {scheduler} {native_id}"
+
+
+def _current_scan_contains_target(log_json: str, token: str, native_id: str,
+                                  identity: dict[str, str], status: dict, boundary_ms: int) -> bool:
+    """Only wait for a target marker inside a newly completed, post-boundary scan."""
+    start = int(status["last_scan_start_ms"])
+    end = int(status["last_scan_success_ms"])
+    if not status["last_scan_complete"] or start <= boundary_ms or end < start:
+        return False
+    marker = (f"RuleEngine: [Lua] integration-{token}:{native_id}:false:"
+              f"{identity['clusterName']}:{identity.get('clusterTag', '')}:{identity.get('step_id', '')}")
+    return any(start * 1000 <= int(entry["__REALTIME_TIMESTAMP"]) < (end + 1) * 1000 and
+               entry["MESSAGE"].endswith(marker)
+               for entry in (json.loads(line) for line in log_json.splitlines()))
 
 
 def _rule_for_exact_native_id(native_id: str, token: str, scheduler: str = "condor") -> str:
@@ -407,17 +437,17 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         assert not existing, f"unexpected pre-existing rules: {existing}"
         _restart_joblens_for_rule_engine(worker)
         wait_phase("rule discovery ready", lambda: _discovery_status(joblens_api, scheduler), 45)
+        # The entire creation/sample history starts before either scheduler job;
+        # a short-lived erroneous record cannot disappear before our cursor.
+        cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
+        assert "-- cursor: " in cursor
+        cursor = cursor.rsplit("-- cursor: ", 1)[1].strip()
+        offset = sample_offset(worker)
         accepted = gate_workloads(scheduler, duration=600, slurm_oversubscribe=scheduler == "slurm")
         rejected = gate_workloads(scheduler, duration=600, slurm_oversubscribe=scheduler == "slurm")
         assert accepted.native_id != rejected.native_id
         _assert_unregistered(list_v2_jobs(joblens_api), accepted.identity)
         _assert_unregistered(list_v2_jobs(joblens_api), rejected.identity)
-        # Capture the cursor before installation: inotify can load the file as
-        # soon as its writer closes, before an explicit service restart.
-        cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
-        assert "-- cursor: " in cursor
-        cursor = cursor.rsplit("-- cursor: ", 1)[1].strip()
-        offset = sample_offset(worker)
         rule_path = f"{RULES_DIR}/{scheduler}_select_{token}.lua"
         assert _write_selected_rule(worker, scheduler, token,
                                     _rule_for_exact_native_id(accepted.native_id, token, scheduler)) == rule_path
@@ -435,31 +465,35 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         # Isolate a NEW window after the accepted job is already known. The
         # rejected job stays alive; both target evaluations and completion must
         # occur after this cursor, not merely before a global counter increase.
-        observation_start_ms = int(worker.run("date +%s%3N", hide=True, timeout=10).stdout.strip())
+        baseline = _discovery_status(joblens_api, scheduler)
+        baseline_healthy = baseline["admission_errors"]
         observation_cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
         assert "-- cursor: " in observation_cursor
         observation_cursor = observation_cursor.rsplit("-- cursor: ", 1)[1].strip()
-        baseline = _discovery_status(joblens_api, scheduler)
+        observation_start_ms = int(worker.run("date +%s%3N", hide=True, timeout=10).stdout.strip())
         assert f"admission evaluation failed for '{rejected.native_id}'" not in journal(), (
             f"target admission evaluation failed before the observation window: {rejected.native_id}"
         )
         def observation():
-            return worker.sudo(f"journalctl -u joblens --after-cursor={shlex.quote(observation_cursor)} --no-pager",
+            return worker.sudo(f"journalctl -u joblens --after-cursor={shlex.quote(observation_cursor)} --output=json --no-pager",
                                hide=True, timeout=10).stdout
         def scan_after_rejection():
             status = _discovery_status(joblens_api, scheduler)
+            if status["admission_errors"] != baseline_healthy:
+                return status, ""
             if status["pass_count"] <= baseline["pass_count"]:
                 return None
             if status["last_scan_start_ms"] <= observation_start_ms:
                 return None
-            assert status["admission_errors"] == baseline["admission_errors"], "admission errors increased"
             current = observation()
-            if f"integration-{token}:{rejected.native_id}:false" not in current:
+            if not _current_scan_contains_target(current, token, rejected.native_id, rejected.identity,
+                                                 status, observation_start_ms):
                 return None
-            _assert_rejection_evidence(current, token, scheduler, rejected.native_id, baseline, status, [], [],
-                                       identity=rejected.identity)
-            return status
-        status = wait_phase("target rejection in completed reconciliation", scan_after_rejection, 90)
+            return status, current
+        status, observed_log = wait_phase("target rejection in completed reconciliation", scan_after_rejection, 90)
+        assert status["admission_errors"] == baseline_healthy, "admission errors increased"
+        _assert_reconcile_window(observed_log, token, scheduler, rejected.native_id, rejected.identity,
+                                 baseline, status, observation_start_ms)
         records = list_v2_jobs(joblens_api)
         _assert_unregistered(records, rejected.identity)
         _, additional = read_sample_increment(worker, offset)
@@ -467,9 +501,7 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         full_log = journal()
         _assert_rejection_evidence(full_log, token, scheduler, rejected.native_id, baseline, status, records, rows,
                                    identity=rejected.identity)
-        assert not any((process.get("pid"), process.get("starttime")) in
-                       {(p["pid"], p["start_ticks"]) for p in (rejected.parent, rejected.worker)}
-                       for row in rows for process in row.get("process_data", []))
+        _assert_no_rejected_process_samples(rows, [rejected.parent, rejected.worker])
         # Reconfirm the uniquely paired process generations are still alive at the end.
         for workload in (accepted, rejected):
             for process in (workload.parent, workload.worker):

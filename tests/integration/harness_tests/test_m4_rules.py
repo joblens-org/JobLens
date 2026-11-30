@@ -1,6 +1,7 @@
 """Offline checks that rule gates fail closed on missing observation or old rows."""
 
 import importlib.util
+import json
 import shlex
 import shutil
 import subprocess
@@ -28,6 +29,13 @@ def load_rule_module(monkeypatch):
     return result
 
 
+def require_lua():
+    executable = shutil.which("lua")
+    if not executable:
+        raise RuntimeError("Lua interpreter required for rule contract tests")
+    return executable
+
+
 def test_rule_gate_rejects_stale_start_but_accepts_completed_scan_fallback(monkeypatch):
     rules = load_rule_module(monkeypatch)
     status = {"capture_all": False, "auto_discovery_types": ["condor", "slurm"],
@@ -44,8 +52,7 @@ def test_rule_gate_rejects_stale_start_but_accepts_completed_scan_fallback(monke
 
 
 def test_generated_rule_returns_boolean_and_specific_collector(monkeypatch, tmp_path):
-    if not shutil.which("lua"):
-        pytest.skip("optional standalone Lua interpreter is unavailable")
+    executable = require_lua()
     rules = load_rule_module(monkeypatch)
     path = tmp_path / "condor_select.lua"
     path.write_text(rules._rule_for_exact_native_id("31.0", "abc123"))
@@ -54,7 +61,7 @@ def test_generated_rule_returns_boolean_and_specific_collector(monkeypatch, tmp_
                'local yes, collectors = r.condition({JobNativeID="31.0",clusterName="pool",clusterTag="tag"}); '
                'local no = r.condition({JobNativeID="32.0",clusterName="pool",clusterTag="tag"}); '
                'assert(yes == true and collectors == "cpumem_collector" and no == false)')
-    subprocess.run(["lua", "-", str(path)], input=program, check=True, capture_output=True, text=True)
+    subprocess.run([executable, "-", str(path)], input=program, check=True, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("configured,ok", [("OverSubscribe=YES:2", True),
@@ -97,8 +104,8 @@ def test_rule_probe_and_heredoc_run_inside_the_sudo_shell(monkeypatch):
 
 def test_rejection_window_requires_target_evaluation_without_admission_error(monkeypatch):
     rules = load_rule_module(monkeypatch)
-    baseline = {"pass_count": 4, "not_admitted_by_rule": 2}
-    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "last_scan_complete": True}
+    baseline = {"pass_count": 4, "not_admitted_by_rule": 2, "admission_errors": 0}
+    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "admission_errors": 0, "last_scan_complete": True}
     marker = "RuleEngine: [Lua] integration-abc:31.0:false"
     rules._assert_rejection_evidence(marker, "abc", "condor", "31.0", baseline, complete, [], [])
     # A prior target false is irrelevant when this observation window only
@@ -123,9 +130,113 @@ def test_rejection_window_requires_target_evaluation_without_admission_error(mon
 
 def test_rejection_window_rejects_summary_only_sample(monkeypatch):
     rules = load_rule_module(monkeypatch)
-    baseline = {"pass_count": 4, "not_admitted_by_rule": 2}
-    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "last_scan_complete": True}
+    baseline = {"pass_count": 4, "not_admitted_by_rule": 2, "admission_errors": 0}
+    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "admission_errors": 0, "last_scan_complete": True}
     with pytest.raises(AssertionError, match="sample"):
         rules._assert_rejection_evidence("RuleEngine: [Lua] integration-abc:31.0:false", "abc", "condor", "31.0",
                                          baseline, complete, [], [{"_job_id": 19, "summary": {"pid": 0}}],
                                          rejected_job_ids={19})
+
+
+def test_reconcile_window_requires_new_target_marker_inside_completed_scan(monkeypatch):
+    rules = load_rule_module(monkeypatch)
+    identity = {"clusterName": "pool", "clusterTag": "schedd"}
+    baseline = {"pass_count": 4, "not_admitted_by_rule": 2, "admission_errors": 0}
+    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "admission_errors": 0,
+                "last_scan_start_ms": 2000, "last_scan_success_ms": 3000, "last_scan_complete": True}
+    def line(usec, native="31.0"):
+        return json.dumps({"__REALTIME_TIMESTAMP": str(usec),
+                           "MESSAGE": f"RuleEngine: [Lua] integration-abc:{native}:false:pool:schedd:"})
+    assert not rules._current_scan_contains_target(line(1750000), "abc", "31.0", identity, complete, 1500)
+    rules._assert_reconcile_window(line(2500000), "abc", "condor", "31.0", identity, baseline, complete, 1500)
+    assert rules._current_scan_contains_target(line(2500000), "abc", "31.0", identity, complete, 1500)
+    assert not rules._current_scan_contains_target(line(1700000), "abc", "31.0", identity, complete, 1500)
+    assert not rules._current_scan_contains_target(line(3500000), "abc", "31.0", identity, complete, 1500)
+    with pytest.raises(AssertionError, match="window"):
+        rules._assert_reconcile_window(line(1700000), "abc", "condor", "31.0", identity, baseline, complete, 1500)
+    with pytest.raises(AssertionError, match="window"):
+        rules._assert_reconcile_window(line(3500000), "abc", "condor", "31.0", identity, baseline, complete, 1500)
+    with pytest.raises(AssertionError, match="window"):
+        rules._assert_reconcile_window(line(2500000, "32.0"), "abc", "condor", "31.0", identity, baseline, complete, 1500)
+    with pytest.raises(AssertionError, match="admission"):
+        rules._assert_reconcile_window(line(2500000) + "\n" + json.dumps({
+            "__REALTIME_TIMESTAMP": "2600000", "MESSAGE": "JobRegistry: admission evaluation failed for '31.0'"}),
+            "abc", "condor", "31.0", identity, baseline, complete, 1500)
+
+
+def test_early_registered_summary_is_not_hidden_by_later_empty_inventory(monkeypatch):
+    rules = load_rule_module(monkeypatch)
+    baseline = {"pass_count": 4, "not_admitted_by_rule": 2, "admission_errors": 0}
+    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "admission_errors": 0, "last_scan_complete": True}
+    full_log = ("JobRegistry: created job instance 19 for condor '31.0'\n"
+                "RuleEngine: [Lua] integration-abc:31.0:false:pool:schedd:")
+    with pytest.raises(AssertionError, match="sample"):
+        rules._assert_rejection_evidence(full_log, "abc", "condor", "31.0", baseline, complete,
+                                         [], [{"_job_id": 19, "summary": {"pid": 0}}],
+                                         identity={"clusterName": "pool", "clusterTag": "schedd"})
+
+
+def test_slurm_cross_job_pid_in_accepted_sample_remains_failure(monkeypatch):
+    rules = load_rule_module(monkeypatch)
+    accepted_sample = {"_job_id": 7, "process_data": [{"pid": 23556, "starttime": 10},
+                                                         {"pid": 23765, "starttime": 20}]}
+    with pytest.raises(AssertionError, match="rejected process"):
+        rules._assert_no_rejected_process_samples([accepted_sample], [{"pid": 23765, "start_ticks": 20}])
+
+
+@pytest.mark.parametrize("name,job,expected", [
+    ("CONDOR_RULE_CODE", {"subtype": "Condor", "sub_attr": {"cluster_id": 3}}, True),
+    ("SLURM_RULE_CODE", {"subtype": "Slurm", "sub_attr": {"job_id": 3}}, True),
+    ("CONDOR_OWNER_RULE_CODE", {"subtype": "Condor", "sub_attr": {"owner": "alice"}}, True),
+    ("CONDOR_NATIVE_ID_RULE_CODE", {"JobNativeID": "3.0"}, True),
+    ("SANDBOX_REQUIRE_OS_RULE_CODE", {}, True),
+    ("SANDBOX_LOAD_RULE_CODE", {}, True),
+    ("CONDOR_RULE_CODE", {"subtype": "Slurm", "sub_attr": {"cluster_id": 3}}, False),
+    ("SLURM_RULE_CODE", {"subtype": "Condor", "sub_attr": {"job_id": 3}}, False),
+    ("CONDOR_OWNER_RULE_CODE", {"subtype": "Condor", "sub_attr": {}}, False),
+    ("CONDOR_NATIVE_ID_RULE_CODE", {"JobNativeID": ""}, False),
+])
+def test_selected_legacy_rule_returns_bool_and_collector_in_sandbox(monkeypatch, tmp_path, name, job, expected):
+    executable = require_lua()
+    rules = load_rule_module(monkeypatch)
+    path = tmp_path / "rule.lua"
+    path.write_text(getattr(rules, name))
+    # Construct Lua values directly; standard Lua with io/require/load removed
+    # matches the relevant restricted surface and exercises actual source text.
+    def lua(value):
+        if isinstance(value, dict):
+            return "{" + ",".join(f"{key}={lua(item)}" for key, item in value.items()) + "}"
+        return json.dumps(value)
+    program = (f'local r=dofile(arg[1]); io=nil; require=nil; load=nil; '
+               f'local yes, collector=r.condition({lua(job)}); '
+               f'assert(type(yes)=="boolean" and yes=={str(expected).lower()} and collector=="cpumem_collector")')
+    subprocess.run([executable, "-", str(path)], input=program, check=True, text=True, capture_output=True)
+
+
+def test_legacy_forbidden_io_rule_errors_without_writing(monkeypatch, tmp_path):
+    executable = require_lua()
+    rules = load_rule_module(monkeypatch)
+    path = tmp_path / "rule.lua"
+    path.write_text(rules.SANDBOX_WRITE_RULE_CODE)
+    program = ('local r=dofile(arg[1]); io=nil; '
+               'local ok=pcall(function() r.condition({}) end); assert(not ok)')
+    subprocess.run([executable, "-", str(path)], input=program, check=True, text=True, capture_output=True)
+
+
+def test_missing_lua_is_an_error_not_a_skip(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="Lua interpreter required"):
+        require_lua()
+
+
+def test_legacy_rule_sudo_keeps_compound_operations_inside_shell(monkeypatch):
+    rules = load_rule_module(monkeypatch)
+    commands = []
+    class Worker:
+        def sudo(self, command, **kwargs):
+            commands.append(command)
+    rules._write_rules(Worker(), {"condor_test.lua": "return {}"})
+    assert len(commands) == 2
+    assert commands[0].startswith("mkdir -p ")
+    parts = shlex.split(commands[1])
+    assert parts[:2] == ["sh", "-c"] and len(parts) == 3
