@@ -1,6 +1,6 @@
 # 预设 YAML Schema 定义
 
-> 集成测试预设文件的 YAML schema 文档。`run_preset.sh` 使用此 schema 验证预设文件。
+> 集成测试预设文件的 YAML schema 文档。`run_preset.py` 使用此 schema 验证预设文件。
 
 ## 一、总体结构
 
@@ -249,6 +249,48 @@ tests:
   pytest_files: []          # ❌ 空列表
   pytest_files:             # ❌ 缺失
 ```
+
+### 7.2 `tests.required_cases` — 严格门禁必跑节点
+
+普通诊断模式可省略；`--gate` 必须提供非空、无重复的列表，元素为本仓库
+`tests/integration/test_cases/test_*.py::test_*` 的精确 pytest node ID。参数化用例
+必须显式写出参数 ID。文件必须存在且不能通过符号链接越出 `test_cases/`。
+
+```yaml
+tests:
+  pytest_files: [test_cases/test_example.py]  # 普通模式选择器
+  required_cases:
+    - test_cases/test_example.py::test_scenario[condor]
+    - test_cases/test_example.py::test_scenario[slurm]
+```
+
+示例仅说明协议，不是已验收的 VM 场景。现有三个 preset 尚无 `required_cases`，
+不得以这些未就绪 preset 的普通运行结果替代严格门禁。
+
+```bash
+python3 tests/integration/run_preset.py alm9-default --gate --report-dir /path/to/reports
+```
+
+每个 preset 在 `<report-dir>/<preset>/` 下留下 `pytest.log`、`junit.xml`、
+`verdict.json`；失败发生在 pytest 之前时不会伪造 JUnit。严格模式不使用
+`pytest_args` / `pytest_files`，以参数数组传入精确节点、启用 `xfail_strict`，
+并额外拒绝单个 marker 设置 `strict=False` 的 XPASS。pytest 必须成功退出且
+新生成的 JUnit 只能包含所要求的唯一、全部通过的节点。缺失、跳过、失败、
+错误、超时或预检失败均拒绝。`DRY_RUN`、复用 VM 的选项和 `KEEP_VMS=1`
+不能用于严格模式；每个 preset 使用临时 Vagrant 状态和私有 SSH 配置。
+
+`verdict.json` 含 preset、结果、必跑节点与通过结果、失败阶段/原因，以及
+可选环境变量 `JOBLENS_GATE_CANDIDATE_SHA`（40 位十六进制）和
+`JOBLENS_GATE_RPM_SHA256`（64 位十六进制）的值；未提供为 null。M0 只记录这些值，
+不验证它们是否来自实际候选或安装的制品，制品溯源由 M3 负责。
+`--match` 为各 preset 独立输出，任一失败则整体非零。普通模式可使用
+`--report-dir` 分开保存日志与 CI JUnit，但不产生严格 verdict。CI 普通模式要求
+新鲜 JUnit 中至少一个测试实际通过，允许其他可选测试跳过；仅收集、全部跳过、
+无报告、失败或错误均不通过。普通诊断输出和严格输出均在发布前脱敏。
+
+严格模式在启动 VM 前将 Vagrantfile 所需拓扑变量以 JSON 保存于本次私有状态；
+销毁失败时将该路径交给 workflow 定向重试，重试使用白名单数据而非 `source`/`eval`。
+重试成功也不覆盖本次已记录的失败。真实环境仍需验证 Vagrant provider 和 KVM。
 
 ## 八、错误消息格式
 

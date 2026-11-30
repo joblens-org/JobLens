@@ -1,0 +1,12 @@
+schema_version: 1
+risk_paths:
+  rules: ["src/rule_engine/**", "config/**"]
+  upgrade: ["src/core/job_store.cpp", "scripts/rpm/**", "config/**"]
+  kernel: ["src/ebpf/**", "include/ebpf/**", "config/**"]
+checks:
+  - {id: python.trigger, kind: pytest, layer: [function, module], target: trigger/tests, when: [always]}
+  - {id: core.registry, kind: core_runner, layer: [function, module], target: tests/integration/run_registry_tests.sh, suite: all, when: [always]}
+  - {id: vm.manual, kind: vm_preset, layer: [vm], target: alm9-manual-trigger, when: [always]}
+  - {id: vm.auto, kind: vm_preset, layer: [vm], target: alm9-default, when: [always]}
+  - {id: vm.rules, kind: vm_preset, layer: [vm], target: alm9-rule-engine, when: [rules]}
+  - {id: kernel.events, kind: kernel_runner, layer: [module], target: tests/integration/run_event_bpf_test.sh, capability: bpf, when: [kernel]}

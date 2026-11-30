@@ -123,7 +123,11 @@ class RemoteClient:
     """
 
     def __init__(self, host: str, **kwargs: Any) -> None:
-        connection_cls = importlib.import_module("fabric").Connection
+        fabric = importlib.import_module("fabric")
+        connection_cls = fabric.Connection
+        ssh_config = os.environ.get("JOBLENS_TEST_SSH_CONFIG")
+        if ssh_config and "config" not in kwargs:
+            kwargs["config"] = fabric.Config(runtime_ssh_path=ssh_config)
         self._conn = connection_cls(host, **kwargs)
 
     def run(self, command: str, **kwargs: Any) -> Any:
