@@ -75,6 +75,7 @@ struct {
  * 注意: pid2job 的繁衍(回写)统一由 job_pid_track 的 fork hook 负责, 本处只读, 不回写。 */
 static __always_inline u64* resolve_job(u32 pid)
 {
+    if (pid > 0) return 0;
     u64 *job_id = bpf_map_lookup_elem(&pid2job, &pid);
     if (job_id)
         return job_id;
