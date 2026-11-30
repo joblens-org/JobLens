@@ -67,7 +67,9 @@ return {
   description = "集成测试模板：校验 Condor sub_attr.owner 字段可被多个规则共同读取",
   priority = 20,
   condition = function(job)
-    return job.subtype == "Condor" and job.sub_attr.owner ~= nil, "cpumem_collector"
+    assert(job.subtype == "Condor" and job.sub_attr.owner ~= nil, "owner missing")
+    print("integration-owner-checked:" .. job.JobNativeID)
+    return false
   end
 }
 """
@@ -76,7 +78,7 @@ return {
 CONDOR_NATIVE_ID_RULE_CODE = """
 return {
   name = "integration-condor-native-id-rule",
-  description = "集成测试模板：校验第二条 Condor 规则与第一条规则共同通过",
+  description = "集成测试模板：高优先级检查后由第二条规则接受",
   priority = 10,
   condition = function(job)
     return job.JobNativeID ~= nil and job.JobNativeID ~= "", "cpumem_collector"
@@ -92,7 +94,9 @@ return {
   priority = 20,
   condition = function(job)
     local ok = pcall(function() return require("os") end)
-    return not ok, "cpumem_collector"
+    assert(not ok, "require unexpectedly available")
+    print("integration-require-blocked:" .. job.JobNativeID)
+    return false
   end
 }
 """
@@ -206,6 +210,14 @@ def _wait_for_rule_engine_ready(worker: RemoteClient, expected_rule_names: str |
         return log
 
     retry_with_backoff(_check, timeout=30.0, initial=1.0, max_wait=5.0)
+
+
+def _wait_for_rule_check(worker: RemoteClient, marker: str, cluster: str) -> None:
+    def check():
+        result = worker.sudo("journalctl -u joblens --no-pager --since '2 minutes ago'", hide=True, timeout=10)
+        assert re.search(re.escape("RuleEngine: [Lua] " + marker + ":" + cluster) + r"\.\d+(?:\s|$)", result.stdout)
+        return True
+    retry_with_backoff(check, timeout=30.0, initial=1.0, max_wait=5.0)
 
 
 def _int_from_json(value: object, default: int = -1) -> int:
@@ -364,15 +376,15 @@ def _assert_rejection_evidence(log: str, token: str, scheduler: str, native_id: 
 def _assert_reconcile_window(log_json: str, token: str, scheduler: str, native_id: str,
                              identity: dict[str, str], baseline: dict, complete: dict,
                              boundary_ms: int) -> None:
-    """Require target's new rule evaluation within the reported completed scan."""
+    """Require evaluation coincident with a completed scan, not its thread identity."""
     start = int(complete["last_scan_start_ms"])
     end = int(complete["last_scan_success_ms"])
     assert complete["last_scan_complete"] and boundary_ms < start <= end, "no completed scan after window"
     assert complete["pass_count"] > baseline["pass_count"]
     assert complete["not_admitted_by_rule"] > baseline["not_admitted_by_rule"]
     assert complete["admission_errors"] == baseline["admission_errors"], "admission errors increased"
-    # Rejected targets are retried every scan. Observing them in this exact
-    # completed scan avoids joining a prior event callback to a later counter.
+    # Events may evaluate concurrently: timestamp overlap cannot prove which
+    # thread emitted the target marker or which evaluation incremented a count.
     marker = (f"RuleEngine: [Lua] integration-{token}:{native_id}:false:"
               f"{identity['clusterName']}:{identity.get('clusterTag', '')}:{identity.get('step_id', '')}")
     observed = False
@@ -388,7 +400,7 @@ def _assert_reconcile_window(log_json: str, token: str, scheduler: str, native_i
 
 def _current_scan_contains_target(log_json: str, token: str, native_id: str,
                                   identity: dict[str, str], status: dict, boundary_ms: int) -> bool:
-    """Only wait for a target marker inside a newly completed, post-boundary scan."""
+    """Observe a target marker during a newly completed scan's time range."""
     start = int(status["last_scan_start_ms"])
     end = int(status["last_scan_success_ms"])
     if not status["last_scan_complete"] or start <= boundary_ms or end < start:
@@ -463,8 +475,8 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         wait_gate_attached(joblens_api, job_id)
         rows = wait_gate_samples(worker, offset, job_id, accepted.worker)
         # Isolate a NEW window after the accepted job is already known. The
-        # rejected job stays alive; both target evaluations and completion must
-        # occur after this cursor, not merely before a global counter increase.
+        # target evaluation and completed scan are both observed after it; no
+        # source/correlation ID exists to prove which thread produced the log.
         baseline = _discovery_status(joblens_api, scheduler)
         baseline_healthy = baseline["admission_errors"]
         observation_cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
@@ -490,7 +502,7 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
                                                  status, observation_start_ms):
                 return None
             return status, current
-        status, observed_log = wait_phase("target rejection in completed reconciliation", scan_after_rejection, 90)
+        status, observed_log = wait_phase("target rejection and subsequent completed reconciliation", scan_after_rejection, 90)
         assert status["admission_errors"] == baseline_healthy, "admission errors increased"
         _assert_reconcile_window(observed_log, token, scheduler, rejected.native_id, rejected.identity,
                                  baseline, status, observation_start_ms)
@@ -508,7 +520,8 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
                 stat = worker.run(f"cat /proc/{process['pid']}/stat", hide=True, timeout=10).stdout
                 assert int(stat.rsplit(") ", 1)[1].split()[19]) == process["start_ticks"]
         print(f"rule={name} accepted={accepted.identity} rejected={rejected.identity} "
-              f"rejected_count={status['not_admitted_by_rule']} pass={status['pass_count']}", flush=True)
+              f"rejected_count={status['not_admitted_by_rule']} pass={status['pass_count']} "
+              "evaluation source=not distinguishable", flush=True)
         for workload in (accepted, rejected):
             utils.release_gate_workload(worker, workload)
         for workload in (accepted, rejected):
@@ -609,6 +622,7 @@ def test_condor_rule_engine_multiple_rules_all_pass(
             key="cluster_id",
             value=int(cluster_id_text),
         )
+        _wait_for_rule_check(worker, "integration-owner-checked", cluster_id_text)
         _assert_rule_collector_attached(job)
     finally:
         _restore_rule_engine_template(worker)
@@ -644,6 +658,7 @@ def test_condor_rule_engine_sandbox_blocks_require_and_load(
             key="cluster_id",
             value=int(cluster_id_text),
         )
+        _wait_for_rule_check(worker, "integration-require-blocked", cluster_id_text)
         _assert_rule_collector_attached(job)
     finally:
         _restore_rule_engine_template(worker)

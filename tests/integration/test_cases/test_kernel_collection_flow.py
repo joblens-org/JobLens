@@ -1,11 +1,11 @@
 """Production NewIO attribution through the candidate service, never a fixture BPF map."""
 
 import json
+import math
 from contextlib import contextmanager
 from pathlib import PurePosixPath
 import re
 import shlex
-import time
 
 import pytest
 import utils
@@ -51,6 +51,22 @@ def assert_no_file_cross_attribution(lines: list[str], other_job: int, pid: int,
         )
 
 
+def assert_no_foreign_target(lines: list[str], own_job: int, pid: int, path: str) -> None:
+    """The target PID or its unique file must not occur under any other JobID."""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[0] != "NewIOUsageCollector" or parts[1] not in {"process", "file", "file_process"}:
+            continue
+        row = dict(part.split("=", 1) for part in parts[2:] if "=" in part)
+        if row.get("job_id") != str(own_job) and (row.get("pid") == str(pid) or row.get("path") == path):
+            raise AssertionError(f"target attributed to foreign job: {row}")
+
+
+def _require_no_foreign_target(worker, offset: int, own_job: int, workload) -> None:
+    lines = _read_newio_window(worker, offset)
+    assert_no_foreign_target(lines, own_job, workload.worker["pid"], workload.evidence_path[:-5] + ".io")
+
+
 def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str) -> list[tuple[int, int, int, int]]:
     values = []
     for line in lines:
@@ -64,6 +80,19 @@ def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str) -> l
         f"NewIO file counters did not advance for job={job_id} pid={pid} path={path}: {values}"
     )
     return values
+
+
+def assert_control_probe(lines: list[str], job_id: int, pid: int, path: str):
+    try:
+        process = newio_progress(lines, job_id, pid)
+        file_progress = newio_file_progress(lines, job_id, pid, path)
+        summaries = _job_summaries(lines, job_id)
+        assert any(all(b > a for a, b in zip(first, second)) for first, second in zip(summaries, summaries[1:])), (
+            f"control job summary did not advance: {summaries}"
+        )
+    except AssertionError as exc:
+        raise AssertionError(f"control NewIO probe positive missing: {exc}") from exc
+    return process, file_progress, summaries
 
 
 def _start_io_workload(gate_workloads, scheduler: str):
@@ -104,6 +133,19 @@ def _job_summaries(lines: list[str], job_id: int) -> list[tuple[int, int, int, i
     return values
 
 
+def _job_periods(lines: list[str], job_id: int) -> list[float]:
+    periods = []
+    for line in lines:
+        parts = line.split()
+        if parts[:2] != ["NewIOUsageCollector", f"job_id={job_id}"]:
+            continue
+        row = dict(part.split("=", 1) for part in parts[1:] if "=" in part)
+        period = float(row["collect_period"])
+        assert math.isfinite(period) and period >= 0, "invalid control collect_period"
+        periods.append(period)
+    return periods
+
+
 class ControlBaseline:
     """Only newly appended B summaries can establish a stable observation window."""
 
@@ -112,23 +154,25 @@ class ControlBaseline:
         self.stable_seconds = stable_seconds
         self.count = 0
         self.value = None
-        self.since = None
+        self.duration = 0.0
         self.last_lines = []
 
-    def observe(self, lines: list[str], now: float):
+    def observe(self, lines: list[str]):
         assert lines[:len(self.last_lines)] == self.last_lines, "control baseline output changed"
-        self.last_lines = list(lines)
         values = _job_summaries(lines, self.job_id)
         assert len(values) >= self.count, "control summary stream truncated"
         previous_count = self.count
-        for row in values[self.count:]:
+        periods = _job_periods(lines, self.job_id)
+        for period, row in zip(periods[self.count:], values[self.count:]):
             current = row[:2]
             if current != self.value:
                 self.value = current
-                self.since = now
+                self.duration = 0.0
+            else:
+                self.duration += period
         self.count = len(values)
-        if (self.count > previous_count and self.count >= 2 and self.since is not None and
-                now - self.since >= self.stable_seconds):
+        self.last_lines = list(lines)
+        if self.count > previous_count and self.count >= 2 and self.duration >= self.stable_seconds:
             return lines
         return None
 
@@ -142,6 +186,7 @@ def assert_control_summary_isolated(baseline_lines: list[str], after_lines: list
         "control baseline output window changed"
     )
     assert len(after) > len(baseline), "control summary has no post-IO sample"
+    assert sum(_job_periods(after_lines, job_id)[len(baseline):]) > 0, "control post-IO sample has no collect_period"
     target_delta = tuple(b - a for a, b in zip(target_progress[0], target_progress[-1]))
     assert target_delta[0] >= 1024 * 1024 and target_delta[1] >= 1024 * 1024, (
         f"target IO is not large enough to separate control noise: {target_delta}"
@@ -180,15 +225,32 @@ def _started_io(worker, start_path: str):
         yield
     finally:
         # Host owns the root-created marker, including after a lost touch reply.
-        worker.sudo(f"rm -f {shlex.quote(start_path)}", hide=True, timeout=10)
+        paths = (start_path, start_path[:-len(".io-start")] + ".io-stop",
+                 start_path[:-len(".io-start")] + ".io-stopped")
+        worker.sudo("rm -f " + " ".join(shlex.quote(path) for path in paths), hide=True, timeout=10)
+
+
+def _assert_membership(row: dict, workload) -> bool:
+    members = {(item["pid"], item["start_ticks"]) for item in row["pid_identities"]}
+    expected = {(process["pid"], process["start_ticks"]) for process in (workload.parent, workload.worker)}
+    assert expected <= members, f"control job missing process identities: expected={expected} actual={members}"
+    return True
+
+
+def _check_final_io_window(lines: list[str], baseline_lines: list[str], control_id: int,
+                           target_id: int, target_pid: int, target_path: str,
+                           target_progress: list[tuple[int, int, int, int]]) -> None:
+    assert_no_foreign_target(lines, target_id, target_pid, target_path)
+    assert_control_summary_isolated(baseline_lines, lines, control_id, target_progress)
 
 
 @pytest.mark.parametrize("scheduler", ["condor", "slurm"])
 def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, controller, worker, joblens_api):
-    # B is an independently paired CPU-only job. Its fixture owns scheduler cleanup.
+    # Both jobs use the production NewIO probe. B first runs a small independent
+    # IO workload, proves its own attribution, then stays alive without IO.
     if scheduler == "slurm":
         _require_slurm_pair_partition(controller)
-    control = gate_workloads(scheduler, duration=600, slurm_oversubscribe=scheduler == "slurm")
+    control = _start_io_workload(gate_workloads, scheduler)
     target = _start_io_workload(gate_workloads, scheduler)
     target_id = int(utils.wait_gate_job(joblens_api, target)["JobID"])
     control_id = int(utils.wait_gate_job(joblens_api, control)["JobID"])
@@ -199,25 +261,51 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         status = response.json()
         return "new_io_usage" in status["desired_collectors"] and "new_io_usage" in status["applied_collectors"]
     utils.wait_phase("NewIO attached to both jobs", lambda: attached(target_id) and attached(control_id), 60)
-    # Keep startup/attachment IO outside the clean window.  Two equal job
-    # snapshots after both workloads attach establish the control baseline.
+    def membership():
+        response = joblens_api.get(f"/joblens/v2/jobs/{control_id}")
+        assert response.status_code == 200
+        return _assert_membership(response.json(), control)
+    utils.wait_phase("control job process identity membership", membership, 60)
+    probe_offset = utils.sample_offset(worker)
+    control_start = control.evidence_path + ".io-start"
+    control_stop = control.evidence_path + ".io-stop"
+    control_stopped = control.evidence_path + ".io-stopped"
+    with _started_io(worker, control_start):
+        def positive_control():
+            lines = _read_newio_window(worker, probe_offset)
+            return assert_control_probe(lines, control_id, control.worker["pid"], control.evidence_path[:-5] + ".io")
+        control_progress = utils.wait_phase("control production NewIO PID/file positive", positive_control, 60)
+        assert_no_foreign_target(_read_newio_window(worker, probe_offset), control_id, control.worker["pid"],
+                                 control.evidence_path[:-5] + ".io")
+        worker.sudo(f"touch {shlex.quote(control_stop)}", hide=True, timeout=10)
+        utils.wait_phase("control IO stopped", lambda: worker.sudo(
+            f"test -f {shlex.quote(control_stopped)}", hide=True, warn=True, timeout=10).ok, 10)
+        membership()
+    print(f"NewIO control probe job={control_id} pid={control.worker} progress={control_progress}", flush=True)
+
+    # The B probe has stopped and its start/stop markers are removed. Only new
+    # B summaries, timed by production collect_period, establish the baseline.
     offset = utils.sample_offset(worker)
     baseline_tracker = ControlBaseline(control_id, 3.0)
     baseline_end = 0
     def stable_baseline():
         nonlocal baseline_end
         lines = _read_newio_window(worker, offset)
-        result = baseline_tracker.observe(lines, time.monotonic())
+        result = baseline_tracker.observe(lines)
         if result:
             baseline_end = offset + len(("\n".join(result) + "\n").encode("utf-8"))
         return result
     baseline_lines = utils.wait_phase("stable control NewIO baseline before target IO", stable_baseline, 60)
     start_path = target.evidence_path + '.io-start'
     summary_evidence = {}
-    def evidence():
+    def read_active_window():
         lines = _read_newio_window(worker, offset)
-        assert_no_cross_attribution(lines, control_id, target.worker["pid"])
-        assert_no_file_cross_attribution(lines, control_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
+        # A's producer is still alive for this observation; detect a PID/file
+        # attributed to *any* other job immediately, not only explicit B.
+        assert_no_foreign_target(lines, target_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
+        return lines
+    def evidence():
+        lines = read_active_window()
         progress = newio_progress(lines, target_id, target.worker["pid"])
         newio_file_progress(lines, target_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
         assert has_job_snapshot(lines, control_id), "control has no NewIO job snapshot"
@@ -227,9 +315,13 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
     print(f"NewIO control baseline job={control_id} byte_window=[{offset},{baseline_end}) "
           f"summaries={len(_job_summaries(baseline_lines, control_id))}", flush=True)
     with _started_io(worker, start_path):
-        progress, observed_control = utils.wait_phase("production NewIO PID/job counter growth", evidence, 90)
+        try:
+            progress, observed_control = utils.wait_phase("production NewIO PID/job counter growth", evidence, 90)
+        except BaseException:
+            _require_no_foreign_target(worker, offset, target_id, target)
+            raise
         def control_after_target():
-            latest = _read_newio_window(worker, offset)
+            latest = read_active_window()
             if len(_job_summaries(latest, control_id)) <= observed_control:
                 return None
             return latest
@@ -237,15 +329,41 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         assert_control_summary_isolated(baseline_lines, control_lines, control_id, progress)
         summary_evidence["baseline"] = _job_summaries(baseline_lines, control_id)[-1]
         summary_evidence["after"] = _job_summaries(control_lines, control_id)[-1]
-        lines = _read_newio_window(worker, offset)
-        assert_no_cross_attribution(lines, control_id, target.worker["pid"])
-        assert_no_file_cross_attribution(lines, control_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
+        lines = read_active_window()
+        _check_final_io_window(lines, baseline_lines, control_id, target_id, target.worker["pid"],
+                               target.evidence_path[:-5] + ".io", progress)
         stat = worker.run(f"cat /proc/{target.worker['pid']}/stat", hide=True, timeout=10).stdout
         assert int(stat.rsplit(") ", 1)[1].split()[19]) == target.worker["start_ticks"]
         print(f"NewIO target={target.identity} job={target_id} pid={target.worker} progress={progress} "
               f"control={control.identity} job={control_id} summary={summary_evidence}", flush=True)
-        for workload in (target, control):
-            utils.release_gate_workload(worker, workload)
-        for workload in (target, control):
-            utils.wait_phase("scheduler and workload successful completion",
-                             lambda: utils.verify_natural_completion(controller, worker, workload), 120)
+        utils.release_gate_workload(worker, target)
+        utils.wait_phase("target scheduler and workload successful completion",
+                         lambda: utils.verify_natural_completion(controller, worker, target), 120)
+        # A's producer is now stopped. Obtain at least one later B sample, then
+        # drain the writer queue and inspect the full window again.
+        before_final = len(_job_summaries(_read_newio_window(worker, offset), control_id))
+        utils.wait_phase("control sample after target release", lambda: (
+            len(_job_summaries(_read_newio_window(worker, offset), control_id)) > before_final), 30)
+        # Ensure the target collector has detached/drained (or archived) before
+        # asserting the final writer window; target completion alone isn't drain.
+        def target_drained():
+            response = joblens_api.get(f"/joblens/v2/jobs/{target_id}")
+            if response.status_code == 404:
+                return True
+            assert response.status_code == 200
+            if response.json().get("state") == "closing":
+                return False
+            collection = joblens_api.get(f"/joblens/v2/jobs/{target_id}/collection")
+            if collection.status_code == 404:
+                return True
+            assert collection.status_code == 200
+            status = collection.json()
+            return not status["applied_collectors"] and not status.get("draining", False)
+        utils.wait_phase("target collector drain after release", target_drained, 30)
+        utils.wait_writer_idle(worker)
+        final_lines = _read_newio_window(worker, offset)
+        _check_final_io_window(final_lines, baseline_lines, control_id, target_id, target.worker["pid"],
+                               target.evidence_path[:-5] + ".io", progress)
+        utils.release_gate_workload(worker, control)
+        utils.wait_phase("control scheduler and workload successful completion",
+                         lambda: utils.verify_natural_completion(controller, worker, control), 120)

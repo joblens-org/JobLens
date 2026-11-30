@@ -67,12 +67,12 @@ def test_zero_io_control_sample_is_still_a_real_job_snapshot(monkeypatch):
 def test_control_summary_cannot_contain_targets_distinct_io(monkeypatch):
     monkeypatch.setitem(sys.modules, "utils", object())
     flow = module()
-    baseline = ["NewIOUsageCollector job_id=8 rchar=100 wchar=200 syscr=1 syscw=2",
-                "NewIOUsageCollector job_id=8 rchar=100 wchar=200 syscr=1 syscw=2"]
-    clean = baseline + ["NewIOUsageCollector job_id=8 rchar=4096 wchar=4096 syscr=5 syscw=6"]
+    baseline = ["NewIOUsageCollector job_id=8 collect_period=1 rchar=100 wchar=200 syscr=1 syscw=2",
+                "NewIOUsageCollector job_id=8 collect_period=1 rchar=100 wchar=200 syscr=1 syscw=2"]
+    clean = baseline + ["NewIOUsageCollector job_id=8 collect_period=1 rchar=4096 wchar=4096 syscr=5 syscw=6"]
     target = [(0, 0, 0, 0), (4194304, 4194304, 1024, 1024)]
     flow.assert_control_summary_isolated(baseline, clean, 8, target)
-    polluted = baseline + ["NewIOUsageCollector job_id=8 rchar=4194404 wchar=4194504 syscr=1025 syscw=1026"]
+    polluted = baseline + ["NewIOUsageCollector job_id=8 collect_period=1 rchar=4194404 wchar=4194504 syscr=1025 syscw=1026"]
     with pytest.raises(AssertionError, match="summary"):
         flow.assert_control_summary_isolated(baseline, polluted, 8, target)
     with pytest.raises(AssertionError, match="baseline"):
@@ -82,22 +82,102 @@ def test_control_summary_cannot_contain_targets_distinct_io(monkeypatch):
 def test_control_summary_rejects_one_way_megabyte_contamination(monkeypatch):
     monkeypatch.setitem(sys.modules, "utils", object())
     flow = module()
-    baseline = ["NewIOUsageCollector job_id=8 rchar=271360 wchar=22528 syscr=70 syscw=12"] * 2
-    polluted = baseline + ["NewIOUsageCollector job_id=8 rchar=1319936 wchar=22528 syscr=326 syscw=12"]
+    baseline = ["NewIOUsageCollector job_id=8 collect_period=1 rchar=271360 wchar=22528 syscr=70 syscw=12"] * 2
+    polluted = baseline + ["NewIOUsageCollector job_id=8 collect_period=1 rchar=1319936 wchar=22528 syscr=326 syscw=12"]
     with pytest.raises(AssertionError, match="summary"):
         flow.assert_control_summary_isolated(baseline, polluted, 8, [(0, 0, 0, 0), (4194304, 4194304, 1024, 1024)])
+    with pytest.raises(AssertionError, match="collect_period"):
+        flow.assert_control_summary_isolated(baseline, baseline + [baseline[0].replace("collect_period=1", "collect_period=0")],
+                                             8, [(0, 0, 0, 0), (4194304, 4194304, 1024, 1024)])
 
 
 def test_stable_baseline_requires_new_samples_spanning_window(monkeypatch):
     monkeypatch.setitem(sys.modules, "utils", object())
     flow = module()
-    a = "NewIOUsageCollector job_id=8 rchar=271360 wchar=22528 syscr=70 syscw=12"
+    a = "NewIOUsageCollector job_id=8 collect_period=1.5 rchar=271360 wchar=22528 syscr=70 syscw=12"
     tracker = flow.ControlBaseline(8, 3.0)
-    assert tracker.observe([a, a], 0.0) is None
-    assert tracker.observe([a, a], 4.0) is None
-    assert tracker.observe([a, a, a], 4.1) is not None
+    assert tracker.observe([a, a]) is None
+    assert tracker.observe([a, a]) is None
+    assert tracker.observe([a, a, a]) is not None
     with pytest.raises(AssertionError, match="changed"):
-        tracker.observe([a.replace("rchar=271360", "rchar=0"), a, a], 5.0)
+        tracker.observe([a.replace("rchar=271360", "rchar=0"), a, a])
+
+
+def test_wrong_third_job_pid_and_file_are_both_rejected(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    path = "/var/lib/joblens-gate/run/identity.io"
+    with pytest.raises(AssertionError, match="job"):
+        flow.assert_no_foreign_target(["NewIOUsageCollector process job_id=4 pid=23390 rchar=8192"], 7, 23390, path)
+    with pytest.raises(AssertionError, match="job"):
+        flow.assert_no_foreign_target([f"NewIOUsageCollector file job_id=4 path={path} rchar=8192"], 7, 23390, path)
+
+
+def test_baseline_uses_actual_collect_period_not_delayed_delivery(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    def row(period):
+        return f"NewIOUsageCollector job_id=8 collect_period={period} rchar=1 wchar=2 syscr=1 syscw=2"
+    tracker = flow.ControlBaseline(8, 3.0)
+    assert tracker.observe([row(0), row(.1)]) is None
+    assert tracker.observe([row(0), row(.1), row(.1)]) is None
+    assert tracker.observe([row(0), row(.1), row(.1), row(3.0)]) is not None
+
+
+def test_zero_summary_is_not_a_control_probe_positive(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    with pytest.raises(AssertionError, match="control"):
+        flow.assert_control_probe([], 8, 50, "/tmp/control.io")
+
+
+def test_control_positive_needs_real_membership_and_both_probe_views(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    workload = SimpleNamespace(parent={"pid": 49, "start_ticks": 10},
+                               worker={"pid": 50, "start_ticks": 11})
+    with pytest.raises(AssertionError, match="identities"):
+        flow._assert_membership({"pid_identities": [{"pid": 49, "start_ticks": 10}]}, workload)
+    assert flow._assert_membership({"pid_identities": [{"pid": 49, "start_ticks": 10},
+                                                       {"pid": 50, "start_ticks": 11}]}, workload)
+    process = [f"NewIOUsageCollector process job_id=8 pid=50 rchar={n} wchar={n} syscr={n} syscw={n}"
+               for n in (1, 2)]
+    with pytest.raises(AssertionError, match="control"):
+        flow.assert_control_probe(process, 8, 50, "/tmp/control.io")
+    detail = [f"NewIOUsageCollector file_process job_id=8 path=/tmp/control.io pid=50 rchar={n} wchar={n} syscr={n} syscw={n}"
+              for n in (1, 2)]
+    with pytest.raises(AssertionError, match="control"):
+        flow.assert_control_probe(process + detail, 8, 50, "/tmp/control.io")
+    summaries = [f"NewIOUsageCollector job_id=8 collect_period=1 rchar={n} wchar={n} syscr={n} syscw={n}"
+                 for n in (1, 2)]
+    assert flow.assert_control_probe(process + detail + summaries, 8, 50, "/tmp/control.io")
+
+
+def test_final_window_rechecks_summary_and_foreign_ids(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    baseline = ["NewIOUsageCollector job_id=8 collect_period=1 rchar=100 wchar=200 syscr=1 syscw=2"] * 2
+    clean = baseline + ["NewIOUsageCollector job_id=8 collect_period=1 rchar=100 wchar=200 syscr=1 syscw=2"]
+    progress = [(0, 0, 0, 0), (4194304, 4194304, 1024, 1024)]
+    flow._check_final_io_window(clean, baseline, 8, 7, 23390, "/tmp/identity.io", progress)
+    with pytest.raises(AssertionError, match="summary"):
+        flow._check_final_io_window(clean + ["NewIOUsageCollector job_id=8 collect_period=1 rchar=1048676 wchar=200 syscr=257 syscw=2"],
+                                    baseline, 8, 7, 23390, "/tmp/identity.io", progress)
+    with pytest.raises(AssertionError, match="foreign"):
+        flow._check_final_io_window(clean + ["NewIOUsageCollector file job_id=4 path=/tmp/identity.io rchar=8192"],
+                                    baseline, 8, 7, 23390, "/tmp/identity.io", progress)
+
+
+def test_final_summary_pollution_fails_even_if_earlier_window_was_clean(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    baseline = ["NewIOUsageCollector job_id=8 collect_period=1 rchar=100 wchar=200 syscr=1 syscw=2"] * 2
+    clean = baseline + ["NewIOUsageCollector job_id=8 collect_period=1 rchar=100 wchar=200 syscr=1 syscw=2"]
+    target = [(0, 0, 0, 0), (4194304, 4194304, 1024, 1024)]
+    flow.assert_control_summary_isolated(baseline, clean, 8, target)
+    with pytest.raises(AssertionError, match="summary"):
+        flow.assert_control_summary_isolated(baseline, clean + [
+            "NewIOUsageCollector job_id=8 collect_period=1 rchar=1048676 wchar=200 syscr=257 syscw=2"], 8, target)
 
 
 @pytest.mark.parametrize("scheduler", ["condor", "slurm"])
@@ -181,6 +261,38 @@ def test_io_workload_releases_child_and_reports_independent_success(tmp_path):
         assert done == {"result": "success", "reason": "released",
                         "parent": identities["parent"], "worker": identities["worker"]}
         assert start.exists(), "workload must leave the host-owned start marker for host cleanup"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def test_control_io_can_stop_without_exiting_and_markers_remain_host_owned(tmp_path):
+    script = PATH.parent.parent / "test_jobs/kernel_io_gate_workload.py"
+    evidence = tmp_path / "worker.json"
+    process = subprocess.Popen([sys.executable, str(script), str(evidence), "15"])
+    try:
+        deadline = time.monotonic() + 5
+        while not evidence.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        start = Path(str(evidence) + ".io-start")
+        stop = Path(str(evidence) + ".io-stop")
+        stopped = Path(str(evidence) + ".io-stopped")
+        start.touch()
+        deadline = time.monotonic() + 5
+        while (not evidence.with_suffix(".io").exists() or
+               evidence.with_suffix(".io").stat().st_size == 0) and time.monotonic() < deadline:
+            time.sleep(.02)
+        stop.touch()
+        while not stopped.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert stopped.exists() and process.poll() is None
+        before = evidence.with_suffix(".io").stat().st_mtime_ns
+        time.sleep(.15)
+        assert evidence.with_suffix(".io").stat().st_mtime_ns == before
+        Path(str(evidence) + ".finish").touch()
+        assert process.wait(timeout=3) == 0
+        assert start.exists() and stop.exists() and stopped.exists()
     finally:
         if process.poll() is None:
             process.terminate()

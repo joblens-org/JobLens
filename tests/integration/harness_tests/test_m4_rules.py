@@ -187,13 +187,10 @@ def test_slurm_cross_job_pid_in_accepted_sample_remains_failure(monkeypatch):
 @pytest.mark.parametrize("name,job,expected", [
     ("CONDOR_RULE_CODE", {"subtype": "Condor", "sub_attr": {"cluster_id": 3}}, True),
     ("SLURM_RULE_CODE", {"subtype": "Slurm", "sub_attr": {"job_id": 3}}, True),
-    ("CONDOR_OWNER_RULE_CODE", {"subtype": "Condor", "sub_attr": {"owner": "alice"}}, True),
     ("CONDOR_NATIVE_ID_RULE_CODE", {"JobNativeID": "3.0"}, True),
-    ("SANDBOX_REQUIRE_OS_RULE_CODE", {}, True),
     ("SANDBOX_LOAD_RULE_CODE", {}, True),
     ("CONDOR_RULE_CODE", {"subtype": "Slurm", "sub_attr": {"cluster_id": 3}}, False),
     ("SLURM_RULE_CODE", {"subtype": "Condor", "sub_attr": {"job_id": 3}}, False),
-    ("CONDOR_OWNER_RULE_CODE", {"subtype": "Condor", "sub_attr": {}}, False),
     ("CONDOR_NATIVE_ID_RULE_CODE", {"JobNativeID": ""}, False),
 ])
 def test_selected_legacy_rule_returns_bool_and_collector_in_sandbox(monkeypatch, tmp_path, name, job, expected):
@@ -240,3 +237,23 @@ def test_legacy_rule_sudo_keeps_compound_operations_inside_shell(monkeypatch):
     assert commands[0].startswith("mkdir -p ")
     parts = shlex.split(commands[1])
     assert parts[:2] == ["sh", "-c"] and len(parts) == 3
+
+
+@pytest.mark.parametrize("first,second", [
+    ("CONDOR_OWNER_RULE_CODE", "CONDOR_NATIVE_ID_RULE_CODE"),
+    ("SANDBOX_REQUIRE_OS_RULE_CODE", "SANDBOX_LOAD_RULE_CODE"),
+])
+def test_first_rule_rejects_after_observation_and_second_accepts(monkeypatch, tmp_path, first, second):
+    executable = require_lua()
+    rules = load_rule_module(monkeypatch)
+    paths = []
+    for name in (first, second):
+        path = tmp_path / (name + ".lua")
+        path.write_text(getattr(rules, name))
+        paths.append(path)
+    program = ('local a=dofile(arg[1]); local b=dofile(arg[2]); io=nil; require=nil; load=nil; '
+               'local j={subtype="Condor",sub_attr={owner="alice"},JobNativeID="31.0"}; '
+               'local ok, v=pcall(a.condition,j); assert(ok and v==false); '
+               'local ok2, v2, c=pcall(b.condition,j); assert(ok2 and v2==true and c=="cpumem_collector")')
+    subprocess.run([executable, "-", *(str(p) for p in paths)], input=program,
+                   check=True, text=True, capture_output=True)

@@ -21,6 +21,10 @@ def main() -> None:
     deadline = time.monotonic() + duration
     finish = evidence.with_name(evidence.name + ".finish")
     start = evidence.with_name(evidence.name + ".io-start")
+    # B uses a short bounded probe before becoming idle. Keep these files
+    # inside the helper-owned evidence directory so existing cleanup applies.
+    probe_stop = evidence.with_name(evidence.name + ".io-stop")
+    probe_done = evidence.with_name(evidence.name + ".io-stopped")
     done = evidence.with_name(evidence.name + ".done")
     read_fd, write_fd = os.pipe()
     child = os.fork()
@@ -35,6 +39,16 @@ def main() -> None:
                     raise SystemExit("IO start was not requested")
                 time.sleep(0.05)
             while True:
+                if probe_stop.is_file():
+                    probe_done.touch()
+                    while True:
+                        try:
+                            if os.read(read_fd, 1) == b"1":
+                                break
+                        except BlockingIOError:
+                            pass
+                        time.sleep(0.05)
+                    break
                 assert os.pwrite(fd, data, 0) == len(data)
                 assert len(os.pread(fd, len(data), 0)) == len(data)
                 try:

@@ -6,6 +6,7 @@ import time
 
 import pytest
 from fabric import Connection
+from invoke.exceptions import CommandTimedOut
 
 from test_m3_collection_helpers import utils  # noqa: F401
 
@@ -87,6 +88,18 @@ def test_delayed_channel_close_rejects_complete_looking_partial_json(utils, monk
         assert time.monotonic() - start < 0.55
     finally:
         channel.close_done.wait(1)
+
+
+def test_timeout_rejects_partial_result_even_with_valid_exit_status(utils, monkeypatch):
+    channel = Channel(close_delay=0.4, exit_code=0)
+    client = client_with_channel(utils, monkeypatch, channel)
+    try:
+        with utils.phase_deadline("cleanup query", 1.0):
+            with pytest.raises(CommandTimedOut):
+                client.run("condor_q 42 -autoformat ClusterId", timeout=0.05,
+                           hide=True, in_stream=False, warn=True)
+    finally:
+        assert channel.close_done.wait(1)
 
 
 @pytest.mark.parametrize("code", [0, 1, 255])

@@ -128,7 +128,17 @@ class IncompleteRemoteResult(RuntimeError):
 class _PhaseRemote(FabricRemote):
     """Recalculate the timer only after Fabric's session/exec handshake."""
 
+    def kill(self) -> None:
+        # Closing the channel can wake the readers before the timer thread exits.
+        self._timeout_started = True
+        super().kill()
+
+    @property
+    def timed_out(self) -> bool:
+        return getattr(self, "_timeout_started", False) or super().timed_out
+
     def start_timer(self, timeout: float) -> None:
+        self._timeout_started = False
         current = _phase_remaining()
         if current is not None:
             phase, remaining, _ = current
