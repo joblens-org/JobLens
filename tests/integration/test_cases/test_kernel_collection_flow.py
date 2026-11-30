@@ -83,7 +83,11 @@ def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str) -> l
 
 
 def assert_control_probe(lines: list[str], job_id: int, pid: int, path: str):
-    """Require each counter family to grow between the same two B samples."""
+    """Require B summary and probe bytes to grow comparably in two samples.
+
+    The job and per-FD maps are separate reads, so this is an observed
+    magnitude check rather than an atomic attribution proof.
+    """
     blocks = []
     current = None
     for line in lines:
@@ -109,7 +113,13 @@ def assert_control_probe(lines: list[str], job_id: int, pid: int, path: str):
             matched.append(tuple(tuple(int(block[key][name]) for name in names)
                                  for key in ("summary", "process", "file")))
     for first, second in zip(matched, matched[1:]):
-        if all(all(b > a for a, b in zip(before, after)) for before, after in zip(first, second)):
+        deltas = [tuple(b - a for a, b in zip(before, after)) for before, after in zip(first, second)]
+        # Summary and FD counters are separate, non-atomic map reads. Permit
+        # half a 4 KiB workload operation per direction rather than exact
+        # equality or syscall-count synchronization; 1-byte unrelated summary
+        # noise must not validate a real 4 KiB target-file increment.
+        if (all(all(value > 0 for value in delta) for delta in deltas) and
+                all(deltas[0][i] >= max(2048, deltas[2][i] // 2) for i in (0, 1))):
             return matched
     raise AssertionError(f"control NewIO probe positive missing same-block growth: {matched}")
 
@@ -142,14 +152,14 @@ def _wait_control_post_edge(worker, job_id: int) -> int:
     # without relying on wall-clock granularity or delayed FileWriter output.
     utils.wait_writer_idle(worker)
     before = _file_writer_errors(worker)
+    # Capture the file boundary before the journal cursor. Any completed B
+    # samples between these SSH calls are in the file window, but not counted
+    # toward the two post-cursor aggregations below.
+    edge_offset = utils.sample_offset(worker)
     result = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True, timeout=10)
     assert "-- cursor: " in result.stdout
     cursor = result.stdout.rsplit("-- cursor: ", 1)[1].strip()
     assert cursor and "\n" not in cursor
-    # Establish the output baseline after the cursor; even if one earlier B
-    # sample was in flight, two subsequent B lane turns and FIFO delivery ensure
-    # a genuinely post-edge B summary must be appended beyond this point.
-    edge_offset = utils.sample_offset(worker)
     def sample():
         result = worker.sudo(f"journalctl -u joblens --after-cursor={shlex.quote(cursor)} "
                              "--no-pager -o json", hide=True, timeout=10)

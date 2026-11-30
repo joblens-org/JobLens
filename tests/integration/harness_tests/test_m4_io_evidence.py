@@ -140,16 +140,16 @@ def test_control_positive_needs_real_membership_and_both_probe_views(monkeypatch
         flow._assert_membership({"pid_identities": [{"pid": 49, "start_ticks": 10}]}, workload)
     assert flow._assert_membership({"pid_identities": [{"pid": 49, "start_ticks": 10},
                                                        {"pid": 50, "start_ticks": 11}]}, workload)
-    process = [f"NewIOUsageCollector process job_id=8 pid=50 rchar={n} wchar={n} syscr={n} syscw={n}"
-               for n in (1, 2)]
+    process = [f"NewIOUsageCollector process job_id=8 pid=50 rchar={n} wchar={n} syscr={i} syscw={i}"
+               for i, n in enumerate((4096, 8192), 1)]
     with pytest.raises(AssertionError, match="control"):
         flow.assert_control_probe(process, 8, 50, "/tmp/control.io")
-    detail = [f"NewIOUsageCollector file_process job_id=8 path=/tmp/control.io pid=50 rchar={n} wchar={n} syscr={n} syscw={n}"
-              for n in (1, 2)]
+    detail = [f"NewIOUsageCollector file_process job_id=8 path=/tmp/control.io pid=50 rchar={n} wchar={n} syscr={i} syscw={i}"
+              for i, n in enumerate((4096, 8192), 1)]
     with pytest.raises(AssertionError, match="control"):
         flow.assert_control_probe(process + detail, 8, 50, "/tmp/control.io")
-    summaries = [f"NewIOUsageCollector job_id=8 collect_period=1 rchar={n} wchar={n} syscr={n} syscw={n}"
-                 for n in (1, 2)]
+    summaries = [f"NewIOUsageCollector job_id=8 collect_period=1 rchar={n} wchar={n} syscr={i} syscw={i}"
+                 for i, n in enumerate((4096, 8192), 1)]
     assert flow.assert_control_probe([summaries[0], process[0], detail[0], summaries[1], process[1], detail[1]],
                                      8, 50, "/tmp/control.io")
 
@@ -168,6 +168,55 @@ def test_control_probe_cannot_borrow_summary_growth_from_earlier_blocks(monkeypa
         flow.assert_control_probe(lines, 8, 50, "/tmp/control.io")
     good = [summary(4096), *detail(4096), summary(8192), *detail(8192)]
     assert flow.assert_control_probe(good, 8, 50, "/tmp/control.io")
+
+
+def test_control_probe_rejects_one_byte_summary_for_four_kib_probe(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    def block(summary, detail, calls):
+        return [f"NewIOUsageCollector job_id=8 collect_period=1 rchar={summary} wchar={summary} syscr={calls} syscw={calls}",
+                f"NewIOUsageCollector process job_id=8 pid=50 rchar={detail} wchar={detail} syscr={calls} syscw={calls}",
+                f"NewIOUsageCollector file_process job_id=8 path=/tmp/control.io pid=50 rchar={detail} wchar={detail} syscr={calls} syscw={calls}"]
+    with pytest.raises(AssertionError, match="control"):
+        flow.assert_control_probe(block(1_000_000, 4096, 1) + block(1_000_001, 8192, 2), 8, 50, "/tmp/control.io")
+    assert flow.assert_control_probe(block(1_000_000, 4096, 1) + block(1_002_048, 8192, 2), 8, 50, "/tmp/control.io")
+
+
+def test_post_edge_offset_precedes_cursor_when_two_samples_arrive_between(monkeypatch):
+    events = []
+    log = []
+    output = []
+    writer = {"name": "file_writer", "rejected_full": 0, "rejected_too_large": 0,
+              "rejected_closed": 0, "rejected_invalid": 0, "rejected_failed": 0, "flush_errors": 0}
+    class Worker:
+        def sudo(self, command, **kwargs):
+            if "--show-cursor" in command:
+                events.append("cursor")
+                return SimpleNamespace(stdout=f"-- cursor: {len(log)}\n")
+            if "--after-cursor" in command:
+                cursor = int(command.split("--after-cursor=", 1)[1].split()[0])
+                return SimpleNamespace(stdout="\n".join(log[cursor:]))
+            raise AssertionError(command)
+    def append_samples():
+        for _ in range(2):
+            log.append(json.dumps({"MESSAGE": "NewIOUsageCollector: detail aggregation job_id=8 details=true"}))
+            output.append("NewIOUsageCollector job_id=8 collect_period=1 rchar=0 wchar=0 syscr=0 syscw=0")
+    def offset(worker):
+        events.append("offset")
+        append_samples()  # Exact old race: output generated before next SSH call.
+        return 0
+    def wait(phase, callback, timeout):
+        assert not callback(), "samples before the cursor must not pass the edge"
+        append_samples()
+        assert callback(), "fresh post-cursor samples must satisfy the edge"
+    fake = SimpleNamespace(wait_phase=wait, wait_writer_idle=lambda worker: None,
+                           sample_offset=offset,
+                           writer_output_status=lambda worker: {"process_run_id": "run", "writers": [writer]})
+    monkeypatch.setitem(sys.modules, "utils", fake)
+    flow = module()
+    monkeypatch.setattr(flow, "_read_newio_window", lambda worker, pos: output[pos:])
+    assert flow._wait_control_post_edge(Worker(), 8) == 0
+    assert events == ["offset", "cursor"]
 
 
 def test_post_edge_requires_real_same_job_sample_not_late_old_line(monkeypatch):
