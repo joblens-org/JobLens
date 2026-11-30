@@ -7,7 +7,7 @@ output=$2
 mkdir -- "$output"
 cd "$root"
 status=0
-docker run --rm --privileged -v "$root:/workspace" -w /workspace almalinux:9 bash -s > "$output/kernel.log" 2>&1 <<'CONTAINER' || status=$?
+docker run --rm -i --privileged -v "$root:/workspace" -w /workspace almalinux:9 bash -s > "$output/kernel.log" 2>&1 <<'CONTAINER' || status=$?
 set -euo pipefail
 bash scripts/install-deps.sh
 dnf install -y strace util-linux shadow-utils
@@ -32,4 +32,7 @@ printf 'KERNEL_NETNS_EXIT=%s\n' "$net"
 (( event == 0 && batch == 0 && net == 0 ))
 CONTAINER
 tail -n 80 "$output/kernel.log"
+grep -Eq '^KERNEL_EVENT_EXIT=[0-9]+$' "$output/kernel.log" || exit 1
+grep -Eq '^KERNEL_BATCH_EXIT=[0-9]+$' "$output/kernel.log" || exit 1
+grep -Eq '^KERNEL_NETNS_EXIT=[0-9]+$' "$output/kernel.log" || exit 1
 exit "$status"
