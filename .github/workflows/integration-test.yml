@@ -39,11 +39,6 @@ on:
         required: false
         default: false
         type: boolean
-      m0_fail_preflight:
-        description: 'Temporary M0 probe: withhold the Condor demo submit file after building the RPM'
-        required: false
-        default: false
-        type: boolean
   pull_request:
     branches: [main, develop]
     paths:
@@ -60,8 +55,6 @@ jobs:
     name: Integration Test (KVM + Vagrant)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    permissions:
-      contents: read
 
     env:
       KEEP_VMS: ${{ inputs.strict_gate && '0' || vars.KEEP_VMS || '0' }}
@@ -74,7 +67,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-          persist-credentials: false
 
       # ─── Step 1: 安装宿主依赖 (KVM + libvirt + Vagrant) ────
       - name: 安装宿主依赖
@@ -88,21 +80,11 @@ jobs:
           virsh -c qemu:///system list 2>/dev/null && echo "✓ libvirt 连接正常" || echo "✗ libvirt 连接失败"
           echo "==="
 
-      - name: M0 验证 KVM 宿主
-        id: m0_kvm_host
-        run: |
-          uname -rs
-          python3 -c 'import fcntl; dev=open("/dev/kvm", "rb+"); version=fcntl.ioctl(dev, 0xAE00, 0); assert version == 12, version; print(f"M0_KVM_API={version}")'
-          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
-          test -z "${domains//[[:space:]]/}"
-          echo "M0_DOMAINS_BEFORE=0"
-
       # ─── Step 2: 构建统一 RPM 包 (Core C++ Agent + Python Trigger 合一) ──
       - name: 构建统一 RPM (AlmaLinux 9 容器, build-unified-rpm.sh)
         run: |
           echo "=== 在 AlmaLinux 9 容器内构建统一 RPM (Core + Trigger) ==="
           docker run --rm --privileged \
-            -e JOBLENS_BUILD_ID="${GITHUB_SHA:0:7}" \
             -v "$(pwd)":/workspace -w /workspace \
             almalinux:9 bash -c "
               set -euo pipefail
@@ -132,14 +114,6 @@ jobs:
           echo "=== RPM 内容清单 ==="
           rpm -qpl "$RPM" | grep -E '/usr/bin/JobLens|gunicorn|\.service$|config\.yaml' || true
           echo "==="
-          sha=$(sha256sum -- "$RPM")
-          sha=${sha%% *}
-          echo "M0_RPM_SHA256=$sha"
-          rpm -qp --qf 'M0_RPM_NEVRA=%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' "$RPM"
-          {
-            echo "JOBLENS_GATE_CANDIDATE_SHA=$GITHUB_SHA"
-            echo "JOBLENS_GATE_RPM_SHA256=$sha"
-          } >> "$GITHUB_ENV"
 
       # ─── Step 3: 集成测试 (run_preset — 完整生命周期) ──────
       - name: 集成测试 (run_preset)
@@ -148,7 +122,6 @@ jobs:
         env:
           PRESET_SELECTOR: ${{ github.event.inputs.preset || 'alm9-*' }}
           JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/joblens-gate-cleanup-${{ github.run_id }}-${{ github.run_attempt }}
-          M0_FAIL_PREFLIGHT: ${{ inputs.m0_fail_preflight && '1' || '0' }}
         run: |
           rm -f -- "${JOBLENS_GATE_CLEANUP_HANDOFF}" "${JOBLENS_GATE_CLEANUP_HANDOFF}.defer"
           mkdir -- "${JOBLENS_GATE_CLEANUP_HANDOFF}.armed"
@@ -176,48 +149,6 @@ jobs:
           gate_args=()
           if [[ "${STRICT_GATE}" == "1" ]]; then
             gate_args+=(--gate)
-          fi
-          held_submit=''
-          monitor=''
-          finish_probe() {
-            local status=$?
-            if [[ -n "$monitor" ]]; then
-              kill "$monitor" 2>/dev/null || true
-              wait "$monitor" 2>/dev/null || true
-            fi
-            if [[ -n "$held_submit" ]]; then
-              mv -- "$held_submit" test_jobs/helloworld.condor || status=1
-            fi
-            exit "$status"
-          }
-          trap finish_probe EXIT
-          if [[ "${M0_FAIL_PREFLIGHT:-0}" == 1 ]]; then
-            hold_file=$(mktemp "$RUNNER_TEMP/m0-withheld-submit.XXXXXXXX")
-            mv -- test_jobs/helloworld.condor "$hold_file"
-            held_submit=$hold_file
-            echo 'M0_EXPECTED_PREFLIGHT_FAILURE=condor_submit_missing_demo'
-          fi
-          if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-            (
-              for _ in {1..700}; do
-                active=0
-                domains=$(timeout 8s virsh -c qemu:///system list --name 2>/dev/null) || domains=''
-                while IFS= read -r domain; do
-                  if [[ -n "$domain" ]]; then
-                    xml=$(timeout 8s virsh -c qemu:///system dumpxml "$domain" 2>/dev/null) || xml=''
-                    if [[ "$xml" == "<domain type='kvm'"* ]]; then
-                      active=$((active + 1))
-                    fi
-                  fi
-                done <<< "$domains"
-                if [[ "$active" == 2 ]]; then
-                  echo 'M0_ACTIVE_KVM_GUESTS=2' > "$REPORT_ROOT/m0-kvm-proof.txt"
-                  exit 0
-                fi
-                sleep 3
-              done
-            ) &
-            monitor=$!
           fi
           if [[ "${PRESET_SELECTOR}" == *"*"* || "${PRESET_SELECTOR}" == *"?"* || "${PRESET_SELECTOR}" == *"["* ]]; then
             python3 ./run_preset.py --match "${PRESET_SELECTOR}" --report-dir "${REPORT_ROOT}" "${gate_args[@]}"
@@ -322,14 +253,3 @@ jobs:
           else
             echo "无可用 Vagrant 状态；runner 已清理或在 VM 启动前失败"
           fi
-
-      - name: M0 验证两台 KVM guest 已销毁
-        id: m0_verify_cleanup
-        if: always() && steps.run_preset.outputs.report_root != ''
-        env:
-          REPORT_ROOT: ${{ steps.run_preset.outputs.report_root }}
-        run: |
-          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
-          test -z "${domains//[[:space:]]/}"
-          echo 'M0_DOMAINS_AFTER=0'
-          grep -Fx 'M0_ACTIVE_KVM_GUESTS=2' "$REPORT_ROOT/m0-kvm-proof.txt"

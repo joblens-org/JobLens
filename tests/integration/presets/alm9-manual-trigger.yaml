@@ -49,6 +49,3 @@ tests:
     - test_cases/test_05_trigger_api.py
     - test_cases/test_07_manual_trigger_tracking.py
   pytest_args: "-v --tb=short"
-  # Temporary M0 hosted protocol probe; the normal preset remains on develop.
-  required_cases:
-    - test_cases/test_01_health.py::test_systemd_service_active
