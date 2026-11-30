@@ -83,16 +83,87 @@ def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str) -> l
 
 
 def assert_control_probe(lines: list[str], job_id: int, pid: int, path: str):
-    try:
-        process = newio_progress(lines, job_id, pid)
-        file_progress = newio_file_progress(lines, job_id, pid, path)
-        summaries = _job_summaries(lines, job_id)
-        assert any(all(b > a for a, b in zip(first, second)) for first, second in zip(summaries, summaries[1:])), (
-            f"control job summary did not advance: {summaries}"
-        )
-    except AssertionError as exc:
-        raise AssertionError(f"control NewIO probe positive missing: {exc}") from exc
-    return process, file_progress, summaries
+    """Require each counter family to grow between the same two B samples."""
+    blocks = []
+    current = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != "NewIOUsageCollector":
+            continue
+        if parts[1].startswith("job_id="):
+            row = dict(field.split("=", 1) for field in parts[1:] if "=" in field)
+            current = {"job": row.get("job_id"), "summary": row, "process": None, "file": None}
+            blocks.append(current)
+        elif current is not None and parts[1] in {"process", "file_process"}:
+            row = dict(field.split("=", 1) for field in parts[2:] if "=" in field)
+            if row.get("job_id") != current["job"] or row.get("pid") != str(pid):
+                continue
+            if parts[1] == "process":
+                current["process"] = row
+            elif row.get("path") == path:
+                current["file"] = row
+    names = ("rchar", "wchar", "syscr", "syscw")
+    matched = []
+    for block in blocks:
+        if block["job"] == str(job_id) and block["process"] is not None and block["file"] is not None:
+            matched.append(tuple(tuple(int(block[key][name]) for name in names)
+                                 for key in ("summary", "process", "file")))
+    for first, second in zip(matched, matched[1:]):
+        if all(all(b > a for a, b in zip(before, after)) for before, after in zip(first, second)):
+            return matched
+    raise AssertionError(f"control NewIO probe positive missing same-block growth: {matched}")
+
+
+def _post_edge_b_sample(journal_json: str, job_id: int) -> bool:
+    """Two fresh B aggregations prove the earlier B callback finished emitting."""
+    marker = f"NewIOUsageCollector: detail aggregation job_id={job_id} "
+    count = 0
+    for line in journal_json.splitlines():
+        entry = json.loads(line)
+        if marker in entry["MESSAGE"]:
+            count += 1
+    return count >= 2
+
+
+def _file_writer_errors(worker):
+    state = utils.writer_output_status(worker)
+    writers = [writer for writer in state["writers"] if writer["name"] == "file_writer"]
+    assert len(writers) == 1, "file_writer missing or ambiguous"
+    writer = writers[0]
+    fields = ("rejected_full", "rejected_too_large", "rejected_closed", "rejected_invalid",
+              "rejected_failed", "flush_errors")
+    return state["process_run_id"], tuple(int(writer[field]) for field in fields)
+
+
+def _wait_control_post_edge(worker, job_id: int) -> int:
+    """Observe two real B aggregations after a cursor fixed beyond A drain."""
+    # A collector drain has already completed on the worker before this
+    # cursor is acquired. All following journal entries are causal successors,
+    # without relying on wall-clock granularity or delayed FileWriter output.
+    utils.wait_writer_idle(worker)
+    before = _file_writer_errors(worker)
+    result = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True, timeout=10)
+    assert "-- cursor: " in result.stdout
+    cursor = result.stdout.rsplit("-- cursor: ", 1)[1].strip()
+    assert cursor and "\n" not in cursor
+    # Establish the output baseline after the cursor; even if one earlier B
+    # sample was in flight, two subsequent B lane turns and FIFO delivery ensure
+    # a genuinely post-edge B summary must be appended beyond this point.
+    edge_offset = utils.sample_offset(worker)
+    def sample():
+        result = worker.sudo(f"journalctl -u joblens --after-cursor={shlex.quote(cursor)} "
+                             "--no-pager -o json", hide=True, timeout=10)
+        return _post_edge_b_sample(result.stdout, job_id)
+    utils.wait_phase("control production sampling after target drain", sample, 30)
+    # The same periodic collector lane serializes B's next sample: a later B
+    # aggregation means the earlier post-cursor B sample completed emission.
+    # A successful enqueue and flush are required to link that aggregation to
+    # the final FileWriter read, not just an empty or failed queue.
+    utils.wait_writer_idle(worker)
+    assert _file_writer_errors(worker) == before, "file_writer rejected or failed post-edge output"
+    new_lines = _read_newio_window(worker, edge_offset)
+    assert has_job_snapshot(new_lines, job_id), "post-edge B summary not written"
+    return edge_offset
 
 
 def _start_io_workload(gate_workloads, scheduler: str):
@@ -339,11 +410,8 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         utils.release_gate_workload(worker, target)
         utils.wait_phase("target scheduler and workload successful completion",
                          lambda: utils.verify_natural_completion(controller, worker, target), 120)
-        # A's producer is now stopped. Obtain at least one later B sample, then
-        # drain the writer queue and inspect the full window again.
-        before_final = len(_job_summaries(_read_newio_window(worker, offset), control_id))
-        utils.wait_phase("control sample after target release", lambda: (
-            len(_job_summaries(_read_newio_window(worker, offset), control_id)) > before_final), 30)
+        # A's producer is now stopped. Drain its collector before placing the
+        # B observation edge, then inspect the full FileWriter window.
         # Ensure the target collector has detached/drained (or archived) before
         # asserting the final writer window; target completion alone isn't drain.
         def target_drained():
@@ -360,8 +428,11 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
             status = collection.json()
             return not status["applied_collectors"] and not status.get("draining", False)
         utils.wait_phase("target collector drain after release", target_drained, 30)
+        post_edge_offset = _wait_control_post_edge(worker, control_id)
         utils.wait_writer_idle(worker)
         final_lines = _read_newio_window(worker, offset)
+        post_edge_lines = _read_newio_window(worker, post_edge_offset)
+        assert has_job_snapshot(post_edge_lines, control_id), "final B post-edge summary missing"
         _check_final_io_window(final_lines, baseline_lines, control_id, target_id, target.worker["pid"],
                                target.evidence_path[:-5] + ".io", progress)
         utils.release_gate_workload(worker, control)

@@ -150,7 +150,111 @@ def test_control_positive_needs_real_membership_and_both_probe_views(monkeypatch
         flow.assert_control_probe(process + detail, 8, 50, "/tmp/control.io")
     summaries = [f"NewIOUsageCollector job_id=8 collect_period=1 rchar={n} wchar={n} syscr={n} syscw={n}"
                  for n in (1, 2)]
-    assert flow.assert_control_probe(process + detail + summaries, 8, 50, "/tmp/control.io")
+    assert flow.assert_control_probe([summaries[0], process[0], detail[0], summaries[1], process[1], detail[1]],
+                                     8, 50, "/tmp/control.io")
+
+
+def test_control_probe_cannot_borrow_summary_growth_from_earlier_blocks(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    def summary(n):
+        return f"NewIOUsageCollector job_id=8 collect_period=1 rchar={n} wchar={n} syscr={n} syscw={n}"
+    def detail(n):
+        return [f"NewIOUsageCollector process job_id=8 pid=50 rchar={n} wchar={n} syscr={n} syscw={n}",
+                f"NewIOUsageCollector file_process job_id=8 path=/tmp/control.io pid=50 rchar={n} wchar={n} syscr={n} syscw={n}"]
+    lines = [summary(100), summary(200), summary(200), *detail(4096),
+             summary(200), *detail(8192)]
+    with pytest.raises(AssertionError, match="control"):
+        flow.assert_control_probe(lines, 8, 50, "/tmp/control.io")
+    good = [summary(4096), *detail(4096), summary(8192), *detail(8192)]
+    assert flow.assert_control_probe(good, 8, 50, "/tmp/control.io")
+
+
+def test_post_edge_requires_real_same_job_sample_not_late_old_line(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    other = json.dumps({"__REALTIME_TIMESTAMP": "3000001",
+                        "MESSAGE": "NewIOUsageCollector: detail aggregation job_id=9 include_process_details=true"})
+    fresh = json.dumps({"__REALTIME_TIMESTAMP": "3000001",
+                        "MESSAGE": "NewIOUsageCollector: detail aggregation job_id=8 include_process_details=true"})
+    later = json.dumps({"__REALTIME_TIMESTAMP": "4000001",
+                        "MESSAGE": "NewIOUsageCollector: detail aggregation job_id=8 include_process_details=true"})
+    assert not flow._post_edge_b_sample(other, 8)
+    assert not flow._post_edge_b_sample(other + "\n" + fresh, 8)
+    assert flow._post_edge_b_sample(other + "\n" + fresh + "\n" + later, 8)
+
+
+def test_post_edge_barrier_checks_writer_and_never_accepts_old_output(monkeypatch):
+    events = []
+    class Worker:
+        def sudo(self, command, **kwargs):
+            events.append(command)
+            if "--show-cursor" in command:
+                return SimpleNamespace(stdout="-- cursor: safe-edge-cursor\n")
+            if "--after-cursor" in command:
+                assert "-u joblens" in command and "safe-edge-cursor" in command
+                token = "NewIOUsageCollector: detail aggregation job_id=8 "
+                rows = [
+                    {"__REALTIME_TIMESTAMP": "3000001", "MESSAGE": token},
+                ]
+                return SimpleNamespace(stdout="\n".join(json.dumps(row) for row in rows))
+            raise AssertionError(command)
+    def wait(phase, callback, timeout):
+        assert not callback(), "one B aggregation cannot satisfy the barrier"
+        raise TimeoutError("no post-edge collection")
+    state = {"process_run_id": "run", "writers": [{"name": "file_writer", "rejected_full": 0,
+             "rejected_too_large": 0, "rejected_closed": 0, "rejected_invalid": 0,
+             "rejected_failed": 0, "flush_errors": 0}]}
+    fake = SimpleNamespace(wait_phase=wait, wait_writer_idle=lambda worker: events.append("idle"),
+                           sample_offset=lambda worker: 50,
+                           writer_output_status=lambda worker: state)
+    monkeypatch.setitem(sys.modules, "utils", fake)
+    flow = module()
+    with pytest.raises(TimeoutError, match="post-edge"):
+        flow._wait_control_post_edge(Worker(), 8)
+    assert events.count("idle") == 1  # initial fence only; no false post-edge completion
+
+
+def test_post_edge_reject_or_flush_error_is_not_a_successful_barrier(monkeypatch):
+    entries = [json.dumps({"MESSAGE": "NewIOUsageCollector: detail aggregation job_id=8 include_process_details=true"})] * 2
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout="-- cursor: safe\n" if "--show-cursor" in command else "\n".join(entries))
+    writer = {"name": "file_writer", "rejected_full": 0, "rejected_too_large": 0,
+              "rejected_closed": 0, "rejected_invalid": 0, "rejected_failed": 0, "flush_errors": 0}
+    state = {"process_run_id": "run", "writers": [writer]}
+    def wait(phase, callback, timeout):
+        assert callback()
+        writer["flush_errors"] = 1
+    fake = SimpleNamespace(wait_phase=wait, wait_writer_idle=lambda worker: True,
+                           sample_offset=lambda worker: 50,
+                           writer_output_status=lambda worker: state)
+    monkeypatch.setitem(sys.modules, "utils", fake)
+    flow = module()
+    with pytest.raises(AssertionError, match="file_writer"):
+        flow._wait_control_post_edge(Worker(), 8)
+
+
+def test_post_edge_barrier_requires_written_b_summary_beyond_cursor_offset(monkeypatch):
+    entries = [json.dumps({"MESSAGE": "NewIOUsageCollector: detail aggregation job_id=8 include_process_details=true"})] * 2
+    class Worker:
+        def sudo(self, command, **kwargs):
+            if "--show-cursor" in command:
+                return SimpleNamespace(stdout="-- cursor: safe\n")
+            return SimpleNamespace(stdout="\n".join(entries))
+    writer = {"name": "file_writer", "rejected_full": 0, "rejected_too_large": 0,
+              "rejected_closed": 0, "rejected_invalid": 0, "rejected_failed": 0, "flush_errors": 0}
+    fake = SimpleNamespace(wait_phase=lambda phase, callback, timeout: callback(),
+                           wait_writer_idle=lambda worker: True, sample_offset=lambda worker: 50,
+                           writer_output_status=lambda worker: {"process_run_id": "run", "writers": [writer]})
+    monkeypatch.setitem(sys.modules, "utils", fake)
+    flow = module()
+    monkeypatch.setattr(flow, "_read_newio_window", lambda worker, offset: [])
+    with pytest.raises(AssertionError, match="summary not written"):
+        flow._wait_control_post_edge(Worker(), 8)
+    monkeypatch.setattr(flow, "_read_newio_window", lambda worker, offset: [
+        "NewIOUsageCollector job_id=8 collect_period=1 rchar=0 wchar=0 syscr=0 syscw=0"])
+    flow._wait_control_post_edge(Worker(), 8)
 
 
 def test_final_window_rechecks_summary_and_foreign_ids(monkeypatch):
