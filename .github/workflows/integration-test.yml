@@ -34,6 +34,7 @@ on:
           - alm9-default
           - alm9-manual-trigger
           - alm9-rule-engine
+          - alm9-kernel-attribution
       strict_gate:
         description: 'Require explicit required_cases and strict evidence'
         required: false
@@ -55,6 +56,8 @@ jobs:
     name: Integration Test (KVM + Vagrant)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
 
     env:
       KEEP_VMS: ${{ inputs.strict_gate && '0' || vars.KEEP_VMS || '0' }}
@@ -67,6 +70,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       # ─── Step 1: 安装宿主依赖 (KVM + libvirt + Vagrant) ────
       - name: 安装宿主依赖
@@ -85,6 +89,7 @@ jobs:
         run: |
           echo "=== 在 AlmaLinux 9 容器内构建统一 RPM (Core + Trigger) ==="
           docker run --rm --privileged \
+            -e JOBLENS_BUILD_ID="${GITHUB_SHA:0:7}" \
             -v "$(pwd)":/workspace -w /workspace \
             almalinux:9 bash -c "
               set -euo pipefail
@@ -112,6 +117,13 @@ jobs:
           rpm -qp "$RPM" 2>/dev/null && echo "✓ RPM 格式有效"
           echo ""
           echo "=== RPM 内容清单 ==="
+          vm_probe_rpm_sha=$(sha256sum -- "$RPM")
+          vm_probe_rpm_sha=${vm_probe_rpm_sha%% *}
+          vm_probe_rpm_nevra=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$RPM")
+          printf 'VM_CANDIDATE_SHA=%s\nVM_RPM_SHA256=%s\nVM_RPM_NEVRA=%s\n' "$GITHUB_SHA" "$vm_probe_rpm_sha" "$vm_probe_rpm_nevra"
+          {
+            echo "JOBLENS_GATE_RPM_NEVRA=$vm_probe_rpm_nevra"
+          } >> "$GITHUB_ENV"
           rpm -qpl "$RPM" | grep -E '/usr/bin/JobLens|gunicorn|\.service$|config\.yaml' || true
           echo "==="
           mapfile -t candidates < <(find tests/integration/rpms -maxdepth 1 -type f -name 'joblens-[0-9]*.rpm')
@@ -132,6 +144,11 @@ jobs:
         run: |
           rm -f -- "${JOBLENS_GATE_CLEANUP_HANDOFF}" "${JOBLENS_GATE_CLEANUP_HANDOFF}.defer"
           mkdir -- "${JOBLENS_GATE_CLEANUP_HANDOFF}.armed"
+          [[ -c /dev/kvm ]]
+          python3 -c 'import fcntl; dev=open("/dev/kvm", "rb+"); version=fcntl.ioctl(dev, 0xAE00, 0); assert version == 12, version; print(f"VM_KVM_API={version}")'
+          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
+          test -z "${domains//[[:space:]]/}"
+          echo 'VM_DOMAINS_BEFORE=0'
           REPORT_ROOT=$(mktemp -d "${RUNNER_TEMP}/joblens-evidence-XXXXXXXX")
           echo "report_root=${REPORT_ROOT}" >> "${GITHUB_OUTPUT}"
           echo "=== 预下载 Vagrant box (加速首次启动) ==="
@@ -156,6 +173,28 @@ jobs:
           gate_args=()
           if [[ "${STRICT_GATE}" == "1" ]]; then
             gate_args+=(--gate)
+          fi
+          observe_kvm() {
+            local domains domain xml active
+            while true; do
+              active=0
+              domains=$(timeout 8s virsh -c qemu:///system list --name) || return 1
+              while IFS= read -r domain; do
+                [[ -n "$domain" ]] || continue
+                xml=$(timeout 8s virsh -c qemu:///system dumpxml "$domain") || continue
+                if [[ "$xml" == "<domain type='kvm'"* ]]; then active=$((active + 1)); fi
+              done <<< "$domains"
+              if [[ "$active" == 2 ]]; then
+                echo 'VM_ACTIVE_KVM_GUESTS=2' > "$REPORT_ROOT/kvm-proof.txt"
+                return 0
+              fi
+              sleep 3
+            done
+          }
+          if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+            observe_kvm &
+            kvm_observer=$!
+            trap 'kill "$kvm_observer" 2>/dev/null || true; wait "$kvm_observer" 2>/dev/null || true' EXIT
           fi
           if [[ "${PRESET_SELECTOR}" == *"*"* || "${PRESET_SELECTOR}" == *"?"* || "${PRESET_SELECTOR}" == *"["* ]]; then
             python3 ./run_preset.py --match "${PRESET_SELECTOR}" --report-dir "${REPORT_ROOT}" "${gate_args[@]}"
@@ -260,3 +299,13 @@ jobs:
           else
             echo "无可用 Vagrant 状态；runner 已清理或在 VM 启动前失败"
           fi
+
+      - name: 验收后核对宿主的 VM 清理结果
+        if: always() && steps.run_preset.outputs.report_root != ''
+        env:
+          REPORT_ROOT: ${{ steps.run_preset.outputs.report_root }}
+        run: |
+          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
+          test -z "${domains//[[:space:]]/}"
+          echo 'VM_DOMAINS_AFTER=0'
+          grep -Fx 'VM_ACTIVE_KVM_GUESTS=2' "$REPORT_ROOT/kvm-proof.txt"
