@@ -10,7 +10,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -72,7 +72,9 @@ assert dict(phases['without_netlink']) == dict(fd_scans=1, net_tables=4), dict(p
 print('Verified one FD scan/PID, one table set/namespace and one query/shared TCP socket')
 PY
 fi
-if command -v unshare >/dev/null 2>&1 && unshare --user --map-root-user --net true 2>/dev/null; then
+if [[ ${JOBLENS_GATE_FAST:-0} == 1 && ${JOBLENS_REQUIRE_NETNS:-0} != 1 ]]; then
+    gate_record_optional netns NOT_RUN "delegated to required netns gate"
+elif command -v unshare >/dev/null 2>&1 && unshare --user --map-root-user --net true 2>/dev/null; then
     timeout 30 unshare --user --map-root-user "$work/test" --namespace-race
 elif [[ ${JOBLENS_REQUIRE_NETNS:-0} == 1 ]]; then
     printf '%s\n' 'FAIL namespace switch regression: user/network namespaces are unavailable' >&2

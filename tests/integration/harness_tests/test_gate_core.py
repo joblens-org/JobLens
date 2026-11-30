@@ -111,6 +111,9 @@ def test_plan_selects_only_requested_row_and_writes_bound_evidence(sandbox, tmp_
     assert record["candidate_sha"] == plan_for([checks[1]], root)["candidate_sha"]
     assert record["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
     assert record["exit_code"] == 0 and record["duration_seconds"] >= 0
+    assert len(record["test_processes"]) == 1
+    assert record["test_processes"][0]["binary"].endswith("/test")
+    assert record["test_processes"][0]["exit_code"] == 0
     assert (evidence / "core.beta.log").read_text().strip() == "fixture test executed"
     assert not (evidence / "core.alpha.json").exists()
 
@@ -272,6 +275,84 @@ def test_local_mode_allows_dirty_checkout(sandbox):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "LOCAL mode; not PR evidence" in result.stdout
     assert len(calls.read_text().splitlines()) == 2
+
+
+def test_fast_net_namespace_outcome_is_structured_not_inferred_from_output(sandbox, tmp_path):
+    root, build, checks, _, env = sandbox
+    runner = root / checks[0]["target"]
+    runner.write_text(runner.read_text() +
+                      'gate_record_optional netns NOT_RUN "delegated to required netns gate"\n')
+    commit_fixture(root)
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(plan_for(checks[:1], root)))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    env.update(JOBLENS_GATE_PLAN=str(plan), JOBLENS_GATE_EVIDENCE_DIR=str(evidence))
+    result = run_gate(root, build, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    record = json.loads((evidence / "core.alpha.json").read_text())
+    assert record["optional_tests"] == [{"name": "netns", "result": "NOT_RUN",
+                                         "reason": "delegated to required netns gate"}]
+
+
+def test_optional_result_cannot_replace_required_binary_execution(sandbox, tmp_path):
+    root, build, checks, _, env = sandbox
+    runner = root / checks[0]["target"]
+    runner.write_text('#!/bin/bash\nroot=$(cd "$(dirname "$0")/../.." && pwd)\n'
+                      'source "$root/tests/integration/gate_core_test.sh"\n'
+                      'gate_record_optional netns NOT_RUN "delegated to required netns gate"\n')
+    commit_fixture(root)
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(plan_for(checks[:1], root)))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    env.update(JOBLENS_GATE_PLAN=str(plan), JOBLENS_GATE_EVIDENCE_DIR=str(evidence))
+    result = run_gate(root, build, env)
+    assert result.returncode != 0
+    assert json.loads((evidence / "core.alpha.json").read_text())["result"] == "FAIL"
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_real_net_runner_fast_mode_records_not_run_or_keeps_required_namespace(tmp_path, required):
+    """Fake compiler and namespace edges, execute the real shell runner/helper."""
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    build = tmp_path / "build"
+    build.mkdir()
+    fixture_c = tmp_path / "fixture.c"
+    fixture_c.write_text('int main(void) { return 0; }\n')
+    fixture = tmp_path / "fixture-test"
+    subprocess.run(["cc", str(fixture_c), "-o", str(fixture)], check=True)
+    calls = tmp_path / "calls"
+    results = tmp_path / "results.jsonl"
+    programs = {
+        "ninja": '#!/bin/bash\nprintf "%s\\n" "c++ -DFIXTURE -o CMakeFiles/JobLens.dir/src/main.cpp.o" '
+                 '"fixture-link CMakeFiles/JobLens.dir/src/main.cpp.o -o JobLens -Wl,--as-needed"\n',
+        "c++": '#!/bin/bash\nexit 0\n',
+        "fixture-link": '#!/bin/bash\nwhile (($#)); do if [[ "$1" == -o ]]; then shift; '
+                        'cp "$FIXTURE" "$1"; chmod +x "$1"; exit 0; fi; shift; done\nexit 1\n',
+        "unshare": '#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\nexit 1\n',
+    }
+    for name, content in programs.items():
+        path = fake / name
+        path.write_text(content)
+        path.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}", FIXTURE=str(fixture), CALLS=str(calls),
+               SKIP_BUILD="1", JOBLENS_SYSCALL_TRACE="0", JOBLENS_GATE_FAST="1",
+               JOBLENS_GATE_TEST_RESULTS=str(results), JOBLENS_REQUIRE_NETNS="1" if required else "0")
+    result = subprocess.run(["bash", str(ROOT / "tests/integration/run_net_usage_test.sh"), str(build)],
+                            env=env, capture_output=True, text=True)
+    events = [json.loads(line) for line in results.read_text().splitlines()]
+    assert any(row.get("event") == "finish" and row.get("exit_code") == 0 for row in events)
+    optional = [row for row in events if row.get("event") == "optional"]
+    if required:
+        assert result.returncode != 0
+        assert calls.exists() and not optional
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not calls.exists()
+        assert optional == [{"event": "optional", "name": "netns", "result": "NOT_RUN",
+                             "reason": "delegated to required netns gate"}]
 
 
 @pytest.mark.parametrize("runner", ["writer_retry", "new_io_cache", "power_cache"])

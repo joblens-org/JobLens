@@ -10,7 +10,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -35,7 +35,7 @@ if [[ -z "$link" ]]; then
     printf '%s\n' 'Could not find the Ninja JobLens link command' >&2
     exit 1
 fi
-for test in writer_buffer_test writer_batch_test; do
+for test in writer_buffer_test writer_batch_test file_writer_modes_test; do
     ${CXX:-c++} -std=c++17 -O0 -g $joblens_test_defines \
         -I"$build/include" -I"$root/include" -I/usr/include/libnl3 \
         $joblens_test_extra_flags -c "$root/tests/integration/$test.cpp" -o "$work/$test.o"

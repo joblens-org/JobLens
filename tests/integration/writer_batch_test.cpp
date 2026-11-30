@@ -377,12 +377,14 @@ void writer_raii() {
     const std::string path = "/tmp/joblens-writer-raii-" + std::to_string(getpid()) + ".txt";
     unlink(path.c_str());
     Config::instance().getRawNode("es_test")["path"] = path;
+    std::string accepted;
     {
         FileWriter writer("file_raii", "FileWriter", "es_test");
         for (int i = 0; i < 512; ++i) {
             const auto text = std::to_string(i) + ":" + std::string(1024, 'x') + "\n";
             check(writer.try_enqueue(make_record("file_raii", make_job(i + 1), i, Text{text})) == EnqueueCode::Accepted,
                   "raii enqueue rejected");
+            accepted += text;
         }
     }
     std::ifstream input(path);
@@ -390,6 +392,7 @@ void writer_raii() {
     unlink(path.c_str());
     check(actual.find("0:") == 0 && actual.find("511:") != std::string::npos,
           "FileWriter destructor lost accepted records");
+    check(actual == accepted, "FileWriter destructor changed the accepted FIFO sequence");
 
     HttpFixture http;
     {

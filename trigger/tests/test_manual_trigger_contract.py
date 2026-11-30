@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 from flask import Flask
 
@@ -38,8 +40,18 @@ def client_and_peer(monkeypatch):
     peer = CorePeer()
     monkeypatch.setattr(tools, "_rpc_client_and_methods", lambda: (peer, {"jobs/upsert", "jobs/stop", "jobs/erase"}))
     # Current Condor discovery returns execution-scope evidence as well as PIDs.
-    monkeypatch.setattr(tools, "find_slot_processes", lambda slot: (0, [1234, 1235], ""))
-    monkeypatch.setattr(tools, "get_job_processes", lambda job: [("node", "1234", "work"), ("node", "1235", "work")])
+    def condor_processes(slot):
+        assert slot == "slot1_1", f"unexpected slot: {slot}"
+        return (0, [1234, 1235], "")
+
+    def slurm_processes(job):
+        assert job == "41", f"unexpected Slurm job: {job}"
+        return [("node", "1234", "work"), ("node", "1235", "work")]
+
+    peer.condor = Mock(side_effect=condor_processes)
+    peer.slurm = Mock(side_effect=slurm_processes)
+    monkeypatch.setattr(tools, "find_slot_processes", peer.condor)
+    monkeypatch.setattr(tools, "get_job_processes", peer.slurm)
     app = Flask(__name__)
     register_routes(app, None, None, None, None)
     return app.test_client(), peer
@@ -59,11 +71,18 @@ def test_manual_add_routes_send_exact_upsert(client_and_peer, path, body, expect
     assert response.status_code == 200
     assert response.get_json()["status"] == "ok"
     assert peer.calls == [("jobs/upsert", expected)]
+    if path.endswith("condor_job"):
+        peer.condor.assert_called_once_with("slot1_1")
+        peer.slurm.assert_not_called()
+    else:
+        peer.slurm.assert_called_once_with("41")
+        peer.condor.assert_not_called()
 
 
-def test_condor_forwards_discovered_execution_scope(client_and_peer, monkeypatch):
+def test_condor_forwards_discovered_execution_scope(client_and_peer):
     client, peer = client_and_peer
-    monkeypatch.setattr(tools, "find_slot_processes", lambda slot: (1200, [1234, 1235], "/fixture/slot1_1"))
+    peer.condor.side_effect = None
+    peer.condor.return_value = (1200, [1234, 1235], "/fixture/slot1_1")
     response = client.post("/joblens/condor_job", json=CONDOR,
                            headers={"Authorization": f"Bearer {TOKEN}"})
     assert response.status_code == 200
@@ -72,6 +91,7 @@ def test_condor_forwards_discovered_execution_scope(client_and_peer, monkeypatch
         "Lens": ["cpumem_collector"], "sub_attr": {
             "cluster_id": 41, "proc_id": 0, "starter_pid": 1200,
             "slots_cgroup_path": "/fixture/slot1_1"}})]
+    peer.condor.assert_called_once_with("slot1_1")
 
 
 @pytest.mark.parametrize("path,body", [("/joblens/condor_job", CONDOR), ("/joblens/slurm_job", SLURM)])
@@ -80,6 +100,20 @@ def test_manual_add_rejects_unauthorized_without_core_call(client_and_peer, path
     client, peer = client_and_peer
     response = client.post(path, json=body, headers=header)
     assert response.status_code == status
+    assert peer.calls == []
+    peer.condor.assert_not_called()
+    peer.slurm.assert_not_called()
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/joblens/condor_job", {**CONDOR, "slot": "slot2_1"}),
+    ("/joblens/slurm_job", {**SLURM, "JobID": 42}),
+])
+def test_wrong_discovery_target_cannot_use_fixture_pids(client_and_peer, path, body):
+    client, peer = client_and_peer
+    response = client.post(path, json=body, headers={"Authorization": f"Bearer {TOKEN}"})
+    assert response.status_code == 500
+    assert response.get_json().get("status") != "ok"
     assert peer.calls == []
 
 

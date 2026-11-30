@@ -147,10 +147,12 @@ network:
 | 子字段 | 类型 | 必填 | 说明 |
 |--------|------|------|------|
 | `enabled` | `boolean` | 是 | 是否启用 Slurm |
+| `oversubscribe` | `integer` | 否 | 一次性测试 VM 的 debug 分区共享数；仅允许 `2`，省略则保持默认；提交作业时还须显式 `--oversubscribe` |
 
 **校验规则**：
 - `schedulers.htcondor.enabled` 必须是 `true` 或 `false`
 - `schedulers.slurm.enabled` 必须是 `true` 或 `false`
+- `schedulers.slurm.oversubscribe` 如出现必须是整数 `2`，不能是布尔值或字符串，且 Slurm 必须启用
 - 任一 `enabled` 为 `true` 即表示启用该调度器
 
 **示例**：

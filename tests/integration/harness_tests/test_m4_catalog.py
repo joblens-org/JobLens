@@ -1,0 +1,53 @@
+"""The fixed gate must select every M4 real-environment entry by risk."""
+
+import importlib.util
+import os
+import subprocess
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_rule_and_kernel_risks_select_distinct_real_environment_checks():
+    spec = importlib.util.spec_from_file_location("m4_catalog", ROOT / "scripts/ci/gate_catalog.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    catalog = module.load_catalog(ROOT / "tests/gate/catalog.yaml", ROOT)
+    rules = {row["id"]: row for row in module.select_checks(catalog, {"rules"})}
+    kernel = {row["id"]: row for row in module.select_checks(catalog, {"kernel"})}
+    assert rules["vm.rules"]["target"] == "alm9-rule-engine"
+    assert kernel["vm.kernel-attribution"]["target"] == "alm9-kernel-attribution"
+    assert kernel["kernel.events"]["capability"] == "bpf"
+    assert kernel["kernel.batch-lookup"]["capability"] == "bpf"
+    assert kernel["kernel.batch-lookup"]["needs_build"] is False
+    assert kernel["kernel.netns"]["capability"] == "user_netns"
+    targets = {row["target"] for row in catalog["checks"] if row["kind"] == "pytest"}
+    assert {f"tests/integration/harness_tests/{name}" for name in
+            ("test_m4_catalog.py", "test_m4_rules.py", "test_m4_io_evidence.py", "test_m4_slurm_provision.py")} <= targets
+
+
+def test_writer_hot_path_runs_file_modes_executable(tmp_path):
+    """A successful old pair of writer tests must not hide an omitted mode suite."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    build = tmp_path / "build"
+    build.mkdir()
+    calls = tmp_path / "calls"
+    scripts = {
+        "ninja": '#!/bin/bash\nprintf "%s\\n" "c++ -DFIXTURE -o CMakeFiles/JobLens.dir/src/main.cpp.o" '
+                 '"fixture-link CMakeFiles/JobLens.dir/src/main.cpp.o -o JobLens -Wl,--as-needed"\n',
+        "c++": '#!/bin/bash\nexit 0\n',
+        "fixture-link": '#!/bin/bash\nwhile (($#)); do if [[ "$1" == -o ]]; then shift; '
+                        'name=$(basename "$1"); printf "#!/bin/bash\\nprintf \'%s\\\\n\' >> \'%s\'\\n" '
+                        '"$name" "$CALLS" > "$1"; chmod +x "$1"; exit 0; fi; shift; done\n',
+    }
+    for name, content in scripts.items():
+        path = bindir / name
+        path.write_text(content)
+        path.chmod(0o755)
+    env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", CXX="c++", SKIP_BUILD="1", CALLS=str(calls))
+    result = subprocess.run(["bash", str(ROOT / "tests/integration/run_writer_hot_path_tests.sh"), str(build)],
+                            env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls.read_text().splitlines() == ["writer_buffer_test", "writer_batch_test", "file_writer_modes_test"]

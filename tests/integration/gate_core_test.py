@@ -17,6 +17,12 @@ def record(path, event):
 
 def main():
     path = os.environ["JOBLENS_GATE_TEST_RESULTS"]
+    if len(sys.argv) >= 2 and sys.argv[1] == "--optional":
+        if len(sys.argv) != 5 or sys.argv[3] != "NOT_RUN" or not sys.argv[2] or not sys.argv[4]:
+            raise ValueError("invalid optional test outcome")
+        record(path, {"event": "optional", "name": sys.argv[2],
+                      "result": sys.argv[3], "reason": sys.argv[4]})
+        return 0
     token = uuid.uuid4().hex
     record(path, {"event": "start", "token": token, "binary": sys.argv[2] if len(sys.argv) > 2 else ""})
     started = time.monotonic()

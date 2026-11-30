@@ -88,28 +88,39 @@ def selected_rows(catalog, plan_path):
 def test_results(path):
     """Reject missing, incomplete, duplicated, or failing helper executions."""
     if not path.exists():
-        return [], False
+        return [], [], False
     try:
         events = [json.loads(line, object_pairs_hook=reject_duplicate_pairs)
                   for line in path.read_text(encoding="utf-8").splitlines()]
         started = {}
         finished = {}
+        optional = {}
         for event in events:
+            if isinstance(event, dict) and event.get("event") == "optional":
+                name = event.get("name")
+                reason = event.get("reason")
+                if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", name)
+                        or name in optional or event.get("result") != "NOT_RUN"
+                        or not isinstance(reason, str) or not reason):
+                    return [], [], False
+                optional[name] = {"name": name, "result": "NOT_RUN", "reason": reason}
+                continue
             if not isinstance(event, dict) or not isinstance(event.get("token"), str):
-                return [], False
+                return [], [], False
             token = event["token"]
             if event.get("event") == "start" and token not in started:
                 started[token] = event
             elif event.get("event") == "finish" and token in started and token not in finished:
                 finished[token] = event
             else:
-                return [], False
+                return [], [], False
         complete = bool(started) and started.keys() == finished.keys()
         complete = complete and all(type(item.get("exit_code")) is int and item["exit_code"] == 0
                                     for item in finished.values())
-        return list(finished.values()), complete
+        results = [{**started[token], **item} for token, item in finished.items()]
+        return results, list(optional.values()), complete
     except (ValueError, OSError, json.JSONDecodeError):
-        return [], False
+        return [], [], False
 
 
 def main():
@@ -162,17 +173,19 @@ def main():
                 process = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT,
                                          cwd=root, env=runner_env, check=False)
             elapsed = time.monotonic() - started
-            results, complete = test_results(results_path)
+            results, optional, complete = test_results(results_path)
             ok = process.returncode == 0 and complete and log.stat().st_size > 0
             failed |= not ok
             record = {"schema_version": 1, "check_id": identifier, "candidate_sha": candidate,
                       "plan_sha256": plan_sha, "result": "PASS" if ok else "FAIL",
                       "exit_code": process.returncode, "duration_seconds": round(elapsed, 3),
-                      "test_processes": results, "log": identifier + ".log"}
+                      "test_processes": results, "optional_tests": optional, "log": identifier + ".log"}
             if evidence:
                 (evidence / (identifier + ".json")).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
             else:
                 sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
+                for item in optional:
+                    print(f"OPTIONAL {identifier} {item['name']} {item['result']}: {item['reason']}", flush=True)
             print(f"{record['result']} {identifier} exit={process.returncode} "
                   f"seconds={elapsed:.3f} tests={len(results)} complete={complete}", flush=True)
     return 1 if failed else 0

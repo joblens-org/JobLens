@@ -9,3 +9,13 @@ gate_run_test() {
         timeout "$@"
     fi
 }
+
+# An optional capability not attempted in this slot is separate from a passing
+# test process; it cannot supply the required native-test completion handshake.
+gate_record_optional() {
+    if [[ -n ${JOBLENS_GATE_TEST_RESULTS:-} ]]; then
+        python3 "$root/tests/integration/gate_core_test.py" --optional "$@"
+    else
+        printf 'Optional %s: %s (%s)\n' "$1" "$2" "$3"
+    fi
+}

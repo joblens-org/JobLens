@@ -602,6 +602,12 @@ def validate_preset(yaml_path: Path) -> bool:
                     f"schedulers.{sname}.enabled: expected boolean, got {type(sched[sname]['enabled']).__name__}"
                     f" '{sched[sname]['enabled']}'"
                 )
+        slurm = sched.get("slurm")
+        if isinstance(slurm, dict) and "oversubscribe" in slurm:
+            if type(slurm["oversubscribe"]) is not int or slurm["oversubscribe"] != 2:
+                errors.append("schedulers.slurm.oversubscribe: only integer 2 is supported")
+            elif slurm.get("enabled") is not True:
+                errors.append("schedulers.slurm.oversubscribe requires Slurm enabled")
 
     # ── 5. joblens ──
     if "joblens" not in data:
@@ -691,6 +697,7 @@ def extract_preset_env(preset_data: dict[str, Any]) -> dict[str, Any]:
         "HTCONDOR_ENABLED": str(sched.get("htcondor", {}).get("enabled", False)).lower(),
         "CONDOR_REPO_URL": sched.get("htcondor", {}).get("repo_rpm_url", ""),
         "SLURM_ENABLED": str(sched.get("slurm", {}).get("enabled", False)).lower(),
+        "SLURM_OVERSUBSCRIBE": str(sched["slurm"]["oversubscribe"]) if "oversubscribe" in sched["slurm"] else "",
         "UNIFIED_RPM_PATTERN": jl.get("rpm_path", ""),
         "CORE_CONFIG_PATH": str(SCRIPT_DIR / jl["core_config"]),
         "TRIGGER_CONFIG_PATH": str(SCRIPT_DIR / jl["trigger_config"]),
@@ -1307,6 +1314,42 @@ def pytest_child_environment() -> dict[str, str]:
 # 主编排函数
 # ══════════════════════════════════════════════════════════════════════════
 
+def _provision_slurm_pair(controller_ip: str, nodes_json_slurm: str) -> None:
+    """Provision controller and worker with the same generated Slurm configuration."""
+    oversubscribe = os.environ.get("SLURM_OVERSUBSCRIBE", "")
+    if oversubscribe not in ("", "2"):
+        raise ValueError("invalid SLURM_OVERSUBSCRIBE")
+    extra = " --oversubscribe=2" if oversubscribe == "2" else ""
+    print("  → controller (slurm controller)")
+    _redacted_ssh("controller",
+                  f"sudo bash /vagrant/provisioning/slurm/controller.sh"
+                  f" --rpm-dir=/vagrant/rpms --hostname=controller"
+                  f" --controller-ip={controller_ip}"
+                  f" --nodes-json='{nodes_json_slurm}'{extra}")
+
+    print("  → 传输 munge.key & slurm.conf")
+    slurm_runtime = RUNTIME_DIR / "slurm"
+    slurm_runtime.mkdir(parents=True, exist_ok=True)
+    munge_key = vagrant_cat("controller", "/etc/munge/munge.key")
+    (slurm_runtime / "munge.key").write_bytes(munge_key)
+    slurm_conf = vagrant_cat("controller", "/etc/slurm/slurm.conf")
+    if oversubscribe == "2":
+        lines = slurm_conf.decode("utf-8").splitlines()
+        if not any(re.search(r"(?:^|\s)PartitionName=debug(?:\s|$)", line) and
+                   re.search(r"(?:^|\s)OverSubscribe=YES:2(?:\s|$)", line) for line in lines):
+            raise ValueError("Slurm controller configuration missing debug OverSubscribe=YES:2")
+    (slurm_runtime / "slurm.conf").write_bytes(slurm_conf)
+    _redacted_ssh("worker", "sudo mkdir -p /var/tmp/slurm_runtime")
+    vagrant_write("worker", "/var/tmp/slurm_runtime/munge.key", munge_key)
+    vagrant_write("worker", "/var/tmp/slurm_runtime/slurm.conf", slurm_conf)
+    print("  → worker (slurm worker)")
+    _redacted_ssh("worker",
+                  "sudo bash /vagrant/provisioning/slurm/worker.sh"
+                  " --rpm-dir=/vagrant/rpms --hostname=worker"
+                  " --controller-host=controller"
+                  " --runtime-dir=/var/tmp/slurm_runtime")
+
+
 def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
                      state: dict[str, Any], report_path: Path | None):
     """
@@ -1454,35 +1497,7 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
     if slurm_enabled:
         print("--- 5c: Slurm 部署 ---")
         try:
-            print("  → controller (slurm controller)")
-            _redacted_ssh("controller",
-                        f"sudo bash /vagrant/provisioning/slurm/controller.sh"
-                        f" --rpm-dir=/vagrant/rpms --hostname=controller"
-                        f" --controller-ip={controller_ip}"
-                        f" --nodes-json='{nodes_json_slurm}'")
-
-            # Slurm 文件传输 (munge.key + slurm.conf)
-            print("  → 传输 munge.key & slurm.conf")
-            slurm_runtime = RUNTIME_DIR / "slurm"
-            slurm_runtime.mkdir(parents=True, exist_ok=True)
-
-            munge_key = vagrant_cat("controller", "/etc/munge/munge.key")
-            (slurm_runtime / "munge.key").write_bytes(munge_key)
-
-            slurm_conf = vagrant_cat("controller", "/etc/slurm/slurm.conf")
-            (slurm_runtime / "slurm.conf").write_bytes(slurm_conf)
-
-            # 在 worker 上创建运行时目录, 然后注入文件
-            _redacted_ssh("worker", "sudo mkdir -p /var/tmp/slurm_runtime")
-            vagrant_write("worker", "/var/tmp/slurm_runtime/munge.key", munge_key)
-            vagrant_write("worker", "/var/tmp/slurm_runtime/slurm.conf", slurm_conf)
-
-            print("  → worker (slurm worker)")
-            _redacted_ssh("worker",
-                        f"sudo bash /vagrant/provisioning/slurm/worker.sh"
-                        f" --rpm-dir=/vagrant/rpms --hostname=worker"
-                        f" --controller-host=controller"
-                        f" --runtime-dir=/var/tmp/slurm_runtime")
+            _provision_slurm_pair(controller_ip, nodes_json_slurm)
         except subprocess.CalledProcessError:
             fatal("slurm 部署失败")
         print("✓ Slurm 部署完成")

@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import inspect
+import re
+import shlex
 import time
+import uuid
 from collections.abc import Callable
 from typing import cast
 
+import pytest
+from utils import (list_v2_jobs, sample_offset, wait_gate_attached,
+                   wait_gate_job, wait_gate_samples, wait_phase, read_sample_increment)
+
 try:
-    from test_cases.utils import (
+    from utils import (
         JobLensAPI,
         RemoteClient,
         retry_with_backoff,
@@ -170,6 +178,20 @@ def _restore_rule_engine_template(worker: RemoteClient) -> None:
     worker.sudo(f"rm -rf {RULES_DIR}", hide=True, warn=True)
 
 
+def _write_selected_rule(worker: RemoteClient, scheduler: str, token: str, code: str) -> str:
+    assert scheduler in {"condor", "slurm"} and token.isalnum()
+    path = f"{RULES_DIR}/{scheduler}_select_{token}.lua"
+    worker.sudo(f"mkdir -p {RULES_DIR}", hide=True)
+    command = f"cat > {path} <<'EOF'\n{code}\nEOF\n"
+    worker.sudo("sh -c " + shlex.quote(command), hide=True)
+    return path
+
+
+def _existing_gate_rules(worker: RemoteClient) -> str:
+    command = f"if test -d {RULES_DIR}; then find {RULES_DIR} -maxdepth 1 -type f -name '*.lua' -print; fi"
+    return worker.sudo("sh -c " + shlex.quote(command), hide=True, timeout=10).stdout.strip()
+
+
 def _sudo(worker: RemoteClient, command: str, *, hide: bool = True, warn: bool = False) -> object:
     sudo = cast(Callable[..., object], worker.sudo)
     return sudo(command, hide=hide, warn=warn)
@@ -292,6 +314,121 @@ def _assert_no_job_with_sub_attr(api: JobLensAPI, key: str, value: int, timeout:
             if _int_from_json(sub_attr.get(key, -1)) == value:
                 raise AssertionError(f"期望规则阻断作业注册，但发现作业: {job}")
         time.sleep(2.0)
+
+
+def _discovery_status(api: JobLensAPI, scheduler: str) -> dict[str, object]:
+    response = api.get("/joblens/v2/status")
+    assert response.status_code == 200, f"discovery status HTTP {response.status_code}: {response.text}"
+    status = response.json()
+    assert status["capture_all"] is False
+    assert scheduler in status["auto_discovery_types"]
+    # A failed optional event source still permits complete manager reconciliation.
+    assert any(source["name"] == scheduler for source in status["sources"])
+    assert status["last_scan_complete"] is True
+    return status
+
+
+def _assert_unregistered(records: list[dict[str, object]], identity: dict[str, str]) -> None:
+    # Slurm may have a batch-step record as well as the workload's step. The
+    # Lua rule selects JobNativeID, so rejecting that native id means rejecting
+    # every step, not just the srun step whose child PID we paired.
+    native_identity = {key: value for key, value in identity.items() if key != "step_id"}
+    assert not any(all(str(row.get(key, "")) == value for key, value in native_identity.items())
+                   for row in records), f"pre-existing job record for {identity}"
+
+
+def _rule_for_exact_native_id(native_id: str, token: str) -> str:
+    # Native ids are scheduler-returned numeric identifiers, never Lua source.
+    assert all(part.isdecimal() for part in native_id.split("."))
+    assert token.isalnum()
+    return f'''return {{
+  name = "integration-select-{token}", priority = 100,
+  condition = function(job)
+    local accepted = job.JobNativeID == "{native_id}"
+    print("integration-{token}:" .. job.JobNativeID .. ":" .. tostring(accepted))
+    return accepted, "cpumem_collector"
+  end
+}}'''
+
+
+def _require_slurm_pair_partition(controller: RemoteClient) -> None:
+    result = controller.run("scontrol show partition debug -o", hide=True, timeout=10)
+    match = re.search(r"(?:^|\s)OverSubscribe=YES:(\d+)(?:\s|$)", result.stdout)
+    assert match and int(match.group(1)) >= 2, f"M4 requires debug OverSubscribe=YES:2: {result.stdout}"
+
+
+@pytest.mark.parametrize("scheduler", ["condor", "slurm"])
+def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controller, worker, joblens_api):
+    """The live rejected identity must actually reach this loaded rule, not just be absent."""
+    import utils
+    required = {"workload_script", "slurm_oversubscribe"}
+    if (not required <= set(inspect.signature(utils.start_gate_workload).parameters) or
+        not required <= set(inspect.signature(gate_workloads).parameters)):
+        raise RuntimeError("M3 R1 worker-visible workload_script and slurm_oversubscribe helper is required before rule jobs")
+    if scheduler == "slurm":
+        _require_slurm_pair_partition(controller)
+    # Fail on existing rules rather than modifying them: these profiles belong
+    # to disposable test VMs, but a resumed VM may still contain unrelated work.
+    token = uuid.uuid4().hex
+    name = f"integration-select-{token}"
+    rule_path = None
+    try:
+        existing = _existing_gate_rules(worker)
+        assert not existing, f"unexpected pre-existing rules: {existing}"
+        _restart_joblens_for_rule_engine(worker)
+        wait_phase("rule discovery ready", lambda: _discovery_status(joblens_api, scheduler), 45)
+        accepted = gate_workloads(scheduler, duration=600, slurm_oversubscribe=scheduler == "slurm")
+        rejected = gate_workloads(scheduler, duration=600, slurm_oversubscribe=scheduler == "slurm")
+        assert accepted.native_id != rejected.native_id
+        _assert_unregistered(list_v2_jobs(joblens_api), accepted.identity)
+        _assert_unregistered(list_v2_jobs(joblens_api), rejected.identity)
+        rule_path = f"{RULES_DIR}/{scheduler}_select_{token}.lua"
+        assert _write_selected_rule(worker, scheduler, token,
+                                    _rule_for_exact_native_id(accepted.native_id, token)) == rule_path
+        # Offset and cursors precede this exact restart, so an old rule log cannot satisfy readiness.
+        cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
+        assert "-- cursor: " in cursor
+        cursor = cursor.rsplit("-- cursor: ", 1)[1].strip()
+        offset = sample_offset(worker)
+        _restart_joblens_for_rule_engine(worker)
+        def journal() -> str:
+            return worker.sudo(f"journalctl -u joblens --after-cursor='{cursor}' --no-pager",
+                               hide=True, timeout=10).stdout
+        wait_phase("newly loaded rule", lambda: f"Stored rule '{name}'" in journal(), 45)
+        # Both jobs stay live while the restarted discovery evaluates them.
+        wait_phase("accepted workload evaluated", lambda: f"integration-{token}:{accepted.native_id}:true" in journal(), 90)
+        job = wait_gate_job(joblens_api, accepted)
+        job_id = int(job["JobID"])
+        wait_gate_attached(joblens_api, job_id)
+        baseline = _discovery_status(joblens_api, scheduler)
+        wait_phase("rejected identity evaluated", lambda: f"integration-{token}:{rejected.native_id}:false" in journal(), 90)
+        def scan_after_rejection():
+            status = _discovery_status(joblens_api, scheduler)
+            return status if (status["pass_count"] > baseline["pass_count"] and
+                              status["not_admitted_by_rule"] > baseline["not_admitted_by_rule"]) else None
+        status = wait_phase("completed rejection reconciliation", scan_after_rejection, 90)
+        _assert_unregistered(list_v2_jobs(joblens_api), rejected.identity)
+        rows = wait_gate_samples(worker, offset, job_id, accepted.worker)
+        _, additional = read_sample_increment(worker, offset)
+        rows.extend(additional)
+        assert not any((process.get("pid"), process.get("starttime")) in
+                       {(p["pid"], p["start_ticks"]) for p in (rejected.parent, rejected.worker)}
+                       for row in rows for process in row.get("process_data", []))
+        # Reconfirm the uniquely paired process generations are still alive at the end.
+        for workload in (accepted, rejected):
+            pid = workload.worker["pid"]
+            stat = worker.run(f"cat /proc/{pid}/stat", hide=True, timeout=10).stdout
+            assert int(stat.rsplit(") ", 1)[1].split()[19]) == workload.worker["start_ticks"]
+        print(f"rule={name} accepted={accepted.identity} rejected={rejected.identity} "
+              f"rejected_count={status['not_admitted_by_rule']} pass={status['pass_count']}", flush=True)
+        for workload in (accepted, rejected):
+            utils.release_gate_workload(worker, workload)
+        for workload in (accepted, rejected):
+            wait_phase("scheduler and workload successful completion",
+                       lambda: utils.verify_natural_completion(controller, worker, workload), 120)
+    finally:
+        if rule_path is not None:
+            worker.sudo(f"rm -f {rule_path}", hide=True, warn=True)
 
 
 def test_condor_rule_engine_template_attaches_rule_collector(
