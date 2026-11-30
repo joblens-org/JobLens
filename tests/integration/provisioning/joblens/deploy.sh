@@ -279,14 +279,21 @@ fi
 echo "==> STEP 6: 验证 API 响应"
 
 echo "  作业计数: http://localhost:7592/joblens/jobs/count"
-COUNT_RESP=$(curl -sf --max-time 10 http://localhost:7592/joblens/jobs/count 2>/dev/null || true)
-if echo "${COUNT_RESP}" | grep -Eq '"job_count":'; then
-    echo "  PASS: API 正常响应 — ${COUNT_RESP}"
-else
-    echo "FATAL: API 响应异常"
-    echo "  响应内容: ${COUNT_RESP:-无响应}"
-    exit 1
+# RPM 生成的令牌仅在 worker 本机使用，不放进 curl 的参数或 CI 日志。
+if ! COUNT_RESP=$(
+    set +x
+    token=$(sed -n 's/^JOBLENS_TRIGGER_TOKEN=\([[:xdigit:]]\{48\}\|[[:xdigit:]]\{64\}\)$/\1/p' /etc/JobLens/secrets.env)
+    [[ "$token" =~ ^([[:xdigit:]]{48}|[[:xdigit:]]{64})$ ]] || exit 1
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+        curl --disable --config - --noproxy '*' --silent --show-error --fail \
+            --max-time 10 http://localhost:7592/joblens/jobs/count
+); then
+    fatal "作业计数请求失败（检查 worker 的 RPM 鉴权令牌和 Trigger 日志）"
 fi
+if ! grep -Eq '"job_count":[[:space:]]*[0-9]+' <<< "$COUNT_RESP"; then
+    fatal "作业计数 API 未返回非负计数"
+fi
+echo "  PASS: 已通过鉴权，API 返回作业计数"
 
 # ============================================================================
 # STEP 7: 验证 eBPF 程序加载
