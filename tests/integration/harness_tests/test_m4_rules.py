@@ -51,8 +51,8 @@ def test_generated_rule_returns_boolean_and_specific_collector(monkeypatch, tmp_
     path.write_text(rules._rule_for_exact_native_id("31.0", "abc123"))
     # This checks generated Lua syntax/contract only, not JobLens rule loading.
     program = ('local r = dofile(arg[1]); '
-               'local yes, collectors = r.condition({JobNativeID="31.0"}); '
-               'local no = r.condition({JobNativeID="32.0"}); '
+               'local yes, collectors = r.condition({JobNativeID="31.0",clusterName="pool",clusterTag="tag"}); '
+               'local no = r.condition({JobNativeID="32.0",clusterName="pool",clusterTag="tag"}); '
                'assert(yes == true and collectors == "cpumem_collector" and no == false)')
     subprocess.run(["lua", "-", str(path)], input=program, check=True, capture_output=True, text=True)
 
@@ -68,15 +68,6 @@ def test_slurm_partition_preflight_requires_two_explicit_shares(monkeypatch, con
     else:
         with pytest.raises(AssertionError, match="OverSubscribe"):
             rules._require_slurm_pair_partition(controller)
-
-
-def test_missing_m3_r1_fails_before_submitting_a_rule_job(monkeypatch):
-    rules = load_rule_module(monkeypatch)
-    sys.modules["utils"].start_gate_workload = lambda controller, worker, scheduler, duration: None
-    def forbidden(*args, **kwargs):
-        raise AssertionError("must not submit")
-    with pytest.raises(RuntimeError, match="M3 R1"):
-        rules.test_rule_routes_only_selected_workloads("condor", forbidden, object(), object(), object())
 
 
 def test_rule_probe_and_heredoc_run_inside_the_sudo_shell(monkeypatch):
@@ -102,3 +93,39 @@ def test_rule_probe_and_heredoc_run_inside_the_sudo_shell(monkeypatch):
         "/var/JobLens/integration-rules/condor_select_abc.lua")
     assert any("find " in call for call in calls)
     assert any("cat >" in call for call in calls)
+
+
+def test_rejection_window_requires_target_evaluation_without_admission_error(monkeypatch):
+    rules = load_rule_module(monkeypatch)
+    baseline = {"pass_count": 4, "not_admitted_by_rule": 2}
+    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "last_scan_complete": True}
+    marker = "RuleEngine: [Lua] integration-abc:31.0:false"
+    rules._assert_rejection_evidence(marker, "abc", "condor", "31.0", baseline, complete, [], [])
+    # A prior target false is irrelevant when this observation window only
+    # contains a different identity and a global rejection increment.
+    with pytest.raises(AssertionError, match="target"):
+        rules._assert_rejection_evidence("RuleEngine: [Lua] integration-abc:32.0:false", "abc", "condor", "31.0", baseline, complete, [], [])
+    with pytest.raises(AssertionError, match="admission"):
+        rules._assert_rejection_evidence(marker + "\nJobRegistry: admission evaluation failed for '31.0' (bad result)",
+                                         "abc", "condor", "31.0", baseline, complete, [], [])
+    with pytest.raises(AssertionError, match="admission"):
+        rules._assert_rejection_evidence(marker, "abc", "condor", "31.0",
+                                         dict(baseline, admission_errors=0),
+                                         dict(complete, admission_errors=1), [], [])
+    with pytest.raises(AssertionError, match="registered"):
+        rules._assert_rejection_evidence(marker + "\nJobRegistry: created job instance 19 for condor '31.0'",
+                                         "abc", "condor", "31.0", baseline, complete, [], [])
+    with pytest.raises(AssertionError, match="identity"):
+        rules._assert_rejection_evidence("RuleEngine: [Lua] integration-abc:31.0:false:wrong:namespace",
+                                         "abc", "condor", "31.0", baseline, complete, [], [],
+                                         identity={"clusterName": "pool", "clusterTag": "schedd"})
+
+
+def test_rejection_window_rejects_summary_only_sample(monkeypatch):
+    rules = load_rule_module(monkeypatch)
+    baseline = {"pass_count": 4, "not_admitted_by_rule": 2}
+    complete = {"pass_count": 5, "not_admitted_by_rule": 3, "last_scan_complete": True}
+    with pytest.raises(AssertionError, match="sample"):
+        rules._assert_rejection_evidence("RuleEngine: [Lua] integration-abc:31.0:false", "abc", "condor", "31.0",
+                                         baseline, complete, [], [{"_job_id": 19, "summary": {"pid": 0}}],
+                                         rejected_job_ids={19})

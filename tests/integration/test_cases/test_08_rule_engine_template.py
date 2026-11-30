@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import re
 import shlex
 import time
@@ -337,15 +336,50 @@ def _assert_unregistered(records: list[dict[str, object]], identity: dict[str, s
                    for row in records), f"pre-existing job record for {identity}"
 
 
-def _rule_for_exact_native_id(native_id: str, token: str) -> str:
+def _assert_rejection_evidence(log: str, token: str, scheduler: str, native_id: str,
+                               baseline: dict, complete: dict, records: list[dict], samples: list[dict],
+                               rejected_job_ids: set[int] | None = None,
+                               identity: dict[str, str] | None = None) -> None:
+    """Correlate the target's fresh rule evaluation, scan, failures and output."""
+    marker = f"integration-{token}:{native_id}:false"
+    if identity is not None:
+        marker += f":{identity['clusterName']}:{identity.get('clusterTag', '')}:{identity.get('step_id', '')}"
+    assert any(("RuleEngine: [Lua] " + marker) in line and
+               line.split("RuleEngine: [Lua] " + marker, 1)[1].strip() == ""
+               for line in log.splitlines()), (
+        f"target identity evaluation missing: {native_id}"
+    )
+    assert f"admission evaluation failed for '{native_id}'" not in log, f"target admission evaluation error: {native_id}"
+    created = re.findall(r"created job instance (\d+) for " + re.escape(scheduler) +
+                         r" '" + re.escape(native_id) + r"'", log)
+    job_ids = set(rejected_job_ids or set()) | {int(value) for value in created}
+    for row in records:
+        same_namespace = identity is None or all(str(row.get(key, "")) == str(value)
+                                                  for key, value in identity.items()
+                                                  if key not in {"JobNativeID", "step_id"})
+        if same_namespace and row.get("scheduler_type") == scheduler and str(row.get("JobNativeID")) == native_id:
+            if "JobID" in row:
+                job_ids.add(int(row["JobID"]))
+            raise AssertionError(f"target registered: {row}")
+    assert not any(str(row.get("_job_id")) in {str(value) for value in job_ids} for row in samples), (
+        f"target sample found for {native_id}: job_ids={job_ids}"
+    )
+    assert not created, f"target registered during observation: {scheduler} {native_id}, JobIDs={created}"
+    assert complete["last_scan_complete"] is True and complete["pass_count"] > baseline["pass_count"]
+    assert complete["not_admitted_by_rule"] > baseline["not_admitted_by_rule"]
+    assert complete.get("admission_errors", 0) == baseline.get("admission_errors", 0), "admission errors increased"
+
+
+def _rule_for_exact_native_id(native_id: str, token: str, scheduler: str = "condor") -> str:
     # Native ids are scheduler-returned numeric identifiers, never Lua source.
     assert all(part.isdecimal() for part in native_id.split("."))
     assert token.isalnum()
+    step = 'tostring(job.sub_attr.step_id)' if scheduler == "slurm" else '""'
     return f'''return {{
   name = "integration-select-{token}", priority = 100,
   condition = function(job)
     local accepted = job.JobNativeID == "{native_id}"
-    print("integration-{token}:" .. job.JobNativeID .. ":" .. tostring(accepted))
+    print("integration-{token}:" .. job.JobNativeID .. ":" .. tostring(accepted) .. ":" .. job.clusterName .. ":" .. job.clusterTag .. ":" .. {step})
     return accepted, "cpumem_collector"
   end
 }}'''
@@ -361,10 +395,6 @@ def _require_slurm_pair_partition(controller: RemoteClient) -> None:
 def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controller, worker, joblens_api):
     """The live rejected identity must actually reach this loaded rule, not just be absent."""
     import utils
-    required = {"workload_script", "slurm_oversubscribe"}
-    if (not required <= set(inspect.signature(utils.start_gate_workload).parameters) or
-        not required <= set(inspect.signature(gate_workloads).parameters)):
-        raise RuntimeError("M3 R1 worker-visible workload_script and slurm_oversubscribe helper is required before rule jobs")
     if scheduler == "slurm":
         _require_slurm_pair_partition(controller)
     # Fail on existing rules rather than modifying them: these profiles belong
@@ -382,14 +412,15 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         assert accepted.native_id != rejected.native_id
         _assert_unregistered(list_v2_jobs(joblens_api), accepted.identity)
         _assert_unregistered(list_v2_jobs(joblens_api), rejected.identity)
-        rule_path = f"{RULES_DIR}/{scheduler}_select_{token}.lua"
-        assert _write_selected_rule(worker, scheduler, token,
-                                    _rule_for_exact_native_id(accepted.native_id, token)) == rule_path
-        # Offset and cursors precede this exact restart, so an old rule log cannot satisfy readiness.
+        # Capture the cursor before installation: inotify can load the file as
+        # soon as its writer closes, before an explicit service restart.
         cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
         assert "-- cursor: " in cursor
         cursor = cursor.rsplit("-- cursor: ", 1)[1].strip()
         offset = sample_offset(worker)
+        rule_path = f"{RULES_DIR}/{scheduler}_select_{token}.lua"
+        assert _write_selected_rule(worker, scheduler, token,
+                                    _rule_for_exact_native_id(accepted.native_id, token, scheduler)) == rule_path
         _restart_joblens_for_rule_engine(worker)
         def journal() -> str:
             return worker.sudo(f"journalctl -u joblens --after-cursor='{cursor}' --no-pager",
@@ -400,25 +431,50 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         job = wait_gate_job(joblens_api, accepted)
         job_id = int(job["JobID"])
         wait_gate_attached(joblens_api, job_id)
+        rows = wait_gate_samples(worker, offset, job_id, accepted.worker)
+        # Isolate a NEW window after the accepted job is already known. The
+        # rejected job stays alive; both target evaluations and completion must
+        # occur after this cursor, not merely before a global counter increase.
+        observation_start_ms = int(worker.run("date +%s%3N", hide=True, timeout=10).stdout.strip())
+        observation_cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
+        assert "-- cursor: " in observation_cursor
+        observation_cursor = observation_cursor.rsplit("-- cursor: ", 1)[1].strip()
         baseline = _discovery_status(joblens_api, scheduler)
-        wait_phase("rejected identity evaluated", lambda: f"integration-{token}:{rejected.native_id}:false" in journal(), 90)
+        assert f"admission evaluation failed for '{rejected.native_id}'" not in journal(), (
+            f"target admission evaluation failed before the observation window: {rejected.native_id}"
+        )
+        def observation():
+            return worker.sudo(f"journalctl -u joblens --after-cursor={shlex.quote(observation_cursor)} --no-pager",
+                               hide=True, timeout=10).stdout
         def scan_after_rejection():
             status = _discovery_status(joblens_api, scheduler)
-            return status if (status["pass_count"] > baseline["pass_count"] and
-                              status["not_admitted_by_rule"] > baseline["not_admitted_by_rule"]) else None
-        status = wait_phase("completed rejection reconciliation", scan_after_rejection, 90)
-        _assert_unregistered(list_v2_jobs(joblens_api), rejected.identity)
-        rows = wait_gate_samples(worker, offset, job_id, accepted.worker)
+            if status["pass_count"] <= baseline["pass_count"]:
+                return None
+            if status["last_scan_start_ms"] <= observation_start_ms:
+                return None
+            assert status["admission_errors"] == baseline["admission_errors"], "admission errors increased"
+            current = observation()
+            if f"integration-{token}:{rejected.native_id}:false" not in current:
+                return None
+            _assert_rejection_evidence(current, token, scheduler, rejected.native_id, baseline, status, [], [],
+                                       identity=rejected.identity)
+            return status
+        status = wait_phase("target rejection in completed reconciliation", scan_after_rejection, 90)
+        records = list_v2_jobs(joblens_api)
+        _assert_unregistered(records, rejected.identity)
         _, additional = read_sample_increment(worker, offset)
         rows.extend(additional)
+        full_log = journal()
+        _assert_rejection_evidence(full_log, token, scheduler, rejected.native_id, baseline, status, records, rows,
+                                   identity=rejected.identity)
         assert not any((process.get("pid"), process.get("starttime")) in
                        {(p["pid"], p["start_ticks"]) for p in (rejected.parent, rejected.worker)}
                        for row in rows for process in row.get("process_data", []))
         # Reconfirm the uniquely paired process generations are still alive at the end.
         for workload in (accepted, rejected):
-            pid = workload.worker["pid"]
-            stat = worker.run(f"cat /proc/{pid}/stat", hide=True, timeout=10).stdout
-            assert int(stat.rsplit(") ", 1)[1].split()[19]) == workload.worker["start_ticks"]
+            for process in (workload.parent, workload.worker):
+                stat = worker.run(f"cat /proc/{process['pid']}/stat", hide=True, timeout=10).stdout
+                assert int(stat.rsplit(") ", 1)[1].split()[19]) == process["start_ticks"]
         print(f"rule={name} accepted={accepted.identity} rejected={rejected.identity} "
               f"rejected_count={status['not_admitted_by_rule']} pass={status['pass_count']}", flush=True)
         for workload in (accepted, rejected):

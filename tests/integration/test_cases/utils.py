@@ -483,28 +483,53 @@ def _checked_json(response: requests.Response, phase: str) -> Dict[str, Any]:
     return response.json()
 
 
-class PhaseTimeout(TimeoutError):
+class PhaseTimeout(Exception):
     pass
 
 
 @contextmanager
 def phase_deadline(phase: str, timeout: float):
     """Bound even an individual blocked SSH/request operation in this phase."""
+    started = time.monotonic()
+    deadline = started + timeout
+    fired = False
     def expired(signum: int, frame: Any) -> None:
+        nonlocal fired
+        fired = True
         raise PhaseTimeout(f"{phase} timed out after {timeout}s")
     previous_handler = signal.getsignal(signal.SIGALRM)
     previous_timer = signal.getitimer(signal.ITIMER_REAL)
     if previous_timer[0] and previous_timer[0] <= timeout:
         # The outer phase already enforces the tighter deadline; do not replace
         # its timer or consume its timeout during restoration.
-        yield
+        outer_deadline = started + previous_timer[0]
+        try:
+            yield
+        except BaseException as exc:
+            if (time.monotonic() >= outer_deadline and not isinstance(exc, (KeyboardInterrupt, SystemExit, PhaseTimeout))
+                    and callable(previous_handler)):
+                previous_handler(signal.SIGALRM, None)
+            if time.monotonic() >= deadline and not isinstance(exc, (KeyboardInterrupt, SystemExit, PhaseTimeout)):
+                raise PhaseTimeout(f"{phase} timed out after {timeout}s") from exc
+            raise
+        if time.monotonic() >= outer_deadline and callable(previous_handler):
+            previous_handler(signal.SIGALRM, None)
+        if time.monotonic() >= deadline:
+            raise PhaseTimeout(f"{phase} timed out after {timeout}s")
         return
-    started = time.monotonic()
     effective = min(timeout, previous_timer[0]) if previous_timer[0] else timeout
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, effective)
     try:
         yield
+    except BaseException as exc:
+        if ((fired or time.monotonic() >= deadline) and
+                not isinstance(exc, (KeyboardInterrupt, SystemExit, PhaseTimeout))):
+            raise PhaseTimeout(f"{phase} timed out after {timeout}s") from exc
+        raise
+    else:
+        if fired or time.monotonic() >= deadline:
+            raise PhaseTimeout(f"{phase} timed out after {timeout}s")
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)

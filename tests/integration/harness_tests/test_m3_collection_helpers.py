@@ -143,7 +143,7 @@ def test_manual_status_uses_actual_status_rpc_store_shape(utils):
 
 def test_stage_timeout_interrupts_stuck_operation(utils):
     started = time.monotonic()
-    with pytest.raises(TimeoutError, match="pairing"):
+    with pytest.raises(utils.PhaseTimeout, match="pairing"):
         utils.wait_phase("pairing", lambda: time.sleep(3), 0.1)
     assert time.monotonic() - started < 1
 

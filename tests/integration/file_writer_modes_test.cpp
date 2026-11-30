@@ -7,7 +7,10 @@
 
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
+#include <condition_variable>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -45,6 +48,103 @@ public:
     using FileWriter::FileWriter;
     using FileWriter::flush_impl;
 };
+
+struct FlushBarrier {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool released = false;
+};
+
+// Only the scheduling seam is instrumented. Every delivered batch goes through
+// FileWriter's production flush_impl and real file sink.
+class BarrierFileWriter : public FileWriter {
+public:
+    explicit BarrierFileWriter(FlushBarrier& barrier)
+        : FileWriter("drain", "FileWriter", "drain"), barrier_(barrier) {}
+    ~BarrierFileWriter() override { shutdown(); }
+
+protected:
+    bool flush_impl(const std::vector<OutputRecordPtr>& batch) override {
+        {
+            std::unique_lock lock(barrier_.mutex);
+            if (!barrier_.entered) {
+                barrier_.entered = true;
+                barrier_.cv.notify_all();
+                barrier_.cv.wait(lock, [&] { return barrier_.released; });
+            }
+        }
+        // Test-only negative controls model an incorrectly dropped/replayed
+        // queued batch without changing production objects.
+        const char* mutation = std::getenv("JOBLENS_M4_WRITER_MUTATION");
+        if (mutation && std::string(mutation) == "drop" && batch.size() > 1) return true;
+        if (mutation && std::string(mutation) == "duplicate" && batch.size() > 1)
+            return FileWriter::flush_impl(batch) && FileWriter::flush_impl(batch);
+        return FileWriter::flush_impl(batch);
+    }
+private:
+    FlushBarrier& barrier_;
+};
+
+struct ReleaseBarrierOnExit {
+    FlushBarrier& barrier;
+    ~ReleaseBarrierOnExit() {
+        {
+            std::lock_guard lock(barrier.mutex);
+            barrier.released = true;
+        }
+        barrier.cv.notify_all();
+    }
+};
+
+void shutdown_drains_pending_file_records(const fs::path& dir) {
+    auto cfg = Config::instance().getRawNode("drain");
+    const auto path = dir / "drain";
+    cfg["path"] = path.string();
+    FlushBarrier barrier;
+    BarrierFileWriter writer(barrier);
+    ReleaseBarrierOnExit release_on_error{barrier};
+    check(writer.try_enqueue(record("drain", 0, "0\n")) == EnqueueCode::Accepted, "first enqueue");
+    {
+        std::unique_lock lock(barrier.mutex);
+        const bool entered = barrier.cv.wait_for(lock, std::chrono::seconds(5), [&] { return barrier.entered; });
+        if (!entered) {
+            barrier.released = true;
+            barrier.cv.notify_all();
+            throw std::runtime_error("production FileWriter flush did not enter barrier");
+        }
+    }
+    std::string expected = "0\n";
+    for (int i = 1; i <= 500; ++i) {
+        const auto line = std::to_string(i) + "\n";
+        check(writer.try_enqueue(record("drain", i, line)) == EnqueueCode::Accepted, "pending enqueue");
+        expected += line;
+    }
+    // Must run before the async future: on any failure this guard releases
+    // the flush worker before the future's destructor waits for shutdown.
+    auto stopping = std::async(std::launch::async, [&] { writer.shutdown(); });
+    ReleaseBarrierOnExit release_while_joining{barrier};
+    // Closing state and pending count are facts from BaseWriter, not a sleep.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (writer.output_status().at("status") != "closing" && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    const auto status = writer.output_status();
+    const bool closing_with_pending = status.at("status") == "closing" && status.at("pending_records") == 501;
+    std::ifstream before(path);
+    const bool empty_before_release = before.is_open() && before.peek() == std::ifstream::traits_type::eof();
+    {
+        std::lock_guard lock(barrier.mutex);
+        barrier.released = true;
+    }
+    barrier.cv.notify_all();
+    stopping.get();
+    check(closing_with_pending, "shutdown did not start with 501 accepted records pending");
+    check(empty_before_release, "barrier allowed records to reach disk before shutdown");
+    check(read_file(path) == expected, "shutdown lost, duplicated or reordered accepted file records");
+    const auto final = writer.output_status();
+    check(final.at("accepted") == 501 && final.at("pending_records") == 0 &&
+          final.at("released_records") == 501 && final.at("flush_errors") == 0, "final drain status");
+}
 
 void routing_and_shared_append(const fs::path& dir) {
     const auto shared = (dir / "shared").string();
@@ -169,7 +269,7 @@ int main(int argc, char** argv) {
             config << "writers_config:\n  buffer_capacity: 1024\n"
                       "collectors_config: {enable_collector_perf: false}\n"
                       "routing: {}\noverwrite: {}\nrotate_a: {}\nrotate_b: {}\n"
-                      "manager_good: {}\nbad_mode: {}\nbad_rotation: {}\n"
+                      "manager_good: {}\ndrain: {}\nbad_mode: {}\nbad_rotation: {}\n"
                       "bad_duplicate: {}\nbad_overwrite: {}\n";
         }
         Config::instance((dir / "config.yaml").string());
@@ -180,6 +280,8 @@ int main(int argc, char** argv) {
         std::cout << "PASS atomic overwrite\n";
         rotations_are_numbered_batches(dir);
         std::cout << "PASS exact numbered rotation\n";
+        shutdown_drains_pending_file_records(dir);
+        std::cout << "PASS FileWriter shutdown barrier and exact sequence\n";
         invalid_writer_does_not_stop_good_writer(dir);
         std::cout << "PASS invalid writers and full shutdown drain\n";
     } catch (const std::exception& error) {

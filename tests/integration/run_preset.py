@@ -1077,8 +1077,11 @@ def run_demo_preflight() -> bool:
     """Always retire only the scheduler IDs submitted by this preflight."""
     owned: list[tuple[str, str]] = []
     cleanup_ok = True
+    original: BaseException | None = None
     try:
         success = _run_demo_preflight(owned)
+    except BaseException as exc:
+        original = exc
     finally:
         for scheduler, job_id in owned:
             command = (f"condor_rm {job_id} >/dev/null 2>&1 || true; condor_q {job_id} -autoformat ClusterId"
@@ -1101,7 +1104,11 @@ def run_demo_preflight() -> bool:
                 print(f"  ⚠ preflight cleanup failed for {scheduler} {job_id}", file=sys.stderr)
                 cleanup_ok = False
     if not cleanup_ok:
-        raise PreflightCleanupUncertain("preflight job cleanup unconfirmed")
+        if isinstance(original, (KeyboardInterrupt, PresetCancelled)):
+            raise original
+        raise PreflightCleanupUncertain("preflight job cleanup unconfirmed") from original
+    if original is not None:
+        raise original
     return success
 
 
@@ -1685,12 +1692,15 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
                         from gate_evidence import require_executed_case
                         require_executed_case(raw_junit)
                 finally:
-                    if report_path is not None:
-                        _publish_gate_output(raw_log, raw_junit, report_path, child_env)
-                    else:
-                        _publish_gate_output(raw_log, raw_junit, SCRIPT_DIR, child_env)
-                    if not _owned_jobs_cleanup_confirmed(cleanup_marker):
-                        raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
+                    try:
+                        if report_path is not None:
+                            _publish_gate_output(raw_log, raw_junit, report_path, child_env)
+                        else:
+                            _publish_gate_output(raw_log, raw_junit, SCRIPT_DIR, child_env)
+                    finally:
+                        if not _owned_jobs_cleanup_confirmed(cleanup_marker):
+                            state["cleanup_failed"] = True
+                            raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
                 if hosted:
                     require_executed_case(report_path / "junit.xml")
         except subprocess.CalledProcessError:
@@ -1745,11 +1755,14 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
             state["stage"] = "evidence"
             case_outcomes(junit, state["required_cases"])
         finally:
-            _publish_gate_output(raw_log, junit, report_path, child_env)
-            _copy_changed_logs(log_root, state["log_destination"], before, child_env)
-            state["case_outcomes"] = observed_case_outcomes(report_path / "junit.xml", state["required_cases"])
-            if not _owned_jobs_cleanup_confirmed(cleanup_marker):
-                raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
+            try:
+                _publish_gate_output(raw_log, junit, report_path, child_env)
+                _copy_changed_logs(log_root, state["log_destination"], before, child_env)
+                state["case_outcomes"] = observed_case_outcomes(report_path / "junit.xml", state["required_cases"])
+            finally:
+                if not _owned_jobs_cleanup_confirmed(cleanup_marker):
+                    state["cleanup_failed"] = True
+                    raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
         state["case_outcomes"] = case_outcomes(report_path / "junit.xml", state["required_cases"])
         state["evidence_verified"] = True
 

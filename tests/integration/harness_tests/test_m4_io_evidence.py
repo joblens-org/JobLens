@@ -64,6 +64,21 @@ def test_zero_io_control_sample_is_still_a_real_job_snapshot(monkeypatch):
     assert not flow.has_job_snapshot(["NewIOUsageCollector process job_id=8 pid=1"], 8)
 
 
+def test_control_summary_cannot_contain_targets_distinct_io(monkeypatch):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    baseline = ["NewIOUsageCollector job_id=8 rchar=100 wchar=200 syscr=1 syscw=2",
+                "NewIOUsageCollector job_id=8 rchar=100 wchar=200 syscr=1 syscw=2"]
+    clean = baseline + ["NewIOUsageCollector job_id=8 rchar=4096 wchar=4096 syscr=5 syscw=6"]
+    target = [(0, 0, 0, 0), (4194304, 4194304, 1024, 1024)]
+    flow.assert_control_summary_isolated(baseline, clean, 8, target)
+    polluted = baseline + ["NewIOUsageCollector job_id=8 rchar=4194404 wchar=4194504 syscr=1025 syscw=1026"]
+    with pytest.raises(AssertionError, match="summary"):
+        flow.assert_control_summary_isolated(baseline, polluted, 8, target)
+    with pytest.raises(AssertionError, match="baseline"):
+        flow.assert_control_summary_isolated(baseline[:1], clean, 8, target)
+
+
 @pytest.mark.parametrize("scheduler", ["condor", "slurm"])
 def test_io_workload_reuses_shared_submit_and_pairing(monkeypatch, scheduler):
     calls = []
@@ -77,25 +92,6 @@ def test_io_workload_reuses_shared_submit_and_pairing(monkeypatch, scheduler):
     workload = flow._start_io_workload(start, scheduler)
     assert workload.evidence_path == evidence
     assert calls == [("/vagrant/test_jobs/kernel_io_gate_workload.py", scheduler == "slurm")]
-
-
-def test_io_workload_fails_closed_if_shared_submit_payload_changes(monkeypatch):
-    def start(controller, worker, kind, duration):
-        raise AssertionError("legacy helper must never run")
-    monkeypatch.setitem(sys.modules, "utils", SimpleNamespace(start_gate_workload=start))
-    flow = module()
-    with pytest.raises(RuntimeError, match="M3 R1"):
-        flow._require_m3_r1()
-
-
-def test_missing_m3_r1_fails_before_submitting_the_control_job(monkeypatch):
-    fake = SimpleNamespace(start_gate_workload=lambda controller, worker, kind, duration: None)
-    monkeypatch.setitem(sys.modules, "utils", fake)
-    flow = module()
-    def forbidden(*args, **kwargs):
-        raise AssertionError("must not submit")
-    with pytest.raises(RuntimeError, match="M3 R1"):
-        flow.test_production_probe_attributes_io_to_own_job("condor", forbidden, object(), object(), object())
 
 
 @pytest.mark.parametrize("path", ["/tmp/joblens-gate-x.json", "/var/tmp/job.json", "relative.json"])
@@ -128,6 +124,8 @@ def test_real_child_performs_continuous_pread_and_pwrite(tmp_path):
         while not evidence.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         data = json.loads(evidence.read_text())
+        assert not evidence.with_suffix(".io").exists() or evidence.with_suffix(".io").stat().st_size == 0
+        Path(str(evidence) + ".io-start").touch()
         pid = data["worker"]["pid"]
         assert data["parent"]["pid"] == process.pid and pid != process.pid
         assert int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]) == data["worker"]["start_ticks"]
@@ -154,12 +152,58 @@ def test_io_workload_releases_child_and_reports_independent_success(tmp_path):
         while not evidence.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         identities = json.loads(evidence.read_text())
+        start = Path(str(evidence) + ".io-start")
+        start.touch()
         Path(str(evidence) + ".finish").touch()
         assert process.wait(timeout=3) == 0
         done = json.loads(Path(str(evidence) + ".done").read_text())
         assert done == {"result": "success", "reason": "released",
                         "parent": identities["parent"], "worker": identities["worker"]}
+        assert start.exists(), "workload must leave the host-owned start marker for host cleanup"
     finally:
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=5)
+
+
+def test_io_workload_does_not_remove_host_start_marker_when_terminated(tmp_path):
+    script = PATH.parent.parent / "test_jobs/kernel_io_gate_workload.py"
+    evidence = tmp_path / "worker.json"
+    process = subprocess.Popen([sys.executable, str(script), str(evidence), "10"])
+    try:
+        deadline = time.monotonic() + 5
+        while not evidence.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        start = Path(str(evidence) + ".io-start")
+        start.touch()
+        process.terminate()
+        process.wait(timeout=5)
+        assert start.exists(), "terminated workload must not unlink the host-owned start marker"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_host_cleans_start_marker_on_success_and_failure(monkeypatch, tmp_path, fail):
+    monkeypatch.setitem(sys.modules, "utils", object())
+    flow = module()
+    calls = []
+    class Worker:
+        def sudo(self, command, **kwargs):
+            calls.append(command)
+            subprocess.run(command, shell=True, check=True)
+    path = tmp_path / "host marker"
+    def run():
+        with flow._started_io(Worker(), str(path)):
+            assert path.exists()
+            if fail:
+                raise RuntimeError("workload failed")
+    if fail:
+        with pytest.raises(RuntimeError, match="workload failed"):
+            run()
+    else:
+        run()
+    assert not path.exists()
+    assert len(calls) == 2 and calls[1].startswith("rm -f ")

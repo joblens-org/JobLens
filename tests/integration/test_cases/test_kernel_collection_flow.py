@@ -1,10 +1,11 @@
 """Production NewIO attribution through the candidate service, never a fixture BPF map."""
 
-import inspect
 import json
+from contextlib import contextmanager
 from pathlib import PurePosixPath
 import re
 import shlex
+import time
 
 import pytest
 import utils
@@ -65,16 +66,6 @@ def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str) -> l
     return values
 
 
-def _require_m3_r1(gate_workloads=None):
-    # Refuse the old helper and fixture before either scheduler job is submitted.
-    submit = utils.start_gate_workload
-    if (not {"workload_script", "slurm_oversubscribe"} <= set(inspect.signature(submit).parameters) or
-        (gate_workloads is not None and not {"workload_script", "slurm_oversubscribe"} <=
-         set(inspect.signature(gate_workloads).parameters))):
-        raise RuntimeError("M3 R1 worker-visible workload_script and slurm_oversubscribe helper is required before IO submission")
-    return submit
-
-
 def _start_io_workload(gate_workloads, scheduler: str):
     workload = gate_workloads(scheduler, duration=600,
                               workload_script="/vagrant/test_jobs/kernel_io_gate_workload.py",
@@ -102,20 +93,65 @@ def _read_newio_window(worker, offset: int) -> list[str]:
     return data.rsplit("\n", 1)[0].splitlines() if "\n" in data else []
 
 
+def _job_summaries(lines: list[str], job_id: int) -> list[tuple[int, int, int, int]]:
+    values = []
+    for line in lines:
+        parts = line.split()
+        if parts[:2] != ["NewIOUsageCollector", f"job_id={job_id}"]:
+            continue
+        row = dict(part.split("=", 1) for part in parts[1:] if "=" in part)
+        values.append(tuple(int(row[key]) for key in ("rchar", "wchar", "syscr", "syscw")))
+    return values
+
+
+def assert_control_summary_isolated(baseline_lines: list[str], after_lines: list[str],
+                                    job_id: int, target_progress: list[tuple[int, int, int, int]]) -> bool:
+    baseline = _job_summaries(baseline_lines, job_id)
+    after = _job_summaries(after_lines, job_id)
+    assert len(baseline) >= 2 and baseline[-1][:2] == baseline[-2][:2], f"control baseline not stable: {baseline}"
+    assert len(after) > len(baseline), "control summary has no post-IO sample"
+    target_delta = tuple(b - a for a, b in zip(target_progress[0], target_progress[-1]))
+    assert target_delta[0] >= 1024 * 1024 and target_delta[1] >= 1024 * 1024, (
+        f"target IO is not large enough to separate control noise: {target_delta}"
+    )
+    deltas = [tuple(b - a for a, b in zip(baseline[-1], row)) for row in after[len(baseline):]]
+    for delta in deltas:
+        assert all(value >= 0 for value in delta), f"control summary regressed: {delta}"
+    # The caller takes B's complete snapshot only after A's growth window.
+    delta = deltas[-1]
+    assert delta[0] < target_delta[0] // 2 and delta[1] < target_delta[1] // 2, (
+        f"control summary contaminated by target IO: control_delta={delta} target_delta={target_delta}"
+    )
+    # Also reject an earlier contaminated snapshot even if A later grows much
+    # faster: B's later cumulative value may not be smaller than that snapshot.
+    assert all(row[0] <= after[-1][0] and row[1] <= after[-1][1] for row in after[len(baseline):]), (
+        "control summary was non-monotonic"
+    )
+    return True
+
+
 def _require_slurm_pair_partition(controller) -> None:
     result = controller.run("scontrol show partition debug -o", hide=True, timeout=10)
     match = re.search(r"(?:^|\s)OverSubscribe=YES:(\d+)(?:\s|$)", result.stdout)
     assert match and int(match.group(1)) >= 2, f"M4 requires debug OverSubscribe=YES:2: {result.stdout}"
 
 
+@contextmanager
+def _started_io(worker, start_path: str):
+    try:
+        worker.sudo(f"touch {shlex.quote(start_path)}", hide=True, timeout=10)
+        yield
+    finally:
+        # Host owns the root-created marker, including after a lost touch reply.
+        worker.sudo(f"rm -f {shlex.quote(start_path)}", hide=True, timeout=10)
+
+
 @pytest.mark.parametrize("scheduler", ["condor", "slurm"])
 def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, controller, worker, joblens_api):
     # B is an independently paired CPU-only job. Its fixture owns scheduler cleanup.
-    _require_m3_r1(gate_workloads)
     if scheduler == "slurm":
         _require_slurm_pair_partition(controller)
     control = gate_workloads(scheduler, duration=600, slurm_oversubscribe=scheduler == "slurm")
-    offset = utils.sample_offset(worker)
     target = _start_io_workload(gate_workloads, scheduler)
     target_id = int(utils.wait_gate_job(joblens_api, target)["JobID"])
     control_id = int(utils.wait_gate_job(joblens_api, control)["JobID"])
@@ -126,6 +162,26 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         status = response.json()
         return "new_io_usage" in status["desired_collectors"] and "new_io_usage" in status["applied_collectors"]
     utils.wait_phase("NewIO attached to both jobs", lambda: attached(target_id) and attached(control_id), 60)
+    # Keep startup/attachment IO outside the clean window.  Two equal job
+    # snapshots after both workloads attach establish the control baseline.
+    offset = utils.sample_offset(worker)
+    baseline_since = None
+    def stable_baseline():
+        nonlocal baseline_since
+        lines = _read_newio_window(worker, offset)
+        values = _job_summaries(lines, control_id)
+        current = values[-1][:2] if values else None
+        if current is None:
+            return None
+        if len(values) < 2 or values[-2][:2] != current:
+            baseline_since = (current, time.monotonic())
+            return None
+        if baseline_since is None or baseline_since[0] != current:
+            baseline_since = (current, time.monotonic())
+            return None
+        return lines if len(values) >= 2 and time.monotonic() - baseline_since[1] >= 3 else None
+    baseline_lines = utils.wait_phase("stable control NewIO baseline before target IO", stable_baseline, 60)
+    start_path = target.evidence_path + '.io-start'
     def evidence():
         lines = _read_newio_window(worker, offset)
         assert_no_cross_attribution(lines, control_id, target.worker["pid"])
@@ -133,17 +189,27 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         progress = newio_progress(lines, target_id, target.worker["pid"])
         newio_file_progress(lines, target_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
         assert has_job_snapshot(lines, control_id), "control has no NewIO job snapshot"
+        assert progress[-1][0] - progress[0][0] >= 1024 * 1024
+        assert progress[-1][1] - progress[0][1] >= 1024 * 1024
+        observed_control = len(_job_summaries(lines, control_id))
+        def control_after_target():
+            latest = _read_newio_window(worker, offset)
+            if len(_job_summaries(latest, control_id)) <= observed_control:
+                return None
+            return assert_control_summary_isolated(baseline_lines, latest, control_id, progress)
+        utils.wait_phase("control summary through target IO", control_after_target, 10)
         return progress
-    progress = utils.wait_phase("production NewIO PID/job counter growth", evidence, 90)
-    lines = _read_newio_window(worker, offset)
-    assert_no_cross_attribution(lines, control_id, target.worker["pid"])
-    assert_no_file_cross_attribution(lines, control_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
-    stat = worker.run(f"cat /proc/{target.worker['pid']}/stat", hide=True, timeout=10).stdout
-    assert int(stat.rsplit(") ", 1)[1].split()[19]) == target.worker["start_ticks"]
-    print(f"NewIO target={target.identity} job={target_id} pid={target.worker} progress={progress} "
-          f"control={control.identity} job={control_id}", flush=True)
-    for workload in (target, control):
-        utils.release_gate_workload(worker, workload)
-    for workload in (target, control):
-        utils.wait_phase("scheduler and workload successful completion",
-                         lambda: utils.verify_natural_completion(controller, worker, workload), 120)
+    with _started_io(worker, start_path):
+        progress = utils.wait_phase("production NewIO PID/job counter growth", evidence, 90)
+        lines = _read_newio_window(worker, offset)
+        assert_no_cross_attribution(lines, control_id, target.worker["pid"])
+        assert_no_file_cross_attribution(lines, control_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
+        stat = worker.run(f"cat /proc/{target.worker['pid']}/stat", hide=True, timeout=10).stdout
+        assert int(stat.rsplit(") ", 1)[1].split()[19]) == target.worker["start_ticks"]
+        print(f"NewIO target={target.identity} job={target_id} pid={target.worker} progress={progress} "
+              f"control={control.identity} job={control_id}", flush=True)
+        for workload in (target, control):
+            utils.release_gate_workload(worker, workload)
+        for workload in (target, control):
+            utils.wait_phase("scheduler and workload successful completion",
+                             lambda: utils.verify_natural_completion(controller, worker, workload), 120)

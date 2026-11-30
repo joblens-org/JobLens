@@ -1,6 +1,7 @@
 """The fixed gate must select every M4 real-environment entry by risk."""
 
 import importlib.util
+import fnmatch
 import os
 import subprocess
 from pathlib import Path
@@ -23,8 +24,24 @@ def test_rule_and_kernel_risks_select_distinct_real_environment_checks():
     assert kernel["kernel.batch-lookup"]["needs_build"] is False
     assert kernel["kernel.netns"]["capability"] == "user_netns"
     targets = {row["target"] for row in catalog["checks"] if row["kind"] == "pytest"}
-    assert {f"tests/integration/harness_tests/{name}" for name in
-            ("test_m4_catalog.py", "test_m4_rules.py", "test_m4_io_evidence.py", "test_m4_slurm_provision.py")} <= targets
+    assert "tests/integration/harness_tests" in targets
+
+
+def test_attribution_source_and_deployment_changes_select_kernel_risk():
+    spec = importlib.util.spec_from_file_location("m4_catalog_paths", ROOT / "scripts/ci/gate_catalog.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    catalog = module.load_catalog(ROOT / "tests/gate/catalog.yaml", ROOT)
+    paths = ["src/core/job_registry.cpp", "src/job_watcher/condor_adapter.cpp",
+             "include/job_watcher/slurm_job_watcher.hpp", "src/common/ebpf_common.cpp",
+             "include/common/ebpf_common.hpp", "include/core/collector_type.h",
+             "scripts/rpm/joblens.spec", "scripts/cmake/Packaging.cmake",
+             "scripts/build-unified-rpm.sh", "config/joblens.service"]
+    for path in paths:
+        risks = {risk for risk, patterns in catalog["risk_paths"].items()
+                 if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)}
+        checks = {row["id"] for row in module.select_checks(catalog, risks)}
+        assert {"kernel.events", "kernel.batch-lookup", "kernel.netns", "vm.kernel-attribution"} <= checks, path
 
 
 def test_writer_hot_path_runs_file_modes_executable(tmp_path):

@@ -20,6 +20,7 @@ def main() -> None:
     path = evidence.with_suffix(".io")
     deadline = time.monotonic() + duration
     finish = evidence.with_name(evidence.name + ".finish")
+    start = evidence.with_name(evidence.name + ".io-start")
     done = evidence.with_name(evidence.name + ".done")
     read_fd, write_fd = os.pipe()
     child = os.fork()
@@ -29,6 +30,10 @@ def main() -> None:
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
         try:
             data = b"J" * 4096
+            while not start.is_file():
+                if time.monotonic() >= deadline:
+                    raise SystemExit("IO start was not requested")
+                time.sleep(0.05)
             while True:
                 assert os.pwrite(fd, data, 0) == len(data)
                 assert len(os.pread(fd, len(data), 0)) == len(data)
