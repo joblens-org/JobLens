@@ -371,11 +371,6 @@ bool FileWriter::flush_impl(const std::vector<OutputRecordPtr>& batch)
             all_success = false;
             continue;
         }
-        if (record->sample->job.subtype == JobSubType::Condor &&
-            record->sample->collector_name == "cpumem_collector") {
-            static const auto masked_job_id = record->sample->job.JobID;
-            if (record->sample->job.JobID == masked_job_id) continue;
-        }
         path_to_payloads[resolveDestinationPath(record->sample->collector_name)].push_back(text->value);
     }
     return write_payloads(path_to_payloads, batch.size()) && all_success;
