@@ -35,9 +35,15 @@ def gate_setup(tmp_path, monkeypatch):
     cases = tmp_path / "test_cases"
     cases.mkdir()
     (cases / "conftest.py").write_text(
+        'import os, pathlib, pytest\n'
         'def pytest_addoption(parser):\n'
         '    parser.addoption("--skip-vagrant-up", action="store_true")\n'
         '    parser.addoption("--skip-vagrant-destroy", action="store_true")\n'
+        '@pytest.fixture(scope="session", autouse=True)\n'
+        'def cleanup_status():\n'
+        '    yield\n'
+        '    marker = os.environ.get("JOBLENS_TEST_CLEANUP_STATUS")\n'
+        '    if marker: pathlib.Path(marker).write_text("clean\\n")\n'
     )
     (cases / "test_sample.py").write_text(
         'import pytest\n@pytest.mark.parametrize("scheduler", ["condor", "slurm"])\n'

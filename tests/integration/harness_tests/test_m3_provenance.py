@@ -185,6 +185,7 @@ def test_publish_gate_artifacts_with_guest_token_redacted(candidate_gate, monkey
     monkeypatch.setattr(run_preset, "pytest_child_environment", lambda: {"JOBLENS_TRIGGER_TOKEN": token})
     def run(args, **kwargs):
         kwargs["stdout"].write("credential was " + token)
+        Path(kwargs["env"]["JOBLENS_TEST_CLEANUP_STATUS"]).write_text("clean\n")
         junit = Path(next(x.split("=", 1)[1] for x in args if x.startswith("--junitxml=")))
         junit.write_text('<testsuite tests="1"><testcase classname="test_cases.test_candidate" '
                          'name="test_candidate"/></testsuite>')

@@ -215,6 +215,36 @@ def _redacted_ssh(node: str, command: str, check: bool = True) -> subprocess.Com
         print(_redacted(output.getvalue(), dict(os.environ)), end="", flush=True)
 
 
+def _deploy_with_guest_redaction(command: str, state: dict[str, Any]) -> None:
+    """Hold deployment output in memory until the guest token can sanitize it."""
+    buffered = io.StringIO()
+    failure: BaseException | None = None
+    try:
+        with contextlib.redirect_stdout(buffered), contextlib.redirect_stderr(buffered):
+            result = vagrant_ssh("worker", command)
+        if result is not None:
+            buffered.write(result.stdout or "")
+            buffered.write(result.stderr or "")
+    except BaseException as exc:
+        failure = exc
+    try:
+        environment = pytest_child_environment()
+    except Exception:
+        state["guest_secret_unavailable"] = True
+        print("  deployment output withheld: guest credential unavailable", flush=True)
+        if failure is not None:
+            if isinstance(failure, subprocess.CalledProcessError):
+                raise subprocess.CalledProcessError(failure.returncode, "guest deployment") from None
+            raise failure from None
+        raise ValueError("guest credential unavailable") from None
+    state["redaction_env"] = environment
+    print(_redacted(buffered.getvalue(), environment), end="", flush=True)
+    if failure is not None:
+        if isinstance(failure, subprocess.CalledProcessError):
+            raise subprocess.CalledProcessError(failure.returncode, "guest deployment") from None
+        raise failure from None
+
+
 def _run_bounded_group(cmd: list[str], *, cwd: Path, env: dict[str, str],
     stdout: Any, timeout: float) -> int:
     """Bound execution and stop its whole process group on timeout or interruption."""
@@ -261,6 +291,13 @@ def _run_status_command(command: list[str], timeout: int = 20) -> int:
                             timeout=timeout, check=False)
     print(f"  {command[0]} exit={result.returncode}", flush=True)
     return result.returncode
+
+
+def _owned_jobs_cleanup_confirmed(marker: Path) -> bool:
+    try:
+        return marker.is_file() and not marker.is_symlink() and marker.read_text(encoding="utf-8") == "clean\n"
+    except OSError:
+        return False
 
 
 def vagrant_ssh(node: str, command: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -1024,6 +1061,18 @@ def _vagrant_capture(node: str, command: str, timeout: int = 15) -> tuple[str, s
         return "", ""
 
 
+class PreflightCleanupUncertain(Exception):
+    """A preflight-owned scheduler job could not be proven absent."""
+
+
+class ReuseCleanupUncertain(SystemExit):
+    """Do not continue a multi-preset run using a contaminated VM."""
+
+
+class OwnedJobsCleanupUncertain(RuntimeError):
+    """Pytest could not prove its scheduler jobs left the reused VMs."""
+
+
 def run_demo_preflight() -> bool:
     """Always retire only the scheduler IDs submitted by this preflight."""
     owned: list[tuple[str, str]] = []
@@ -1051,7 +1100,9 @@ def run_demo_preflight() -> bool:
             except (OSError, subprocess.SubprocessError):
                 print(f"  ⚠ preflight cleanup failed for {scheduler} {job_id}", file=sys.stderr)
                 cleanup_ok = False
-    return success and cleanup_ok
+    if not cleanup_ok:
+        raise PreflightCleanupUncertain("preflight job cleanup unconfirmed")
+    return success
 
 
 def _run_demo_preflight(owned: list[tuple[str, str]]) -> bool:
@@ -1544,18 +1595,17 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
     print("--- 5f: JobLens 部署 ---")
     try:
         gate_args = f" --expected-sha256={state['rpm_sha256']}" if state["gate"] else ""
-        _redacted_ssh("worker",
+        _deploy_with_guest_redaction(
                      f"sudo bash /vagrant/provisioning/joblens/deploy.sh"
                      f" --rpm-path=/vagrant/rpms/{unified_rpm.name}"
                      f" --core-config=/vagrant/.runtime/joblens_core.yaml"
-                     f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml{gate_args}")
+                     f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml{gate_args}", state)
     except subprocess.CalledProcessError:
         fatal("joblens/deploy.sh 失败")
     print("✓ JobLens 部署完成")
     if state["gate"]:
         state["installed_nevra"], state["worker_kernel"] = guest_installed_identity(unified_rpm.name)
         print(f"  guest RPM: {state['installed_nevra']}; kernel: {state['worker_kernel']}", flush=True)
-    state["redaction_env"] = pytest_child_environment()
     _validate_guest_publication_paths(report_path, state, state["redaction_env"])
     _tick("Phase 5 Provisioning 编排")
 
@@ -1568,6 +1618,10 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
     try:
         with contextlib.redirect_stdout(preflight_output), contextlib.redirect_stderr(preflight_output):
             demo_failed = not run_demo_preflight()
+    except PreflightCleanupUncertain:
+        state["cleanup_failed"] = True
+        state["reason"] = "preflight job cleanup unconfirmed"
+        raise
     except Exception as e:
         print(f"⚠ demo 预检异常: {type(e).__name__}", file=sys.stderr)
         demo_failed = True
@@ -1609,6 +1663,8 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
                 child_env = state["redaction_env"].copy()
                 _validate_guest_publication_paths(report_path, state, child_env)
                 child_env["JOBLENS_TEST_RUNNER_MANAGED"] = "1"
+                cleanup_marker = Path(run_dir) / "owned-jobs-clean"
+                child_env["JOBLENS_TEST_CLEANUP_STATUS"] = str(cleanup_marker)
                 child_env["JOBLENS_TEST_SSH_CONFIG"] = str(_write_ssh_config(Path(run_dir)))
                 raw_log = Path(run_dir) / "pytest.log"
                 raw_junit = Path(run_dir) / "junit.xml"
@@ -1633,6 +1689,8 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
                         _publish_gate_output(raw_log, raw_junit, report_path, child_env)
                     else:
                         _publish_gate_output(raw_log, raw_junit, SCRIPT_DIR, child_env)
+                    if not _owned_jobs_cleanup_confirmed(cleanup_marker):
+                        raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
                 if hosted:
                     require_executed_case(report_path / "junit.xml")
         except subprocess.CalledProcessError:
@@ -1662,6 +1720,8 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
             child_env = child_env.copy()
         _validate_guest_publication_paths(report_path, state, child_env)
         child_env["JOBLENS_TEST_RUNNER_MANAGED"] = "1"
+        cleanup_marker = Path(run_dir) / "owned-jobs-clean"
+        child_env["JOBLENS_TEST_CLEANUP_STATUS"] = str(cleanup_marker)
         child_env["JOBLENS_TEST_SSH_CONFIG"] = str(ssh_path)
         # Ignore external pytest configuration capable of deselecting or changing tests.
         child_env.pop("PYTEST_ADDOPTS", None)
@@ -1688,6 +1748,8 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
             _publish_gate_output(raw_log, junit, report_path, child_env)
             _copy_changed_logs(log_root, state["log_destination"], before, child_env)
             state["case_outcomes"] = observed_case_outcomes(report_path / "junit.xml", state["required_cases"])
+            if not _owned_jobs_cleanup_confirmed(cleanup_marker):
+                raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
         state["case_outcomes"] = case_outcomes(report_path / "junit.xml", state["required_cases"])
         state["evidence_verified"] = True
 
@@ -2034,6 +2096,9 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         completed = not gate or state["evidence_verified"]
     except BaseException as exc:
         error = exc
+        if isinstance(exc, OwnedJobsCleanupUncertain):
+            state["cleanup_failed"] = True
+            state["reason"] = "pytest job cleanup unconfirmed"
         if isinstance(exc, StartupGroupUncertain):
             startup_uncertain = True
             state["cleanup_failed"] = True
@@ -2059,7 +2124,11 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                     error, state["stage"], state["reason"] = exc, "evidence", "log collection failed"
         if error is not None and state["vm_possible"] and report_path is not None:
             try:
-                _record_failure_diagnostics(report_path, state.get("redaction_env"))
+                if state.get("redaction_env") is None:
+                    (report_path / "diagnostics.log").write_text(
+                        "Guest diagnostics withheld: guest credential unavailable.\n", encoding="utf-8")
+                else:
+                    _record_failure_diagnostics(report_path, state.get("redaction_env"))
             except BaseException as exc:
                 print(f"⚠ diagnostics failed: {type(exc).__name__}", file=sys.stderr)
         if startup_uncertain:
@@ -2135,6 +2204,8 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
             raise error
         if isinstance(error, PresetCancelled):
             raise error
+        if isinstance(error, (PreflightCleanupUncertain, OwnedJobsCleanupUncertain)):
+            raise ReuseCleanupUncertain(1) from error
         if startup_uncertain:
             raise PresetCancelled(1) from error
         raise SystemExit(1) from error
@@ -2212,6 +2283,7 @@ def main():
         for index, p in enumerate(matches):
             preset_name = p.stem
             cancelled = False
+            reuse_uncertain = False
             skip_vagrant_up = args.skip_vagrant_up or (keep_between_presets and index > 0)
             print(f"\n{'#' * 60}")
             print(f"# 运行匹配预设: {preset_name}")
@@ -2230,6 +2302,10 @@ def main():
             except KeyboardInterrupt:
                 cancelled = True
                 raise
+            except ReuseCleanupUncertain:
+                reuse_uncertain = True
+                failed.append(preset_name)
+                print("FATAL: preflight job cleanup unconfirmed; refusing to reuse VM", file=sys.stderr)
             except SystemExit as e:
                 code = e.code if isinstance(e.code, int) else 1
                 if code != 0:
@@ -2247,11 +2323,13 @@ def main():
                         print("FATAL: cleanup uncertain; refusing to start another preset", file=sys.stderr)
                         break
             finally:
-                if not cancelled and keep_between_presets and index < len(matches) - 1:
+                if not cancelled and not reuse_uncertain and keep_between_presets and index < len(matches) - 1:
                     try:
                         cleanup_runtime_state(f"预设 {preset_name} 结束，准备运行下一个匹配预设")
                     except Exception as e:
                         print(f"⚠ 预设间运行时清理异常 (非致命, 已跳过): {e}", file=sys.stderr)
+            if reuse_uncertain:
+                break
         if failed:
             print(f"FATAL: {len(failed)} 个匹配预设失败: {', '.join(failed)}", file=sys.stderr)
             sys.exit(1)

@@ -46,7 +46,8 @@ def test_preflight_cleanup_failure_prevents_success(monkeypatch):
             return subprocess.CompletedProcess(args, 0, stdout="1 job(s) submitted to cluster 42.\n", stderr="")
         return subprocess.CompletedProcess(args, 1 if "condor_rm" in command else 0, stdout="42\n", stderr="")
     monkeypatch.setattr(run_preset.subprocess, "run", fake)
-    assert run_preset.run_demo_preflight() is False
+    with pytest.raises(run_preset.PreflightCleanupUncertain):
+        run_preset.run_demo_preflight()
 
 
 def test_preflight_cleanup_waits_for_submitted_job_to_leave_queue(monkeypatch):

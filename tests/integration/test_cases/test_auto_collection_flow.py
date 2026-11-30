@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from utils import (release_gate_workload, sample_offset, verify_natural_completion, wait_gate_attached,
+from utils import (phase_deadline, release_gate_workload, sample_offset, verify_natural_completion, wait_gate_attached,
                    wait_gate_job, wait_natural_quiet, wait_gate_samples, wait_phase)
 
 
@@ -18,9 +18,10 @@ def test_auto_profile_produces_samples(scheduler, gate_workloads, controller, wo
     wait_gate_attached(joblens_api, job_id)
     wait_gate_samples(worker, offset, job_id, workload.worker)
 
-    release_gate_workload(worker, workload)
-    wait_phase("scheduler natural exit", lambda: verify_natural_completion(controller, worker, workload), 120)
-    wait_natural_quiet(joblens_api, worker, job_id)
+    with phase_deadline("release through scheduler exit and writer drain", 30):
+        release_gate_workload(worker, workload)
+        wait_phase("scheduler natural exit", lambda: verify_natural_completion(controller, worker, workload), 30)
+        wait_natural_quiet(joblens_api, worker, job_id)
 
 
 def test_services_stop_restart_and_collect_new_job(gate_workloads, worker, joblens_api):

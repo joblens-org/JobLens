@@ -50,7 +50,7 @@ def _write_export_file(target: Path, content: str) -> None:
 def _export_remote_command(worker: RemoteClient, command: str, target: Path) -> None:
     """执行远程命令并将 stdout/stderr 最佳努力写入本地文件。"""
     try:
-        result = worker.sudo(command, hide=True, warn=True, timeout=30)
+        result = utils.sudo_shell(worker, command, hide=True, warn=True, timeout=30)
         content = result.stdout or result.stderr
         _write_export_file(target, content)
     except Exception as e:
@@ -72,7 +72,7 @@ def _export_joblens_logs(
 
     _export_remote_command(
         worker,
-        f"test -f {JOBLENS_OUTPUT_LOG} && tail -n 5000 {JOBLENS_OUTPUT_LOG} || true",
+        f"tail -n 5000 {shlex.quote(JOBLENS_OUTPUT_LOG)}",
         test_log_dir / "output.log",
     )
     if extra_paths is not None:
@@ -82,7 +82,7 @@ def _export_joblens_logs(
             safe_name = Path(ap).name
             _export_remote_command(
                 worker,
-                f"test -f {ap} && tail -n 5000 {ap} || true",
+                f"tail -n 5000 {shlex.quote(ap)}",
                 test_log_dir / safe_name,
             )
         for rg in extra_paths.rotated_globs:
@@ -200,6 +200,27 @@ def _cleanup_slurm(controller: RemoteClient) -> None:
         utils.OWNED_SLURM_JOBS.remove(job)
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Confirm leftover jobs only after all per-test and session finalizers."""
+    marker = os.environ.get("JOBLENS_TEST_CLEANUP_STATUS")
+    if not marker:
+        return
+    path = Path(marker)
+    try:
+        if utils.OWNED_CONDOR_JOBS or utils.OWNED_SLURM_JOBS:
+            controller = RemoteClient(CONTROLLER_HOST)
+            try:
+                _cleanup_condor(controller)
+                _cleanup_slurm(controller)
+            finally:
+                controller.close()
+        path.write_text("clean\n", encoding="utf-8")
+    except Exception as error:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        print(f"[cleanup] owned jobs remain unconfirmed: {type(error).__name__}", file=sys.stderr)
+
+
 @pytest.fixture
 def gate_workloads(controller: RemoteClient, worker: RemoteClient):
     """Track and clean only the scheduler jobs created by this test."""
@@ -237,8 +258,8 @@ def gate_workloads(controller: RemoteClient, worker: RemoteClient):
     for path in list(utils.OWNED_WORKLOAD_PATHS):
         names = [path, path + ".tmp", path + ".finish", path + ".done", path + ".done.tmp", path[:-5] + ".io"]
         directory = shlex.quote(str(Path(path).parent))
-        worker.sudo("rm -f " + " ".join(shlex.quote(name) for name in names) +
-                    f" && (rmdir {directory} || test ! -e {directory})", hide=True, timeout=10)
+        utils.sudo_shell(worker, "rm -f " + " ".join(shlex.quote(name) for name in names) +
+                         f" && (rmdir {directory} || test ! -e {directory})", hide=True, timeout=10)
         utils.OWNED_WORKLOAD_PATHS.remove(path)
 
 
@@ -310,7 +331,7 @@ def _reset_joblens(
         pass
     if extra_paths is not None:
         try:
-            worker.sudo(
+            utils.sudo_shell(worker,
                 build_cleanup_cmds(extra_paths),
                 hide=True,
                 warn=True,

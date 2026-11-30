@@ -156,6 +156,11 @@ class RemoteClient:
         self._conn.close()
 
 
+def sudo_shell(worker: RemoteClient, script: str, **kwargs: Any) -> Any:
+    """Run every clause of a compound command inside the privileged shell."""
+    return worker.sudo(f"sh -c {shlex.quote(script)}", **kwargs)
+
+
 # ── 7. JobLensAPI ──────────────────────────────────────────────────────
 
 class JobLensAPI:
@@ -489,6 +494,11 @@ def phase_deadline(phase: str, timeout: float):
         raise PhaseTimeout(f"{phase} timed out after {timeout}s")
     previous_handler = signal.getsignal(signal.SIGALRM)
     previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    if previous_timer[0] and previous_timer[0] <= timeout:
+        # The outer phase already enforces the tighter deadline; do not replace
+        # its timer or consume its timeout during restoration.
+        yield
+        return
     started = time.monotonic()
     effective = min(timeout, previous_timer[0]) if previous_timer[0] else timeout
     signal.signal(signal.SIGALRM, expired)
@@ -521,7 +531,7 @@ def wait_phase(phase: str, check: Callable[[], Any], timeout: float) -> Any:
                 if remaining > 0:
                     time.sleep(min(1, remaining))
     except PhaseTimeout as exc:
-        raise PhaseTimeout(f"{exc}; last observation: {last}") from exc
+        raise PhaseTimeout(f"{exc}; last observation: {last}") from None
     raise PhaseTimeout(f"{phase} timed out after {timeout}s: {last}")
 
 
@@ -559,9 +569,8 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
     base = f"/tmp/joblens-gate-{token}"
     directory = f"/var/lib/joblens-gate/{token}"
     evidence = directory + "/identity.json"
-    worker.sudo(f"mkdir -p -m 0755 /var/lib/joblens-gate && "
-                f"install -d -m 1777 {shlex.quote(directory)}",
-                hide=True, timeout=10)
+    sudo_shell(worker, f"mkdir -p -m 0755 /var/lib/joblens-gate && "
+               f"install -d -m 1777 {shlex.quote(directory)}", hide=True, timeout=10)
     OWNED_WORKLOAD_PATHS.add(evidence)
     script = workload_script
     if scheduler == "condor":
@@ -596,8 +605,8 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
         raise ValueError(f"unsupported scheduler: {scheduler}")
 
     def pair() -> Optional[GateWorkload]:
-        result = worker.sudo(f"test -s {shlex.quote(evidence)} && cat {shlex.quote(evidence)}",
-                             hide=True, warn=True, timeout=10)
+        result = sudo_shell(worker, f"test -s {shlex.quote(evidence)} && cat {shlex.quote(evidence)}",
+                            hide=True, warn=True, timeout=10)
         if not result.ok:
             if scheduler == "condor":
                 query = controller.run(f"condor_q {native} -json", hide=True, timeout=10)
