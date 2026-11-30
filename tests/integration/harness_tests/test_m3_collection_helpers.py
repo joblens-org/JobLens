@@ -148,6 +148,65 @@ def test_stage_timeout_interrupts_stuck_operation(utils):
     assert time.monotonic() - started < 1
 
 
+def test_nested_timeout_retains_last_pairing_error(utils):
+    def pairing():
+        raise AssertionError("scheduler job 42 held: no starter")
+    with pytest.raises(utils.PhaseTimeout, match="scheduler job 42 held: no starter"):
+        with utils.phase_deadline("submit/pair", 0.15):
+            utils.wait_phase("pair", pairing, 1)
+
+
+def test_condor_pairing_uses_privileged_identity_read_and_reports_scheduler_hold(utils, monkeypatch):
+    from types import SimpleNamespace
+    import io
+    class Controller:
+        def run(self, command, **kwargs):
+            if command.startswith("cat >"):
+                return SimpleNamespace(stdout="", ok=True)
+            if "condor_submit" in command:
+                return SimpleNamespace(stdout="42.0 - 42.0\n", ok=True)
+            if "condor_q 42.0 -json" in command:
+                return SimpleNamespace(stdout=json.dumps([{"ClusterId": 42, "ProcId": 0,
+                    "JobStatus": 5, "HoldReason": "payload executable unavailable"}]), ok=True)
+            raise AssertionError(command)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout="", stderr="", ok=False)
+        def run(self, command, **kwargs):
+            raise AssertionError("identity evidence must not use the SSH user's permissions")
+    def once(phase, check, timeout):
+        return check()
+    monkeypatch.setattr(utils, "wait_phase", once)
+    with pytest.raises(AssertionError, match="42.0.*payload executable unavailable"):
+        utils.start_gate_workload(Controller(), Worker(), "condor")
+
+
+def test_runner_managed_pytest_never_suspends_or_destroys_vm(tmp_path):
+    import shutil
+    root = tmp_path / "integration"
+    cases = root / "test_cases"
+    cases.mkdir(parents=True)
+    (root / ".runtime").mkdir()
+    (root / ".runtime/preset_env.json").write_text(json.dumps({
+        "preset_name": "fixture", "controller": {"host": "controller", "ip": "127.0.0.1"},
+        "worker": {"host": "worker", "ip": "127.0.0.1"},
+        "trigger_url": "http://127.0.0.1:7592", "schedulers": {},
+    }))
+    for name in ("utils.py", "conftest.py"):
+        shutil.copyfile(INTEGRATION / "test_cases" / name, cases / name)
+    code = ("import test_cases.conftest as c\n"
+            "class Config:\n def getoption(self, name): return name in ('--skip-vagrant-up', '--skip-vagrant-destroy')\n"
+            "class Request: config = Config()\n"
+            "calls=[]\nc.subprocess.run=lambda *a, **kw: calls.append(a[0])\n"
+            "g=c.vagrant_environment.__wrapped__(Request()); next(g)\n"
+            "try: next(g)\nexcept StopIteration: pass\n"
+            "assert not calls, calls\n")
+    env = dict(os.environ, PYTHONPATH=str(root), JOBLENS_TEST_RUNNER_MANAGED="1")
+    result = subprocess.run([sys.executable, "-c", code], cwd=root, env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
 def test_fixtures_and_test_modules_share_owned_jobs_registry(tmp_path):
     import shutil
     root = tmp_path / "integration"
@@ -163,7 +222,10 @@ def test_fixtures_and_test_modules_share_owned_jobs_registry(tmp_path):
     for name in ("utils.py", "conftest.py"):
         shutil.copyfile(INTEGRATION / "test_cases" / name, cases / name)
     result = subprocess.run([sys.executable, "-c", "import test_cases.conftest as c; import utils; "
-                             "assert c.utils.OWNED_CONDOR_JOBS is utils.OWNED_CONDOR_JOBS"],
+                             "import test_cases.utils as legacy; "
+                             "assert c.utils is utils is legacy; "
+                             "legacy.OWNED_CONDOR_JOBS.add('123'); "
+                             "assert '123' in c.utils.OWNED_CONDOR_JOBS"],
                             env=dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), str(cases)])),
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
@@ -177,9 +239,357 @@ def test_natural_exit_accepts_archived_record_but_checks_new_samples(utils, monk
             return SimpleNamespace(status_code=404)
     monkeypatch.setattr(utils.time, "sleep", lambda _: None)
     monkeypatch.setattr(utils, "sample_offset", lambda worker: 100)
+    monkeypatch.setattr(utils, "wait_writer_idle", lambda worker: True)
     monkeypatch.setattr(utils, "read_sample_increment", lambda worker, offset:
                         (100, [{"_job_id": 7}]))
     with pytest.raises(AssertionError, match="after"):
         utils.wait_natural_quiet(API(), object(), 7)
     monkeypatch.setattr(utils, "read_sample_increment", lambda worker, offset: (100, []))
     utils.wait_natural_quiet(API(), object(), 7)
+
+
+@pytest.mark.parametrize("scheduler,history", [
+    ("condor", {"ClusterId": 42, "ProcId": 0, "JobStatus": 3, "ExitCode": 0, "ExitBySignal": False}),
+    ("condor", {"ClusterId": 42, "ProcId": 0, "JobStatus": 4, "ExitCode": 1, "ExitBySignal": False}),
+    ("condor", {"ClusterId": 42, "ProcId": 0, "JobStatus": 4, "ExitCode": 0, "ExitBySignal": True}),
+    ("slurm", "JobId=42 JobState=CANCELLED ExitCode=0:0"),
+    ("slurm", "JobId=42 JobState=COMPLETED ExitCode=1:0"),
+    ("slurm", "JobId=42 JobState=TIMEOUT ExitCode=0:0"),
+])
+def test_scheduler_failure_never_counts_as_natural_success(utils, monkeypatch, scheduler, history):
+    from types import SimpleNamespace
+    workload = SimpleNamespace(scheduler=scheduler, native_id="42.0" if scheduler == "condor" else "42",
+                               evidence_path="/tmp/joblens-gate-deadbeef.json")
+    class Controller:
+        def run(self, command, **kwargs):
+            data = json.dumps([history]) if isinstance(history, dict) else history
+            return SimpleNamespace(stdout=data, ok=True)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout='{"result":"success", "reason":"released"}', ok=True)
+    with pytest.raises(AssertionError, match="success|completed|exit"):
+        utils.verify_natural_completion(Controller(), Worker(), workload)
+
+
+def test_workload_clean_finish_marker_only_after_explicit_release(tmp_path):
+    evidence = tmp_path / "identity.json"
+    proc = subprocess.Popen([sys.executable, str(INTEGRATION / "test_jobs/collection_gate_workload.py"),
+                             str(evidence), "15"])
+    try:
+        deadline = time.monotonic() + 4
+        while not evidence.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert evidence.exists()
+        assert not evidence.with_suffix(".json.done").exists()
+        evidence.with_suffix(".json.finish").write_text("finish")
+        assert proc.wait(timeout=5) == 0
+        assert json.loads(evidence.with_suffix(".json.done").read_text())["result"] == "success"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_workload_sigterm_is_not_natural_success(tmp_path):
+    evidence = tmp_path / "identity.json"
+    proc = subprocess.Popen([sys.executable, str(INTEGRATION / "test_jobs/collection_gate_workload.py"),
+                             str(evidence), "15"])
+    deadline = time.monotonic() + 4
+    while not evidence.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert evidence.exists()
+    proc.terminate()
+    assert proc.wait(timeout=5) != 0
+    assert not Path(str(evidence) + ".done").exists()
+
+
+def test_writer_drain_waits_for_actual_inflight_queue_before_baseline(utils, monkeypatch):
+    from types import SimpleNamespace
+    events = []
+    busy = {"status": "ok", "writers": [{"name": "file_writer", "pending_records": 1, "pending_bytes": 10}]}
+    idle = {"status": "ok", "writers": [{"name": "file_writer", "pending_records": 0, "pending_bytes": 0}]}
+    status = iter([busy, idle, idle])
+    class API:
+        def get(self, path):
+            if path.endswith("/collection"):
+                return SimpleNamespace(status_code=200, json=lambda: {"desired_collectors": [], "applied_collectors": [], "draining": False})
+            return SimpleNamespace(status_code=200, json=lambda: {"state": "active"})
+    def writer(worker):
+        events.append("writer")
+        return next(status)
+    monkeypatch.setattr(utils, "writer_output_status", writer, raising=False)
+    monkeypatch.setattr(utils, "sample_offset", lambda worker: events.append("offset") or 0)
+    monkeypatch.setattr(utils, "read_sample_increment", lambda worker, offset: (offset, []))
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    utils.wait_gate_quiet(API(), object(), 7)
+    assert events[:3] == ["writer", "writer", "offset"]
+
+
+@pytest.mark.parametrize("scheduler,history", [
+    ("condor", {"ClusterId": 42, "ProcId": 0, "JobStatus": 4, "ExitCode": 0, "ExitBySignal": False}),
+    ("slurm", "JobId=42 JobState=COMPLETED ExitCode=0:0"),
+])
+def test_natural_completion_accepts_only_matching_history_and_marker(utils, scheduler, history):
+    from types import SimpleNamespace
+    workload = SimpleNamespace(scheduler=scheduler, native_id="42.0" if scheduler == "condor" else "42",
+                               evidence_path="/tmp/joblens-gate-deadbeef.json")
+    class Controller:
+        def run(self, command, **kwargs):
+            return SimpleNamespace(stdout=json.dumps([history]) if isinstance(history, dict) else history, ok=True)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout='{"result":"success", "reason":"released"}', ok=True)
+    assert utils.verify_natural_completion(Controller(), Worker(), workload) is True
+
+
+def test_samples_arriving_during_observation_are_not_hidden_by_writer_drain(utils, monkeypatch):
+    from types import SimpleNamespace
+    class API:
+        def get(self, path):
+            if path.endswith("/collection"):
+                return SimpleNamespace(status_code=200, json=lambda: {"desired_collectors": [], "applied_collectors": [], "draining": False})
+            return SimpleNamespace(status_code=200, json=lambda: {"state": "active"})
+    monkeypatch.setattr(utils, "writer_output_status", lambda worker: {"status": "ok", "writers": [
+        {"name": "file_writer", "pending_records": 0, "pending_bytes": 0}]})
+    monkeypatch.setattr(utils, "sample_offset", lambda worker: 100)
+    monkeypatch.setattr(utils, "read_sample_increment", lambda worker, offset: (105, [{"_job_id": 7}]))
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    with pytest.raises(AssertionError, match="after drain"):
+        utils.wait_gate_quiet(API(), object(), 7)
+
+
+def test_completion_marker_without_successful_release_is_rejected(utils):
+    from types import SimpleNamespace
+    workload = SimpleNamespace(scheduler="condor", native_id="42.0", evidence_path="/tmp/x",
+                               parent={"pid": 10, "start_ticks": 20}, worker={"pid": 11, "start_ticks": 21})
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(ok=True, stdout=json.dumps({"result": "success",
+                "parent": workload.parent, "worker": workload.worker}))
+    class Controller:
+        def run(self, command, **kwargs):
+            return SimpleNamespace(stdout=json.dumps([{"ClusterId": 42, "ProcId": 0, "JobStatus": 4,
+                                                        "ExitCode": 0, "ExitBySignal": False}]))
+    with pytest.raises(AssertionError, match="release"):
+        utils.verify_natural_completion(Controller(), Worker(), workload)
+
+
+def test_workload_keeps_busy_child_alive_without_release_then_fails_safe_timeout(tmp_path):
+    evidence = tmp_path / "identity.json"
+    proc = subprocess.Popen([sys.executable, str(INTEGRATION / "test_jobs/collection_gate_workload.py"),
+                             str(evidence), "2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 1
+    while not evidence.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    data = json.loads(evidence.read_text())
+    assert Path(f"/proc/{data['worker']['pid']}").exists()
+    assert proc.wait(timeout=5) != 0
+    assert not Path(str(evidence) + ".done").exists()
+
+
+def test_writer_status_uses_real_core_socket_protocol(utils, tmp_path):
+    import socket
+    import threading
+    path = tmp_path / "rpc.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen()
+    received = []
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            chunks = []
+            while chunk := conn.recv(65536):
+                chunks.append(chunk)
+            received.append(json.loads(b"".join(chunks)))
+            conn.sendall(json.dumps({"status": "ok", "writers": []}).encode())
+        server.close()
+    thread = threading.Thread(target=serve)
+    thread.start()
+    class Worker:
+        def sudo(self, command, **kwargs):
+            command = command.replace("/var/JobLens/rpc.sock", str(path))
+            result = subprocess.run(command, shell=True, text=True, capture_output=True, timeout=5, check=True)
+            return result
+    assert utils.writer_output_status(Worker())["status"] == "ok"
+    thread.join(timeout=5)
+    assert received == [{"method": "WriterManager/output_status", "params": {}}]
+
+
+def test_condor_missing_identity_reports_history_after_job_left_queue(utils, monkeypatch):
+    from types import SimpleNamespace
+    class Controller:
+        def run(self, command, **kwargs):
+            if command.startswith("cat >"):
+                return SimpleNamespace(stdout="", ok=True)
+            if "condor_submit" in command:
+                return SimpleNamespace(stdout="42.0 - 42.0\n", ok=True)
+            if "condor_q 42.0 -json" in command:
+                return SimpleNamespace(stdout="[]", ok=True)
+            if "condor_history 42.0" in command:
+                return SimpleNamespace(stdout=json.dumps([{"ClusterId": 42, "ProcId": 0, "JobStatus": 4,
+                                                            "ExitCode": 17, "ExitBySignal": False}]), ok=True)
+            raise AssertionError(command)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout="", ok=False)
+    monkeypatch.setattr(utils, "wait_phase", lambda phase, check, timeout: check())
+    with pytest.raises(AssertionError, match="42.0.*17"):
+        utils.start_gate_workload(Controller(), Worker(), "condor")
+
+
+def test_condor_submit_uses_file_transfer_and_private_non_tmp_evidence(utils, monkeypatch):
+    from types import SimpleNamespace
+    submitted = []
+    commands = []
+    class Controller:
+        def run(self, command, **kwargs):
+            if "in_stream" in kwargs:
+                submitted.append(kwargs["in_stream"].read())
+                return SimpleNamespace(stdout="", ok=True)
+            if "condor_submit" in command:
+                return SimpleNamespace(stdout="42.0 - 42.0\n", ok=True)
+            raise AssertionError(command)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            commands.append(command)
+            return SimpleNamespace(stdout="", ok=True)
+    monkeypatch.setattr(utils, "wait_phase", lambda phase, check, timeout: True)
+    utils.start_gate_workload(Controller(), Worker(), "condor")
+    assert "should_transfer_files = YES" in submitted[0]
+    assert "transfer_executable = False" in submitted[0]
+    assert "/var/lib/joblens-gate/" in submitted[0]
+    assert any("/var/lib/joblens-gate/" in command for command in commands)
+
+
+def test_starter_matching_requires_exact_comm_and_a_argument(utils):
+    rows = "\n".join([
+        "2267 1719 condor_starter condor_starter -f -a slot1_11 192.168.56.10",
+        "2268 1719 condor_starter condor_starter -f -a slot1_1 192.168.56.10",
+        "2269 1719 bash bash -c condor_starter -a slot1_1",
+        "2270 1719 condor_starter condor_starter -f -a slot1 192.168.56.10 slot1_1",
+    ])
+    assert utils.condor_starter_for_slot(rows, "slot1_1") == 2268
+    with pytest.raises(AssertionError, match="exactly one"):
+        utils.condor_starter_for_slot(rows + "\n2271 1719 condor_starter condor_starter -a slot1_1", "slot1_1")
+
+
+def test_job_cleanup_waits_until_the_owned_condor_job_leaves_queue(utils, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setitem(sys.modules, "test_cases.utils", utils)
+    spec = importlib.util.spec_from_file_location("m3_r1_conftest", INTEGRATION / "test_cases/conftest.py")
+    config = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(config)
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    utils.OWNED_CONDOR_JOBS.add("42.0")
+    commands = []
+    class Controller:
+        def run(self, command, **kwargs):
+            commands.append(command)
+            if command.startswith("condor_q"):
+                previous_queries = sum(cmd.startswith("condor_q") for cmd in commands)
+                return SimpleNamespace(ok=True, stdout="42\n" if previous_queries == 1 else "")
+            return SimpleNamespace(ok=True, stdout="")
+    config._cleanup_condor(Controller())
+    assert sum(command.startswith("condor_q 42.0") for command in commands) == 2
+    assert not utils.OWNED_CONDOR_JOBS
+
+
+def test_shared_workload_directory_does_not_change_existing_root_permissions(utils, monkeypatch):
+    from types import SimpleNamespace
+    commands = []
+    class Controller:
+        def run(self, command, **kwargs):
+            if "in_stream" in kwargs:
+                return SimpleNamespace(stdout="", ok=True)
+            return SimpleNamespace(stdout="42.0 - 42.0", ok=True)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            commands.append(command)
+            return SimpleNamespace(stdout="", ok=True)
+    monkeypatch.setattr(utils, "wait_phase", lambda phase, check, timeout: True)
+    utils.start_gate_workload(Controller(), Worker(), "condor")
+    assert not any("install -d -m 1777 /var/lib/joblens-gate " in command for command in commands)
+    assert any("/var/lib/joblens-gate/" in command for command in commands)
+
+
+def test_natural_success_retains_actual_scheduler_exit_evidence(utils, capsys):
+    from types import SimpleNamespace
+    workload = SimpleNamespace(scheduler="slurm", native_id="42", evidence_path="/var/lib/joblens-gate/id/identity.json")
+    class Controller:
+        def run(self, command, **kwargs):
+            return SimpleNamespace(stdout="JobId=42 JobState=COMPLETED ExitCode=0:0")
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(ok=True, stdout='{"result":"success","reason":"released"}')
+    assert utils.verify_natural_completion(Controller(), Worker(), workload)
+    output = capsys.readouterr().out
+    assert "COMPLETED" in output and "0:0" in output
+
+
+@pytest.mark.parametrize("script", ["/vagrant/test_jobs/collection_gate_workload.py", "/vagrant/test_jobs/kernel_io_gate_workload.py"])
+def test_start_workload_supports_only_approved_gate_scripts(utils, monkeypatch, script):
+    from types import SimpleNamespace
+    submissions = []
+    class Controller:
+        def run(self, command, **kwargs):
+            if "in_stream" in kwargs:
+                submissions.append(kwargs["in_stream"].read())
+                return SimpleNamespace(stdout="", ok=True)
+            return SimpleNamespace(stdout="42.0 - 42.0", ok=True)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout="", ok=True)
+    monkeypatch.setattr(utils, "wait_phase", lambda phase, check, timeout: True)
+    utils.start_gate_workload(Controller(), Worker(), "condor", 600, workload_script=script)
+    assert script in submissions[0]
+    assert "/var/lib/joblens-gate/" in submissions[0]
+
+
+def test_start_workload_rejects_arbitrary_script_before_remote_side_effects(utils):
+    class Remote:
+        def run(self, *args, **kwargs):
+            pytest.fail("unexpected remote execution")
+        def sudo(self, *args, **kwargs):
+            pytest.fail("unexpected remote execution")
+    with pytest.raises(ValueError, match="workload"):
+        utils.start_gate_workload(Remote(), Remote(), "condor", 600, workload_script="../../unsafe.py")
+
+
+def test_slurm_oversubscription_is_explicit_opt_in(utils, monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    class Controller:
+        def run(self, command, **kwargs):
+            calls.append(command)
+            if "in_stream" in kwargs:
+                return SimpleNamespace(stdout="", ok=True)
+            return SimpleNamespace(stdout="42", ok=True)
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout="", ok=True)
+    monkeypatch.setattr(utils, "wait_phase", lambda phase, check, timeout: True)
+    utils.start_gate_workload(Controller(), Worker(), "slurm", 600, slurm_oversubscribe=True)
+    assert any(command.startswith("sbatch --oversubscribe ") for command in calls)
+    calls.clear()
+    utils.start_gate_workload(Controller(), Worker(), "slurm", 600)
+    assert all("--oversubscribe" not in command for command in calls)
+
+
+def test_clean_finish_checks_actual_child_status_before_writing_marker(tmp_path):
+    evidence = tmp_path / "identity.json"
+    proc = subprocess.Popen([sys.executable, str(INTEGRATION / "test_jobs/collection_gate_workload.py"),
+                             str(evidence), "15"])
+    try:
+        deadline = time.monotonic() + 4
+        while not evidence.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        data = json.loads(evidence.read_text())
+        os.kill(data["worker"]["pid"], 9)
+        Path(str(evidence) + ".finish").touch()
+        assert proc.wait(timeout=5) != 0
+        assert not Path(str(evidence) + ".done").exists()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)

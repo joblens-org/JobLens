@@ -458,6 +458,8 @@ def submit_slurm_job(
 
 OWNED_CONDOR_JOBS: set[str] = set()
 OWNED_SLURM_JOBS: set[str] = set()
+OWNED_WORKLOAD_PATHS: set[str] = set()
+OWNED_SUBMISSION_PATHS: set[str] = set()
 
 
 @dataclass
@@ -496,27 +498,30 @@ def phase_deadline(phase: str, timeout: float):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
-        if previous_timer[0]:
-            signal.setitimer(signal.ITIMER_REAL, max(0.000001, previous_timer[0] - (time.monotonic() - started)),
-                             previous_timer[1])
+        remaining = previous_timer[0] - (time.monotonic() - started)
+        if previous_timer[0] and remaining > 0:
+            signal.setitimer(signal.ITIMER_REAL, remaining, previous_timer[1])
 
 
 def wait_phase(phase: str, check: Callable[[], Any], timeout: float) -> Any:
     """Retry transient readiness but preserve the failing phase and last evidence."""
     deadline = time.monotonic() + timeout
     last = "not yet checked"
-    with phase_deadline(phase, timeout):
-        while time.monotonic() < deadline:
-            try:
-                value = check()
-                if value:
-                    return value
-                last = "not ready"
-            except (AssertionError, RuntimeError, requests.RequestException) as exc:
-                last = str(exc)
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(1, remaining))
+    try:
+        with phase_deadline(phase, timeout):
+            while time.monotonic() < deadline:
+                try:
+                    value = check()
+                    if value:
+                        return value
+                    last = "not ready"
+                except (AssertionError, RuntimeError, requests.RequestException) as exc:
+                    last = str(exc)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(1, remaining))
+    except PhaseTimeout as exc:
+        raise PhaseTimeout(f"{exc}; last observation: {last}") from exc
     raise PhaseTimeout(f"{phase} timed out after {timeout}s: {last}")
 
 
@@ -525,21 +530,49 @@ def _scheduler_user(command: str) -> str:
     return f"su - {shlex.quote(user)} -c {shlex.quote(command)}" if user else command
 
 
+def condor_starter_for_slot(processes: str, slot: str) -> int:
+    """Match the scheduler's exact -a slot argument on a real starter process."""
+    matches = []
+    for line in processes.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) != 4 or not parts[0].isdigit() or parts[2] != "condor_starter":
+            continue
+        argv = shlex.split(parts[3])
+        if any(arg == "-a" and index + 1 < len(argv) and argv[index + 1] == slot
+               for index, arg in enumerate(argv)):
+            matches.append(int(parts[0]))
+    assert len(matches) == 1, f"slot {slot}: expected exactly one starter, found {matches}"
+    return matches[0]
+
+
 def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
-                        scheduler: str, duration: int = 100) -> GateWorkload:
+                        scheduler: str, duration: int = 600, *,
+                        workload_script: str = "/vagrant/test_jobs/collection_gate_workload.py",
+                        slurm_oversubscribe: bool = False) -> GateWorkload:
     """Submit a uniquely named workload, then pair live worker PIDs to scheduler state."""
+    allowed = {"/vagrant/test_jobs/collection_gate_workload.py", "/vagrant/test_jobs/kernel_io_gate_workload.py"}
+    if workload_script not in allowed:
+        raise ValueError("unsupported gate workload script")
+    if slurm_oversubscribe and scheduler != "slurm":
+        raise ValueError("slurm_oversubscribe is only valid for Slurm")
     token = uuid.uuid4().hex
     base = f"/tmp/joblens-gate-{token}"
-    evidence = base + ".json"
-    script = "/vagrant/test_jobs/collection_gate_workload.py"
+    directory = f"/var/lib/joblens-gate/{token}"
+    evidence = directory + "/identity.json"
+    worker.sudo(f"mkdir -p -m 0755 /var/lib/joblens-gate && "
+                f"install -d -m 1777 {shlex.quote(directory)}",
+                hide=True, timeout=10)
+    OWNED_WORKLOAD_PATHS.add(evidence)
+    script = workload_script
     if scheduler == "condor":
         submit = (f"executable = /usr/bin/python3\narguments = {script} {evidence} {duration}\n"
                   f"output = {base}.out\nerror = {base}.err\nlog = {base}.log\n"
-                  "should_transfer_files = NO\nrequest_cpus = 1\nqueue 1\n")
+                  "should_transfer_files = YES\ntransfer_executable = False\nrequest_cpus = 1\nqueue 1\n")
         req = os.environ.get("JOBLENS_TEST_CONDOR_REQUIREMENTS", "").strip()
         if req:
             submit = submit.replace("queue 1\n", f"requirements = {req}\nqueue 1\n")
         controller.run(f"cat > {shlex.quote(base + '.sub')}", in_stream=io.StringIO(submit), hide=True, timeout=10)
+        OWNED_SUBMISSION_PATHS.update(base + suffix for suffix in (".sub", ".out", ".err", ".log"))
         out = controller.run(_scheduler_user(f"condor_submit -terse {shlex.quote(base + '.sub')}"),
                              hide=True, timeout=20).stdout.strip()
         native = out.split()[0]
@@ -552,7 +585,9 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
                  f"exec srun --ntasks=1 /usr/bin/python3 {shlex.quote(script)} "
                  f"{shlex.quote(evidence)} {duration}\n")
         controller.run(f"cat > {shlex.quote(base + '.sbatch')}", in_stream=io.StringIO(batch), hide=True, timeout=10)
-        out = controller.run(f"sbatch --parsable --output={shlex.quote(base + '.out')} "
+        OWNED_SUBMISSION_PATHS.update(base + suffix for suffix in (".sbatch", ".out"))
+        oversubscribe = "--oversubscribe " if slurm_oversubscribe else ""
+        out = controller.run(f"sbatch {oversubscribe}--parsable --output={shlex.quote(base + '.out')} "
                              f"{shlex.quote(base + '.sbatch')}", hide=True, timeout=20).stdout.strip()
         native = out.split(";", 1)[0]
         assert native.isdecimal() and int(native) > 0, f"slurm submit: {out}"
@@ -561,10 +596,33 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
         raise ValueError(f"unsupported scheduler: {scheduler}")
 
     def pair() -> Optional[GateWorkload]:
-        result = worker.run(f"test -s {shlex.quote(evidence)} && cat {shlex.quote(evidence)}",
-                            hide=True, warn=True, timeout=10)
+        result = worker.sudo(f"test -s {shlex.quote(evidence)} && cat {shlex.quote(evidence)}",
+                             hide=True, warn=True, timeout=10)
         if not result.ok:
-            return None
+            if scheduler == "condor":
+                query = controller.run(f"condor_q {native} -json", hide=True, timeout=10)
+                rows = json.loads(query.stdout)
+                if rows:
+                    row = rows[0]
+                    status = {key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "RemoteHost",
+                             "HoldReason", "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")}
+                    machine = row.get("RemoteHost", "")
+                    identity_note = ""
+                    if isinstance(machine, str) and machine.startswith("slot"):
+                        observed_slot = machine.split("@", 1)[0]
+                        proc_rows = worker.run("ps -eo pid=,ppid=,comm=,args=", hide=True, timeout=10).stdout
+                        try:
+                            observed_starter = condor_starter_for_slot(proc_rows, observed_slot)
+                            identity_note = f"; exact starter pid={observed_starter}"
+                        except AssertionError as exc:
+                            identity_note = f"; {exc}"
+                    raise AssertionError(f"Condor {native} identity evidence unavailable; scheduler={status}{identity_note}")
+                history = controller.run(f"condor_history {native} -match 1 -json", hide=True, timeout=10)
+                previous = json.loads(history.stdout)
+                safe = [{key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "HoldReason",
+                         "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")} for row in previous]
+                raise AssertionError(f"Condor {native} identity evidence unavailable; history={safe}")
+            raise AssertionError(f"{scheduler} {native} identity evidence not yet readable")
         data = json.loads(result.stdout)
         assert worker.run("hostname -s", hide=True, timeout=10).stdout.strip() == WORKER_HOST
         for process in (data["parent"], data["worker"]):
@@ -574,7 +632,10 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
         if scheduler == "condor":
             query = controller.run(f"condor_q {native} -json", hide=True, timeout=10)
             rows = json.loads(query.stdout)
-            assert len(rows) == 1 and rows[0]["JobStatus"] == 2, "Condor job not RUNNING"
+            assert len(rows) == 1 and rows[0]["JobStatus"] == 2, (
+                f"Condor {native} not RUNNING: "
+                f"{[{key: row.get(key) for key in ('ClusterId', 'ProcId', 'JobStatus', 'RemoteHost', 'HoldReason', 'ExitCode')} for row in rows]}"
+            )
             row = rows[0]
             assert f"{row['ClusterId']}.{row['ProcId']}" == native
             assert row["RemoteHost"].split("@", 1)[-1].split(".", 1)[0] == WORKER_HOST
@@ -583,11 +644,8 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
             slot = row["RemoteHost"].split("@", 1)[0]
             assert slot.startswith("slot")
             # The reported processes must be descendants of this slot's actual starter.
-            command = (f"ps -eo pid=,ppid=,comm=,args= | grep '[c]ondor_starter' | "
-                       f"grep -F -- {shlex.quote(slot + '@')}")
-            starter_rows = worker.run(command, hide=True, timeout=10).stdout.splitlines()
-            assert len(starter_rows) == 1, f"slot {slot}: expected exactly one starter"
-            starter = int(starter_rows[0].split()[0])
+            starter_rows = worker.run("ps -eo pid=,ppid=,comm=,args=", hide=True, timeout=10).stdout
+            starter = condor_starter_for_slot(starter_rows, slot)
             tree = worker.run("ps -eo pid=,ppid=", hide=True, timeout=10).stdout
             parents = {int(fields[0]): int(fields[1]) for line in tree.splitlines()
                        if len(fields := line.split()) == 2}
@@ -702,6 +760,70 @@ def wait_gate_samples(worker: RemoteClient, offset: int, job_id: int,
     return found
 
 
+def release_gate_workload(worker: RemoteClient, workload: GateWorkload) -> None:
+    """Request orderly workload completion without signalling or killing its processes."""
+    worker.sudo(f"touch {shlex.quote(workload.evidence_path + '.finish')}", hide=True, timeout=10)
+
+
+def verify_natural_completion(controller: RemoteClient, worker: RemoteClient, workload: GateWorkload) -> bool:
+    """Require this scheduler job's successful terminal status and independent marker."""
+    marker = worker.sudo(f"cat {shlex.quote(workload.evidence_path + '.done')}", hide=True, warn=True, timeout=10)
+    assert marker.ok, f"{workload.native_id}: workload success marker not available"
+    data = json.loads(marker.stdout)
+    assert data.get("result") == "success", f"{workload.native_id}: workload success marker invalid"
+    assert data.get("reason") == "released", f"{workload.native_id}: workload did not complete by release"
+    if hasattr(workload, "worker"):
+        assert data.get("worker") == workload.worker and data.get("parent") == workload.parent
+    if workload.scheduler == "condor":
+        result = controller.run(f"condor_history {workload.native_id} -match 1 -json", hide=True, timeout=10)
+        rows = json.loads(result.stdout)
+        assert len(rows) == 1, f"{workload.native_id}: scheduler completion history missing"
+        row = rows[0]
+        assert f"{row.get('ClusterId')}.{row.get('ProcId')}" == workload.native_id
+        assert row.get("JobStatus") == 4 and row.get("ExitBySignal") is False and row.get("ExitCode") == 0, (
+            f"{workload.native_id}: scheduler did not complete successfully: {row}"
+        )
+        terminal = {key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "ExitBySignal", "ExitCode")}
+    else:
+        result = controller.run(f"scontrol show job {workload.native_id} -o", hide=True, timeout=10)
+        fields = dict(field.split("=", 1) for field in result.stdout.split() if "=" in field)
+        assert (fields.get("JobId") == workload.native_id and fields.get("JobState") == "COMPLETED"
+                and fields.get("ExitCode") == "0:0"), (
+            f"{workload.native_id}: scheduler completion/exit not successful: "
+            f"{fields.get('JobState')} {fields.get('ExitCode')}"
+        )
+        terminal = {key: fields.get(key) for key in ("JobId", "JobState", "ExitCode")}
+    print(f"{workload.scheduler} {workload.native_id}: scheduler={terminal}, "
+          f"workload={data}", flush=True)
+    return True
+
+
+def writer_output_status(worker: RemoteClient) -> Dict[str, Any]:
+    """Read the real Core writer status over its local Unix RPC socket."""
+    program = ("import json,socket; s=socket.socket(socket.AF_UNIX); s.settimeout(5); "
+               "s.connect('/var/JobLens/rpc.sock'); "
+               "s.sendall(json.dumps({'method':'WriterManager/output_status','params':{}}).encode()); "
+               "s.shutdown(socket.SHUT_WR); b=b''; "
+               "exec(\"while True:\\n c=s.recv(65536)\\n if not c: break\\n b+=c\"); print(b.decode())")
+    result = worker.sudo(f"python3 -c {shlex.quote(program)}", hide=True, timeout=10)
+    payload = json.loads(result.stdout)
+    assert payload.get("status") == "ok", f"writer output status unavailable: {payload}"
+    return payload
+
+
+def wait_writer_idle(worker: RemoteClient) -> bool:
+    def check() -> bool:
+        status = writer_output_status(worker)
+        writers = [writer for writer in status["writers"] if writer.get("name") == "file_writer"]
+        assert len(writers) == 1, "file_writer status missing or ambiguous"
+        writer = writers[0]
+        assert writer["pending_records"] == 0 and writer["pending_bytes"] == 0, (
+            f"file_writer pending={writer['pending_records']} bytes={writer['pending_bytes']}"
+        )
+        return True
+    return wait_phase("writer flush queue", check, 8)
+
+
 def wait_gate_quiet(api: JobLensAPI, worker: RemoteClient, job_id: int) -> None:
     def drained() -> bool:
         status = _checked_json(api.get(f"/joblens/v2/jobs/{job_id}/collection"), "collection drain")
@@ -710,11 +832,8 @@ def wait_gate_quiet(api: JobLensAPI, worker: RemoteClient, job_id: int) -> None:
     with phase_deadline("stop/drain/quiescence", 30):
         wait_phase("collector drain", drained, 22)
         _checked_json(api.get(f"/joblens/v2/jobs/{job_id}"), "retained job")
-        time.sleep(3)
-        offset = sample_offset(worker)
-        time.sleep(3)
-        _, rows = read_sample_increment(worker, offset)
-        assert not any(str(row.get("_job_id")) == str(job_id) for row in rows), f"job {job_id} produced samples after drain"
+        wait_writer_idle(worker)
+        observe_quiet(worker, job_id)
     print(f"job={job_id} drained and no subsequent samples", flush=True)
 
 
@@ -734,14 +853,20 @@ def wait_natural_quiet(api: JobLensAPI, worker: RemoteClient, job_id: int) -> No
         return not status["applied_collectors"] and not status.get("draining", False)
     with phase_deadline("natural drain/quiescence", 30):
         wait_phase("natural collector drain or archive", drained, 22)
-        time.sleep(3)
-        offset = sample_offset(worker)
-        time.sleep(3)
-        _, rows = read_sample_increment(worker, offset)
-        assert not any(str(row.get("_job_id")) == str(job_id) for row in rows), (
-            f"job {job_id} produced samples after natural drain"
-        )
+        wait_writer_idle(worker)
+        observe_quiet(worker, job_id)
     print(f"job={job_id} naturally exited, drained/archived and stopped writing", flush=True)
+
+
+def observe_quiet(worker: RemoteClient, job_id: int) -> None:
+    """Cover the interval until a second idle writer observation and file read."""
+    offset = sample_offset(worker)
+    time.sleep(3)
+    wait_writer_idle(worker)
+    _, rows = read_sample_increment(worker, offset)
+    assert not any(str(row.get("_job_id")) == str(job_id) for row in rows), (
+        f"job {job_id} produced samples after drain"
+    )
 
 
 def wait_for_job_discovery(

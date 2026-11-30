@@ -65,6 +65,11 @@ def test_manual_condor_single_seed_expands_and_samples(gate_workloads, worker, j
     rows = wait_gate_samples(worker, offset, job_id, target.worker)
     assert all(p.get("pid") != other.worker["pid"] for row in rows
                if str(row.get("_job_id")) == str(job_id) for p in row.get("process_data", []))
+    for process in (target.worker, other.worker):
+        stat = worker.run(f"cat /proc/{process['pid']}/stat", hide=True, timeout=10).stdout
+        assert int(stat.rsplit(") ", 1)[1].split()[19]) == process["start_ticks"], "exclusion workload no longer live"
+    # Recheck the exclusion on a fresh current JobRecord as well as the samples.
+    membership()
     response = joblens_api.post_json(f"/joblens/v2/jobs/{job_id}/stop", {})
     assert response.status_code == 200
     wait_gate_quiet(joblens_api, worker, job_id)

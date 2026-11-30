@@ -5,6 +5,7 @@ lens_config:
   log_level: debug
 
 job_registry_config:
+  reconcile_interval_sec: 5
   job_db_path: /var/JobLens/job.db
   auto_discovery_types: []
 

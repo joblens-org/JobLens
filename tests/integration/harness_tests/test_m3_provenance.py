@@ -210,7 +210,9 @@ def test_report_verification_refuses_a_different_candidate(candidate_gate, monke
         '<testsuite tests="1"><testcase classname="test_cases.test_candidate" name="test_candidate"/></testsuite>')
     (report / "verdict.json").write_text(json.dumps({"result": "PASS", "required_cases": [CASE],
                                                      "candidate_sha": "a" * 40,
-                                                     "rpm_sha256": hashlib.sha256(rpm.read_bytes()).hexdigest()}))
+                                                     "rpm_sha256": hashlib.sha256(rpm.read_bytes()).hexdigest(),
+                                                     "installed_nevra": "joblens-0:1-1.x86_64",
+                                                     "worker_kernel": "5.14.0.el9.x86_64"}))
     run_preset.verify_selected_reports("candidate", reports, True)
     monkeypatch.setenv("JOBLENS_GATE_CANDIDATE_SHA", "b" * 40)
     with pytest.raises(SystemExit):

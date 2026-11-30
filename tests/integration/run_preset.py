@@ -1018,6 +1018,36 @@ def _vagrant_capture(node: str, command: str, timeout: int = 15) -> tuple[str, s
 
 
 def run_demo_preflight() -> bool:
+    """Always retire only the scheduler IDs submitted by this preflight."""
+    owned: list[tuple[str, str]] = []
+    cleanup_ok = True
+    try:
+        success = _run_demo_preflight(owned)
+    finally:
+        for scheduler, job_id in owned:
+            command = (f"condor_rm {job_id} >/dev/null 2>&1 || true; condor_q {job_id} -autoformat ClusterId"
+                       if scheduler == "condor" else
+                       f"scancel {job_id} >/dev/null 2>&1 || true; squeue -h -j {job_id}")
+            try:
+                deadline = time.monotonic() + 20
+                while True:
+                    result = subprocess.run(["vagrant", "ssh", "controller", "-c", command], cwd=SCRIPT_DIR,
+                                            capture_output=True, text=True, timeout=10)
+                    if result.returncode == 0 and not result.stdout.strip():
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(1)
+                if result.returncode or result.stdout.strip():
+                    print(f"  ⚠ preflight cleanup unconfirmed for {scheduler} {job_id}", file=sys.stderr)
+                    cleanup_ok = False
+            except (OSError, subprocess.SubprocessError):
+                print(f"  ⚠ preflight cleanup failed for {scheduler} {job_id}", file=sys.stderr)
+                cleanup_ok = False
+    return success and cleanup_ok
+
+
+def _run_demo_preflight(owned: list[tuple[str, str]]) -> bool:
     """
     Demo job 预检 — 向所有启用的调度器提交 demo job, 验证调度框架可正常调度任务。
     返回 True 表示全部通过, False 表示至少一个失败。
@@ -1052,6 +1082,7 @@ def run_demo_preflight() -> bool:
                 match = re.search(r"submitted to cluster\s+(\d+)", line, re.IGNORECASE)
                 if match:
                     cluster_id = match.group(1)
+                    owned.append(("condor", cluster_id))
 
             if not cluster_id:
                 elapsed = time.time() - t_start
@@ -1129,6 +1160,8 @@ def run_demo_preflight() -> bool:
                     print(f"    {line.strip()}", flush=True)
                 if "Submitted batch job" in line:
                     sbatch_job_id = line.strip().split()[-1]
+                    if re.fullmatch(r"[1-9]\d*", sbatch_job_id):
+                        owned.append(("slurm", sbatch_job_id))
 
             # 立即检查队列和作业状态
             if sbatch_job_id:
@@ -1238,6 +1271,21 @@ def gate_candidate_rpm(pattern: str, expected_sha256: str) -> Path:
     if digest.hexdigest() != expected_sha256:
         raise ValueError("candidate RPM SHA256 mismatch")
     return candidates[0].resolve()
+
+
+def guest_installed_identity(rpm_name: str) -> tuple[str, str]:
+    """Independently compare guest-installed RPM identity with the synchronized RPM."""
+    package = shlex.quote(f"/vagrant/rpms/{rpm_name}")
+    fmt = shlex.quote("%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n")
+    command = f"rpm -qp --qf {fmt} {package} && rpm -q --qf {fmt} joblens && uname -r"
+    result = subprocess.run(["vagrant", "ssh", "worker", "-c", command], cwd=SCRIPT_DIR,
+                            capture_output=True, text=True, timeout=20, check=False)
+    lines = result.stdout.splitlines()
+    if (result.returncode or len(lines) != 3 or lines[0] != lines[1] or
+            not re.fullmatch(r"joblens-[A-Za-z0-9_.:+~-]+", lines[1]) or
+            not re.fullmatch(r"[A-Za-z0-9_.+~-]+", lines[2])):
+        raise ValueError("cannot verify guest RPM NEVRA and kernel")
+    return lines[1], lines[2]
 
 
 def pytest_child_environment() -> dict[str, str]:
@@ -1489,6 +1537,11 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
     except subprocess.CalledProcessError:
         fatal("joblens/deploy.sh 失败")
     print("✓ JobLens 部署完成")
+    if state["gate"]:
+        state["installed_nevra"], state["worker_kernel"] = guest_installed_identity(unified_rpm.name)
+        print(f"  guest RPM: {state['installed_nevra']}; kernel: {state['worker_kernel']}", flush=True)
+    state["redaction_env"] = pytest_child_environment()
+    _validate_guest_publication_paths(report_path, state, state["redaction_env"])
     _tick("Phase 5 Provisioning 编排")
 
     # ═══ Phase 6: Demo job 预检 ═══════════════════════════════════
@@ -1504,7 +1557,7 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
         print(f"⚠ demo 预检异常: {type(e).__name__}", file=sys.stderr)
         demo_failed = True
     finally:
-        print(_redacted(preflight_output.getvalue(), dict(os.environ)), end="", flush=True)
+        print(_redacted(preflight_output.getvalue(), state["redaction_env"]), end="", flush=True)
     if not demo_failed:
         print("✓ demo 预检完成")
     else:
@@ -1538,7 +1591,9 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
             fatal("hosted execution requires --report-dir")
         try:
             with tempfile.TemporaryDirectory(prefix="joblens-ssh-") as run_dir:
-                child_env = pytest_child_environment()
+                child_env = state["redaction_env"].copy()
+                _validate_guest_publication_paths(report_path, state, child_env)
+                child_env["JOBLENS_TEST_RUNNER_MANAGED"] = "1"
                 child_env["JOBLENS_TEST_SSH_CONFIG"] = str(_write_ssh_config(Path(run_dir)))
                 raw_log = Path(run_dir) / "pytest.log"
                 raw_junit = Path(run_dir) / "junit.xml"
@@ -1584,7 +1639,14 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
     assert report_path is not None
     with tempfile.TemporaryDirectory(prefix="joblens-gate-") as run_dir:
         ssh_path = _write_ssh_config(Path(run_dir))
-        child_env = pytest_child_environment()
+        child_env = state.get("redaction_env")
+        if child_env is None:
+            child_env = pytest_child_environment()
+            state["redaction_env"] = child_env.copy()
+        else:
+            child_env = child_env.copy()
+        _validate_guest_publication_paths(report_path, state, child_env)
+        child_env["JOBLENS_TEST_RUNNER_MANAGED"] = "1"
         child_env["JOBLENS_TEST_SSH_CONFIG"] = str(ssh_path)
         # Ignore external pytest configuration capable of deselecting or changing tests.
         child_env.pop("PYTEST_ADDOPTS", None)
@@ -1830,6 +1892,9 @@ def verify_selected_reports(selector: str, report_root: Path, gate: bool) -> Non
                         not re.fullmatch(r"[0-9a-f]{64}", digest) or
                         result.get("candidate_sha") != candidate or result.get("rpm_sha256") != digest):
                     raise ValueError("gate report provenance does not match this candidate")
+                if (not re.fullmatch(r"joblens-[A-Za-z0-9_.:+~-]+", result.get("installed_nevra") or "") or
+                        not re.fullmatch(r"[A-Za-z0-9_.+~-]+", result.get("worker_kernel") or "")):
+                    raise ValueError("missing guest RPM NEVRA or kernel evidence")
                 from gate_evidence import require_passing_cases
                 require_passing_cases(directory / "junit.xml", result.get("required_cases"))
             else:
@@ -1838,7 +1903,7 @@ def verify_selected_reports(selector: str, report_root: Path, gate: bool) -> Non
             fatal("missing or invalid report")
 
 
-def _record_failure_diagnostics(report_path: Path) -> None:
+def _record_failure_diagnostics(report_path: Path, environment: dict[str, str] | None = None) -> None:
     """Capture best-effort VM diagnostics while the current VM still exists."""
     output = io.StringIO()
     try:
@@ -1848,10 +1913,25 @@ def _record_failure_diagnostics(report_path: Path) -> None:
     except Exception as exc:
         output.write(f"diagnostics failed: {type(exc).__name__}\n")
     text = output.getvalue()
-    for key, value in os.environ.items():
+    for key, value in (environment or dict(os.environ)).items():
         if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I):
             text = text.replace(value, "[REDACTED]")
     (report_path / "diagnostics.log").write_text(text, encoding="utf-8")
+
+
+def _validate_guest_publication_paths(report_path: Path | None, state: dict[str, Any],
+                                      environment: dict[str, str]) -> None:
+    """Fail before test output if the newly acquired guest token overlaps artifact paths."""
+    if report_path is None:
+        return
+    secrets = [value for key, value in environment.items()
+               if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+    paths = [report_path.name, *(str(Path(report_path.name) / name) for name in
+             ("junit.xml", "pytest.log", "verdict.json", "diagnostics.log", "joblens-output-logs"))]
+    if "log_destination" in state:
+        paths.append(str(Path(report_path.name) / "joblens-output-logs" / state["log_destination"].name))
+    if any(secret in path for secret in secrets for path in paths):
+        raise ValueError("guest credential overlaps artifact path")
 
 
 def run_preset(preset_name: str, skip_vagrant_up: bool = False,
@@ -1877,7 +1957,8 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         fatal("report directory cannot be a symlink")
     state: dict[str, Any] = {"gate": gate, "stage": "preset", "vm_possible": False,
                              "required_cases": [], "case_outcomes": {}, "reason": None,
-                             "candidate_sha": None, "rpm_sha256": None, "evidence_verified": False,
+                             "candidate_sha": None, "rpm_sha256": None, "installed_nevra": None,
+                             "worker_kernel": None, "evidence_verified": False,
                              "cleanup_failed": False}
     error: BaseException | None = None
     completed = False
@@ -1957,13 +2038,13 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         if not gate and report_path is not None and "logs_before" in state:
             try:
                 _copy_changed_logs(RUNTIME_DIR / "joblens-output-logs", state["log_destination"],
-                                   state["logs_before"], dict(os.environ))
+                                   state["logs_before"], state.get("redaction_env", dict(os.environ)))
             except BaseException as exc:
                 if error is None:
                     error, state["stage"], state["reason"] = exc, "evidence", "log collection failed"
         if error is not None and state["vm_possible"] and report_path is not None:
             try:
-                _record_failure_diagnostics(report_path)
+                _record_failure_diagnostics(report_path, state.get("redaction_env"))
             except BaseException as exc:
                 print(f"⚠ diagnostics failed: {type(exc).__name__}", file=sys.stderr)
         if startup_uncertain:
@@ -2015,9 +2096,10 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
             passed = completed and error is None and cancelled is None
             verdict = {"preset": preset_name, "candidate_sha": state["candidate_sha"],
                        "rpm_sha256": state["rpm_sha256"],
+                       "installed_nevra": state["installed_nevra"], "worker_kernel": state["worker_kernel"],
                        "result": "PASS" if passed else "FAIL",
-                       "required_cases": [_redacted(node, dict(os.environ)) for node in state["required_cases"]],
-                       "case_outcomes": {_redacted(node, dict(os.environ)): outcome
+                       "required_cases": [_redacted(node, state.get("redaction_env", dict(os.environ))) for node in state["required_cases"]],
+                       "case_outcomes": {_redacted(node, state.get("redaction_env", dict(os.environ))): outcome
                                          for node, outcome in state["case_outcomes"].items()},
                        "failure_stage": state["stage"] if not passed else None,
                        "reason": state["reason"] or ("execution incomplete" if not passed else None),

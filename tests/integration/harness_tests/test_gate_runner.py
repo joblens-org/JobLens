@@ -78,6 +78,7 @@ def gate_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(run_preset, "vagrant_ssh", lambda *a, **kw: None)
     monkeypatch.setattr(run_preset, "resolve_rpm_glob", lambda pattern: rpm)
     monkeypatch.setattr(run_preset, "run_demo_preflight", lambda: True)
+    monkeypatch.setattr(run_preset, "guest_installed_identity", lambda rpm: ("joblens-0:1-1.x86_64", "5.14.0.el9.x86_64"))
     monkeypatch.setattr(run_preset, "pytest_child_environment", lambda: dict(os.environ))
     monkeypatch.setattr(run_preset, "_diagnose_scheduler", lambda *args: None)
     commands = []
@@ -669,7 +670,7 @@ def test_match_failure_then_sigterm_during_recovery_never_runs_next(gate_setup, 
     previous = run_preset._run_bounded_group
     seen = []
     if where == "diagnostics":
-        def interrupt_diagnostics(path):
+        def interrupt_diagnostics(path, environment=None):
             seen.append("diagnostics")
             os.kill(os.getpid(), signal.SIGTERM)
         monkeypatch.setattr(run_preset, "_record_failure_diagnostics", interrupt_diagnostics)

@@ -7,13 +7,15 @@ import shlex
 import subprocess
 import sys
 import time
+import json
 from pathlib import Path
 from typing import Generator, Optional
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-utils = importlib.import_module("utils")
+utils = importlib.import_module("test_cases.utils")
+sys.modules["utils"] = utils
 
 CONTROLLER_HOST = utils.CONTROLLER_HOST
 FILEWRITER_OUTPUT_PATHS = utils.build_filewriter_paths
@@ -179,37 +181,65 @@ def joblens_api(request: pytest.FixtureRequest) -> JobLensAPI:
 def _cleanup_condor(controller: RemoteClient) -> None:
     for job in list(utils.OWNED_CONDOR_JOBS):
         assert re.fullmatch(r"[1-9]\d*(?:\.\d+)?", job)
-        result = controller.run(utils._scheduler_user(f"condor_rm {job}"), hide=True, warn=True, timeout=10)
-        if not result.ok:
+        controller.run(utils._scheduler_user(f"condor_rm {job}"), hide=True, warn=True, timeout=10)
+        def absent() -> bool:
             query = controller.run(f"condor_q {job} -autoformat ClusterId", hide=True, timeout=10)
-            assert not query.stdout.strip(), f"failed to remove Condor job {job}"
+            return not query.stdout.strip()
+        utils.wait_phase(f"cleanup Condor {job}", absent, 30)
         utils.OWNED_CONDOR_JOBS.remove(job)
 
 
 def _cleanup_slurm(controller: RemoteClient) -> None:
     for job in list(utils.OWNED_SLURM_JOBS):
         assert job.isdecimal() and int(job) > 0
-        result = controller.run(f"scancel {job}", hide=True, warn=True, timeout=10)
-        if not result.ok:
+        controller.run(f"scancel {job}", hide=True, warn=True, timeout=10)
+        def absent() -> bool:
             query = controller.run(f"squeue -h -j {job}", hide=True, timeout=10)
-            assert not query.stdout.strip(), f"failed to cancel Slurm job {job}"
+            return not query.stdout.strip()
+        utils.wait_phase(f"cleanup Slurm {job}", absent, 30)
         utils.OWNED_SLURM_JOBS.remove(job)
 
 
 @pytest.fixture
 def gate_workloads(controller: RemoteClient, worker: RemoteClient):
     """Track and clean only the scheduler jobs created by this test."""
-    paths = []
-    def submit(scheduler: str, duration: int = 100):
-        with utils.phase_deadline(f"{scheduler} submit/RUNNING/PID pairing", 120):
-            workload = utils.start_gate_workload(controller, worker, scheduler, duration)
-        paths.append(workload.evidence_path)
+    def submit(scheduler: str, duration: int = 600, *,
+               workload_script: str = "/vagrant/test_jobs/collection_gate_workload.py",
+               slurm_oversubscribe: bool = False):
+        try:
+            with utils.phase_deadline(f"{scheduler} submit/RUNNING/PID pairing", 120):
+                workload = utils.start_gate_workload(controller, worker, scheduler, duration,
+                                                    workload_script=workload_script,
+                                                    slurm_oversubscribe=slurm_oversubscribe)
+        except utils.PhaseTimeout:
+            if scheduler == "condor":
+                for job in list(utils.OWNED_CONDOR_JOBS):
+                    try:
+                        queue = controller.run(f"condor_q {job} -json", hide=True, timeout=10)
+                        rows = json.loads(queue.stdout)
+                        if not rows:
+                            history = controller.run(f"condor_history {job} -match 1 -json", hide=True, timeout=10)
+                            rows = json.loads(history.stdout)
+                        safe = [{key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "RemoteHost",
+                                 "HoldReason", "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")}
+                                for row in rows]
+                        print(f"[pairing diagnostic] Condor {job}: {safe}", flush=True)
+                    except Exception as error:
+                        print(f"[pairing diagnostic] Condor {job}: {type(error).__name__}", flush=True)
+            raise
         return workload
     yield submit
     _cleanup_condor(controller)
     _cleanup_slurm(controller)
-    for path in paths:
-        worker.run(f"rm -f {shlex.quote(path)} {shlex.quote(path + '.tmp')}", hide=True, timeout=10)
+    for path in list(utils.OWNED_SUBMISSION_PATHS):
+        controller.sudo(f"rm -f {shlex.quote(path)}", hide=True, timeout=10)
+        utils.OWNED_SUBMISSION_PATHS.remove(path)
+    for path in list(utils.OWNED_WORKLOAD_PATHS):
+        names = [path, path + ".tmp", path + ".finish", path + ".done", path + ".done.tmp", path[:-5] + ".io"]
+        directory = shlex.quote(str(Path(path).parent))
+        worker.sudo("rm -f " + " ".join(shlex.quote(name) for name in names) +
+                    f" && (rmdir {directory} || test ! -e {directory})", hide=True, timeout=10)
+        utils.OWNED_WORKLOAD_PATHS.remove(path)
 
 
 def _wait_ebpf_ready(worker: RemoteClient, timeout: float = 15.0) -> None:
@@ -392,6 +422,8 @@ def vagrant_environment(
 
     yield
 
+    if os.environ.get("JOBLENS_TEST_RUNNER_MANAGED") == "1":
+        return
     if keep:
         return
 

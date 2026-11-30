@@ -18,12 +18,23 @@ def main() -> None:
     output = Path(sys.argv[1])
     duration = int(sys.argv[2])
     deadline = time.monotonic() + duration
+    finish = output.with_name(output.name + ".finish")
+    done = output.with_name(output.name + ".done")
+    read_fd, write_fd = os.pipe()
     child = os.fork()
     if child == 0:
+        os.close(write_fd)
+        os.set_blocking(read_fd, False)
         value = 0
-        while time.monotonic() < deadline:
+        while True:
             value = (value * 1664525 + 1013904223) & 0xffffffff
-        os._exit(0)
+            if value % 8192 == 0:
+                try:
+                    if os.read(read_fd, 1) == b"1":
+                        os._exit(0)
+                except BlockingIOError:
+                    pass
+    os.close(read_fd)
 
     def stop(signum, frame):
         try:
@@ -41,7 +52,22 @@ def main() -> None:
     temporary = output.with_name(output.name + ".tmp")
     temporary.write_text(json.dumps(data), encoding="utf-8")
     temporary.replace(output)
-    os.waitpid(child, 0)
+    while not finish.is_file():
+        if time.monotonic() >= deadline:
+            os.kill(child, signal.SIGTERM)
+            os.waitpid(child, 0)
+            raise SystemExit("workload safety deadline exceeded before release")
+        time.sleep(0.1)
+    os.write(write_fd, b"1")
+    os.close(write_fd)
+    _, status = os.waitpid(child, 0)
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise SystemExit("CPU child did not exit successfully")
+    temporary = done.with_name(done.name + ".tmp")
+    temporary.write_text(json.dumps({"result": "success", "reason": "released", "parent": data["parent"],
+                                     "worker": data["worker"]}),
+                         encoding="utf-8")
+    temporary.replace(done)
 
 
 if __name__ == "__main__":
