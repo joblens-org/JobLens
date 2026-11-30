@@ -8,6 +8,7 @@ import os
 import signal
 import shlex
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -136,15 +137,39 @@ class RemoteClient:
 
     def run(self, command: str, **kwargs: Any) -> Any:
         """在远程主机上运行命令."""
-        return self._conn.run(command, **kwargs)
+        return self._execute("run", command, kwargs)
 
     def sudo(self, command: str, **kwargs: Any) -> Any:
         """在远程主机上以 root 运行命令."""
-        return self._conn.sudo(command, **kwargs)
+        return self._execute("sudo", command, kwargs)
+
+    def _execute(self, method: str, command: str, kwargs: Dict[str, Any]) -> Any:
+        """Clamp Invoke's own timer to the current phase and reserve cleanup time."""
+        current = _phase_remaining()
+        if current is not None:
+            phase, remaining, phase_deadline_at = current
+            active_alarm = signal.getitimer(signal.ITIMER_REAL)[0]
+            if active_alarm:
+                remaining = min(remaining, active_alarm)
+                phase_deadline_at = min(phase_deadline_at, time.monotonic() + active_alarm)
+            if remaining <= 0:
+                raise PhaseTimeout(f"{phase} timed out before remote command")
+            requested = kwargs.get("timeout")
+            budget = max(remaining * 0.5, remaining - min(0.1, remaining * 0.5))
+            kwargs["timeout"] = min(float(requested), budget) if requested is not None else budget
+        try:
+            return getattr(self._conn, method)(command, **kwargs)
+        except importlib.import_module("invoke.exceptions").CommandTimedOut as exc:
+            if current is None or (requested is not None and float(requested) <= budget):
+                raise
+            wait = phase_deadline_at - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            raise PhaseTimeout(f"{phase} remote command exceeded phase deadline") from exc
 
     def read_text(self, path: str) -> str:
         """读取远程文本文件内容."""
-        result = self._conn.run(f"cat {path}", hide=True)
+        result = self.run(f"cat {shlex.quote(path)}", hide=True)
         return result.stdout
 
     def put(self, local_path: str, remote_path: str) -> Any:
@@ -487,8 +512,32 @@ class PhaseTimeout(Exception):
     pass
 
 
+_PHASES = threading.local()
+
+
+def _phase_remaining() -> Optional[tuple[str, float, float]]:
+    stack = getattr(_PHASES, "stack", [])
+    if not stack:
+        return None
+    phase, deadline = min(stack, key=lambda item: item[1])
+    return phase, deadline - time.monotonic(), deadline
+
+
 @contextmanager
 def phase_deadline(phase: str, timeout: float):
+    stack = getattr(_PHASES, "stack", None)
+    if stack is None:
+        stack = _PHASES.stack = []
+    stack.append((phase, time.monotonic() + timeout))
+    try:
+        with _signal_phase_deadline(phase, timeout):
+            yield
+    finally:
+        stack.pop()
+
+
+@contextmanager
+def _signal_phase_deadline(phase: str, timeout: float):
     """Bound even an individual blocked SSH/request operation in this phase."""
     started = time.monotonic()
     deadline = started + timeout

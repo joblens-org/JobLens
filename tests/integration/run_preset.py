@@ -1100,7 +1100,7 @@ def run_demo_preflight() -> bool:
                 if result.returncode or result.stdout.strip():
                     print(f"  ⚠ preflight cleanup unconfirmed for {scheduler} {job_id}", file=sys.stderr)
                     cleanup_ok = False
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, UnicodeError):
                 print(f"  ⚠ preflight cleanup failed for {scheduler} {job_id}", file=sys.stderr)
                 cleanup_ok = False
     if not cleanup_ok:
