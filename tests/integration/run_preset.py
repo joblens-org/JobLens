@@ -1669,29 +1669,28 @@ def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[i
                        environment: dict[str, str]) -> None:
     secrets = [value for key, value in environment.items()
                if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+    fragments = set(secrets)
+    fragments.update(re.sub(r"[^A-Za-z0-9_.-]+", "_", secret).strip("_") for secret in secrets)
+    fragments.discard("")
     for relative, version in _log_snapshot(root).items():
         if before.get(relative) == version:
             continue
         source = root / relative
         if not source.resolve().is_relative_to(root.resolve()):
             continue
-        fragments = set(secrets)
-        fragments.update(re.sub(r"[^A-Za-z0-9_.-]+", "_", secret).strip("_") for secret in secrets)
-        fragments.discard("")
         relative_text = str(relative)
-        if any(fragment in relative_text for fragment in fragments):
-            # Keep files distinct and inside the export root even if a credential
-            # was normalized by the pytest node-id to directory-name conversion.
-            target = destination
-            for part in relative.parts:
-                digest = hashlib.sha256(os.fsencode(part)).hexdigest()
+        sensitive_path = any(fragment in relative_text for fragment in fragments)
+        target = destination
+        for part in relative.parts:
+            # Use distinct safe names for credentials and GitHub-incompatible
+            # components, such as listings named after a temp-file glob.
+            if sensitive_path or re.search(r'[":<>|*?\r\n]', part):
+                part = hashlib.sha256(os.fsencode(part)).hexdigest()
                 # Digest-only path components also cover very short known
                 # credentials; if a digest itself collides with one, fail closed.
-                if any(fragment in digest for fragment in fragments):
+                if any(fragment in part for fragment in fragments):
                     raise ValueError("cannot safely publish export path")
-                target /= digest
-        else:
-            target = destination / relative
+            target /= part
         # The upload includes the preset and fixed export prefix too, not just
         # the source-derived suffix. Never create a sensitive artifact path.
         artifact_path = str(Path(destination.parent.parent.name) / destination.parent.name /

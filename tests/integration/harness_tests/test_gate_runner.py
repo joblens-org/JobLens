@@ -476,6 +476,29 @@ def test_sensitive_log_path_mapping_is_stable_and_distinct(tmp_path):
     assert before == {str(p.relative_to(second)): p.read_text() for p in second.rglob("*") if p.is_file()}
 
 
+def test_exported_diagnostics_use_github_compatible_paths(tmp_path):
+    source = tmp_path / "runtime"
+    destination = tmp_path / "fixture" / "joblens-output-logs" / "run-test"
+    for name, content in (("health/temp_output.log.tmp.*.ls", "star listing"),
+                          ("health/temp_output.log.tmp.?.ls", "question mark listing"),
+                          ("health:parameter/output.log", "colon directory"),
+                          ("health/output.log", "regular log")):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    run_preset._copy_changed_logs(source, destination, {}, {})
+
+    files = [path for path in destination.rglob("*") if path.is_file()]
+    assert sorted(path.read_text() for path in files) == [
+        "colon directory", "question mark listing", "regular log", "star listing",
+    ]
+    assert (destination / "health/output.log").read_text() == "regular log"
+    for path in files:
+        relative = path.relative_to(destination).as_posix()
+        assert not any(char in relative for char in '\":<>|*?\r\n'), relative
+
+
 @pytest.mark.parametrize("secret", ["fixture", "joblens-output-logs", "junit.xml", "pytest.log", "verdict.json"])
 def test_fixed_artifact_path_collision_fails_before_creating_protocol(gate_setup, monkeypatch, capsys, secret):
     _, reports, commands = gate_setup
