@@ -461,8 +461,10 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         _assert_unregistered(list_v2_jobs(joblens_api), accepted.identity)
         _assert_unregistered(list_v2_jobs(joblens_api), rejected.identity)
         rule_path = f"{RULES_DIR}/{scheduler}_select_{token}.lua"
-        assert _write_selected_rule(worker, scheduler, token,
-                                    _rule_for_exact_native_id(accepted.native_id, token, scheduler)) == rule_path
+        code = _rule_for_exact_native_id(accepted.native_id, token, scheduler)
+        if scheduler == "condor":
+            code += "\ninvalid lua syntax ("
+        assert _write_selected_rule(worker, scheduler, token, code) == rule_path
         _restart_joblens_for_rule_engine(worker)
         def journal() -> str:
             return worker.sudo(f"journalctl -u joblens --after-cursor='{cursor}' --no-pager",
