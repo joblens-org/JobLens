@@ -12,7 +12,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the

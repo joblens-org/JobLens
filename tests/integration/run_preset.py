@@ -1073,9 +1073,17 @@ class OwnedJobsCleanupUncertain(RuntimeError):
     """Pytest could not prove its scheduler jobs left the reused VMs."""
 
 
+class _PreflightSubmissions(list[tuple[str, str]]):
+    """Known IDs plus submits that have not returned an identifiable ID."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: set[object] = set()
+
+
 def run_demo_preflight() -> bool:
     """Always retire only the scheduler IDs submitted by this preflight."""
-    owned: list[tuple[str, str]] = []
+    owned = _PreflightSubmissions()
     cleanup_ok = True
     original: BaseException | None = None
     try:
@@ -1103,7 +1111,7 @@ def run_demo_preflight() -> bool:
             except (OSError, subprocess.SubprocessError, UnicodeError):
                 print(f"  ⚠ preflight cleanup failed for {scheduler} {job_id}", file=sys.stderr)
                 cleanup_ok = False
-    if not cleanup_ok:
+    if not cleanup_ok or owned.pending:
         if isinstance(original, (KeyboardInterrupt, PresetCancelled)):
             raise original
         raise PreflightCleanupUncertain("preflight job cleanup unconfirmed") from original
@@ -1112,7 +1120,7 @@ def run_demo_preflight() -> bool:
     return success
 
 
-def _run_demo_preflight(owned: list[tuple[str, str]]) -> bool:
+def _run_demo_preflight(owned: _PreflightSubmissions) -> bool:
     """
     Demo job 预检 — 向所有启用的调度器提交 demo job, 验证调度框架可正常调度任务。
     返回 True 表示全部通过, False 表示至少一个失败。
@@ -1134,6 +1142,8 @@ def _run_demo_preflight(owned: list[tuple[str, str]]) -> bool:
             print(f"    [提交前] condor_status -schedd:\n{stdout}", flush=True)
 
         try:
+            submission = object()
+            owned.pending.add(submission)
             result = subprocess.run(
                 ["vagrant", "ssh", "controller", "-c",
                  "condor_submit /vagrant/test_jobs/helloworld.condor"],
@@ -1144,10 +1154,11 @@ def _run_demo_preflight(owned: list[tuple[str, str]]) -> bool:
             for line in result.stdout.splitlines():
                 if line.strip():
                     print(f"    {line.strip()}", flush=True)
-                match = re.search(r"submitted to cluster\s+(\d+)", line, re.IGNORECASE)
+                match = re.search(r"submitted to cluster\s+([1-9]\d*)\.?\s*$", line, re.IGNORECASE)
                 if match:
                     cluster_id = match.group(1)
                     owned.append(("condor", cluster_id))
+                    owned.pending.discard(submission)
 
             if not cluster_id:
                 elapsed = time.time() - t_start
@@ -1214,6 +1225,8 @@ def _run_demo_preflight(owned: list[tuple[str, str]]) -> bool:
             print(f"    [提交前] Worker 服务状态:\n{stdout}", flush=True)
 
         try:
+            submission = object()
+            owned.pending.add(submission)
             result = subprocess.run(
                 ["vagrant", "ssh", "controller", "-c",
                  "sbatch /vagrant/test_jobs/helloworld.sbatch"],
@@ -1223,10 +1236,11 @@ def _run_demo_preflight(owned: list[tuple[str, str]]) -> bool:
             for line in result.stdout.splitlines():
                 if line.strip():
                     print(f"    {line.strip()}", flush=True)
-                if "Submitted batch job" in line:
-                    sbatch_job_id = line.strip().split()[-1]
-                    if re.fullmatch(r"[1-9]\d*", sbatch_job_id):
-                        owned.append(("slurm", sbatch_job_id))
+                match = re.fullmatch(r"\s*Submitted batch job\s+([1-9]\d*)\s*", line)
+                if match:
+                    sbatch_job_id = match.group(1)
+                    owned.append(("slurm", sbatch_job_id))
+                    owned.pending.discard(submission)
 
             # 立即检查队列和作业状态
             if sbatch_job_id:

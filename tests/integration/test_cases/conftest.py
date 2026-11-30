@@ -215,6 +215,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                 _cleanup_slurm(controller)
             finally:
                 controller.close()
+        if utils.PENDING_SUBMISSIONS:
+            raise RuntimeError("scheduler submission outcome unknown")
         path.write_text("clean\n", encoding="utf-8")
     except Exception as error:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
@@ -264,19 +266,18 @@ def gate_workloads(controller: RemoteClient, worker: RemoteClient):
 
 
 def _wait_ebpf_ready(worker: RemoteClient, timeout: float = 15.0) -> None:
-    """等待 eBPF 程序加载完成 (bpftool prog list 包含 joblens)."""
+    """Wait for the actual pinned tracker map, using a read-only privileged probe."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        # 测试环境用 root SSH，无需 sudo；避免 Fabric sudo 的 pty 提示处理。
-        result = worker.run(
-            "if command -v bpftool >/dev/null 2>&1; then "
-            "bpftool prog list; else ls /sys/fs/bpf/joblens 2>/dev/null; fi",
-            hide=True, warn=True,
-        )
-        out = (result.stdout or "").lower()
-        if "joblens" in out or "pid2job" in out:
-            return
-        time.sleep(0.5)
+    try:
+        with utils.phase_deadline("eBPF readiness", timeout):
+            while (remaining := deadline - time.monotonic()) > 0:
+                result = worker.sudo("bpftool map show pinned /sys/fs/bpf/joblens/pid2job",
+                                     hide=True, warn=True, timeout=remaining)
+                if result.ok and (result.stdout or "").strip():
+                    return
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    except utils.PhaseTimeout:
+        pass
     raise RuntimeError(f"eBPF 未在 {timeout}s 内就绪")
 
 

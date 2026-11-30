@@ -5,6 +5,7 @@ import io
 import importlib
 import json
 import os
+import re
 import signal
 import shlex
 import sys
@@ -512,11 +513,14 @@ log    = /tmp/condor_test.log
     submit_user = os.environ.get("JOBLENS_TEST_CONDOR_USER", "").strip()
     if submit_user:
         submit_cmd = f"su - {shlex.quote(submit_user)} -c {shlex.quote(submit_cmd)}"
+    pending = _pending_submission("condor")
     result = controller.run(submit_cmd, hide=True)
     for line in result.stdout.splitlines():
-        if "submitted to cluster" in line:
-            job_id = line.strip().split()[-1].rstrip(".")
+        match = re.search(r"submitted to cluster\s+([1-9]\d*)\.?\s*$", line, re.IGNORECASE)
+        if match:
+            job_id = match.group(1)
             OWNED_CONDOR_JOBS.add(job_id)
+            PENDING_SUBMISSIONS.remove(pending)
             return job_id
     return "unknown"
 
@@ -529,14 +533,17 @@ def submit_slurm_job(
     sbatch 必须在 Slurm 控制器节点 (controller VM, 192.168.56.10) 上执行，
     因为只有 controller 运行了 slurmctld 守护进程。
     """
+    pending = _pending_submission("slurm")
     result = controller.run(
         f"sbatch --wrap='sleep {sleep_seconds}' --output=/tmp/slurm_test.out",
         hide=True,
     )
     for line in result.stdout.splitlines():
-        if "Submitted batch job" in line:
-            job_id = line.strip().split()[-1]
+        match = re.fullmatch(r"\s*Submitted batch job\s+([1-9]\d*)\s*", line)
+        if match:
+            job_id = match.group(1)
             OWNED_SLURM_JOBS.add(job_id)
+            PENDING_SUBMISSIONS.remove(pending)
             return job_id
     return "unknown"
 
@@ -545,6 +552,14 @@ OWNED_CONDOR_JOBS: set[str] = set()
 OWNED_SLURM_JOBS: set[str] = set()
 OWNED_WORKLOAD_PATHS: set[str] = set()
 OWNED_SUBMISSION_PATHS: set[str] = set()
+PENDING_SUBMISSIONS: set[tuple[str, str]] = set()
+
+
+def _pending_submission(scheduler: str) -> tuple[str, str]:
+    """Keep each ambiguous submit until its exact scheduler ID is recorded."""
+    pending = (scheduler, uuid.uuid4().hex)
+    PENDING_SUBMISSIONS.add(pending)
+    return pending
 
 
 @dataclass
@@ -711,6 +726,7 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
             submit = submit.replace("queue 1\n", f"requirements = {req}\nqueue 1\n")
         controller.run(f"cat > {shlex.quote(base + '.sub')}", in_stream=io.StringIO(submit), hide=True, timeout=10)
         OWNED_SUBMISSION_PATHS.update(base + suffix for suffix in (".sub", ".out", ".err", ".log"))
+        pending = _pending_submission("condor")
         out = controller.run(_scheduler_user(f"condor_submit -terse {shlex.quote(base + '.sub')}"),
                              hide=True, timeout=20).stdout.strip()
         native = out.split()[0]
@@ -718,6 +734,7 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
             native = out.split(" - ", 1)[0].strip()
         assert __import__("re").fullmatch(r"[1-9]\d*\.\d+", native), f"condor submit: {out}"
         OWNED_CONDOR_JOBS.add(native)
+        PENDING_SUBMISSIONS.remove(pending)
     elif scheduler == "slurm":
         batch = ("#!/bin/bash\nset -e\nsrun --ntasks=1 /bin/true\n"
                  f"exec srun --ntasks=1 /usr/bin/python3 {shlex.quote(script)} "
@@ -725,11 +742,13 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
         controller.run(f"cat > {shlex.quote(base + '.sbatch')}", in_stream=io.StringIO(batch), hide=True, timeout=10)
         OWNED_SUBMISSION_PATHS.update(base + suffix for suffix in (".sbatch", ".out"))
         oversubscribe = "--oversubscribe " if slurm_oversubscribe else ""
+        pending = _pending_submission("slurm")
         out = controller.run(f"sbatch {oversubscribe}--parsable --output={shlex.quote(base + '.out')} "
                              f"{shlex.quote(base + '.sbatch')}", hide=True, timeout=20).stdout.strip()
         native = out.split(";", 1)[0]
         assert native.isdecimal() and int(native) > 0, f"slurm submit: {out}"
         OWNED_SLURM_JOBS.add(native)
+        PENDING_SUBMISSIONS.remove(pending)
     else:
         raise ValueError(f"unsupported scheduler: {scheduler}")
 
