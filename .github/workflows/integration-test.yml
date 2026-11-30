@@ -241,22 +241,4 @@ jobs:
               timeout --kill-after=5s 130s python3 ./run_preset.py cleanup-private "$state"
             done < "${JOBLENS_GATE_CLEANUP_HANDOFF}"
           fi
-          if [ "${STRICT_GATE:-0}" = "1" ]; then
-            exit 0
-          fi
-          echo "=== VM 状态 ==="
-          vagrant status 2>/dev/null || echo "  (vagrant 不可用)"
-
-          if [ "${KEEP_VMS}" = "1" ]; then
-            echo "KEEP_VMS=1, 保留 VM 供调试"
-            vagrant status
-            exit 0
-          fi
-
-          if [ -d .vagrant ]; then
-            echo "=== 销毁本次工作目录中的 VM ==="
-            timeout --kill-after=5s 120s vagrant destroy -f
-            echo "VM 已清理"
-          else
-            echo "无可用 Vagrant 状态；runner 已清理或在 VM 启动前失败"
-          fi
+          echo "仅处理已交接的本次私有 VM 状态；其他状态保留"

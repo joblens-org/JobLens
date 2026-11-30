@@ -1489,7 +1489,7 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
         return
 
     # ═══ Phase 4: VM 启动 ══════════════════════════════════════════
-    if state["gate"]:
+    if state.get("private_state") is not None:
         _save_cleanup_topology(state["private_state"])
     state["stage"] = "vm_start"
     state["vm_possible"] = True
@@ -2116,6 +2116,10 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                 if not path.is_file() or not path.resolve().is_relative_to((SCRIPT_DIR / "test_cases").resolve()):
                     raise ValueError(f"required test file missing or outside test_cases: {node}")
             gate_candidate_rpm(data.get("joblens", {}).get("rpm_path", ""), state["rpm_sha256"])
+        managed_disposable = (bool(os.environ.get("JOBLENS_GATE_CLEANUP_HANDOFF")) and
+                              not skip_vagrant_up and not skip_vagrant_destroy and
+                              os.environ.get("KEEP_VMS", "0") != "1")
+        if gate or managed_disposable:
             private_state = Path(tempfile.mkdtemp(prefix="joblens-vagrant-"))
             state["private_state"] = private_state
             os.environ["VAGRANT_DOTFILE_PATH"] = str(private_state)
@@ -2231,6 +2235,8 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
             raise error
         if isinstance(error, PresetCancelled):
             raise error
+        if destroy_failed and not gate and private_state is not None:
+            raise ReuseCleanupUncertain(1) from error
         if isinstance(error, (PreflightCleanupUncertain, OwnedJobsCleanupUncertain)):
             raise ReuseCleanupUncertain(1) from error
         if startup_uncertain:
@@ -2332,7 +2338,7 @@ def main():
             except ReuseCleanupUncertain:
                 reuse_uncertain = True
                 failed.append(preset_name)
-                print("FATAL: preflight job cleanup unconfirmed; refusing to reuse VM", file=sys.stderr)
+                print("FATAL: cleanup unconfirmed; refusing to start another preset", file=sys.stderr)
             except SystemExit as e:
                 code = e.code if isinstance(e.code, int) else 1
                 if code != 0:
