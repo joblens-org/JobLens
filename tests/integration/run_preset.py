@@ -14,12 +14,22 @@ JobLens 集成测试 — 预设驱动的编排器 (纯 Python 实现)
 """
 
 import argparse
+import contextlib
+import hashlib
+import io
 import json
 import os
 import re
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +41,9 @@ PRESETS_DIR = SCRIPT_DIR / "presets"
 RUNTIME_DIR = SCRIPT_DIR / ".runtime"
 VAGRANT_TEMPLATE = SCRIPT_DIR / "Vagrantfile.template"
 VAGRANTFILE = SCRIPT_DIR / "Vagrantfile"
+PYTEST_TIMEOUT = 1800
+DESTROY_TIMEOUT = 120
+VAGRANT_UP_TIMEOUT = 1200
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -61,6 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="跳过 vagrant destroy (由外部清理 VM)")
     parser.add_argument("--keep-vms", action="store_true",
                         help="等价于 --skip-vagrant-destroy")
+    parser.add_argument("--gate", action="store_true", help="运行必跑节点并严格验证结果")
+    parser.add_argument("--report-dir", type=Path, help="按 preset 保存运行报告的目录")
     parser.add_argument("extra", nargs="*", help=argparse.SUPPRESS)
     return parser
 
@@ -93,6 +108,197 @@ def run_vagrant(cmd: str, capture: bool = False, stdin_data: bytes | None = None
             capture_output=capture,
         )
     return proc
+
+
+class StartupGroupUncertain(Exception):
+    """Startup descendants could still be alive; destroying the VM would race."""
+
+
+def _startup_group_quiescent(pid: int) -> bool:
+    """Conservatively check Linux /proc; zombies alone cannot perform I/O."""
+    try:
+        proc = Path("/proc")
+        if not (proc / "self/stat").is_file():
+            return False
+        # A restricted procfs can hide group members; in that case absence of
+        # a visible live process is not proof that it has stopped.
+        for line in (proc / "mounts").read_text(encoding="ascii").splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and fields[1] == "/proc" and fields[2] == "proc":
+                if any(option.startswith("hidepid=") and option != "hidepid=0"
+                       for option in fields[3].split(",")):
+                    return False
+                break
+        else:
+            return False
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        entries = list(proc.iterdir())
+        found = False
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                data = (entry / "stat").read_text(encoding="ascii")
+            except FileNotFoundError:
+                if entry.exists():
+                    return False
+                continue  # Process exited during enumeration.
+            fields = data[data.rfind(")") + 2:].split()
+            if len(fields) < 3:
+                return False
+            if int(fields[2]) == pid:
+                found = True
+                if fields[0] not in {"Z", "X"}:
+                    return False
+        if found:
+            return True
+        # A visible group with no visible members is not proof of quiescence.
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+
+def _wait_for_startup_group(pid: int, timeout: float = 2.0) -> bool:
+    """Wait a bounded interval for killed startup descendants to stop."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if _startup_group_quiescent(pid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _terminate_process_group(pid: int) -> None:
+    """Stop only the isolated group started by this runner."""
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.02)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _redacted(text: str, environment: dict[str, str]) -> str:
+    secrets = sorted({value for key, value in environment.items()
+                      if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)},
+                     key=len, reverse=True)
+    for secret in secrets:
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _redacted_ssh(node: str, command: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Keep setup subprocess diagnostics behind the same publication boundary."""
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            return vagrant_ssh(node, command, check=check)
+    finally:
+        print(_redacted(output.getvalue(), dict(os.environ)), end="", flush=True)
+
+
+def _deploy_with_guest_redaction(command: str, state: dict[str, Any]) -> None:
+    """Hold deployment output in memory until the guest token can sanitize it."""
+    buffered = io.StringIO()
+    failure: BaseException | None = None
+    try:
+        with contextlib.redirect_stdout(buffered), contextlib.redirect_stderr(buffered):
+            result = vagrant_ssh("worker", command)
+        if result is not None:
+            buffered.write(result.stdout or "")
+            buffered.write(result.stderr or "")
+    except BaseException as exc:
+        failure = exc
+    try:
+        environment = pytest_child_environment()
+    except Exception:
+        state["guest_secret_unavailable"] = True
+        print("  deployment output withheld: guest credential unavailable", flush=True)
+        if failure is not None:
+            if isinstance(failure, subprocess.CalledProcessError):
+                raise subprocess.CalledProcessError(failure.returncode, "guest deployment") from None
+            raise failure from None
+        raise ValueError("guest credential unavailable") from None
+    state["redaction_env"] = environment
+    print(_redacted(buffered.getvalue(), environment), end="", flush=True)
+    if failure is not None:
+        if isinstance(failure, subprocess.CalledProcessError):
+            raise subprocess.CalledProcessError(failure.returncode, "guest deployment") from None
+        raise failure from None
+
+
+def _run_bounded_group(cmd: list[str], *, cwd: Path, env: dict[str, str],
+    stdout: Any, timeout: float) -> int:
+    """Bound execution and stop its whole process group on timeout or interruption."""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except BaseException as original:
+        if cmd[:2] == ["vagrant", "up"]:
+            try:
+                try:
+                    _terminate_process_group(proc.pid)
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    print("⚠ child process cleanup incomplete", file=sys.stderr)
+                quiescent = _wait_for_startup_group(proc.pid)
+            except BaseException as interruption:
+                raise StartupGroupUncertain("startup group cleanup uncertain") from interruption
+            if not quiescent:
+                raise StartupGroupUncertain("startup group cleanup uncertain") from original
+        else:
+            try:
+                _terminate_process_group(proc.pid)
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                print("⚠ child process cleanup incomplete", file=sys.stderr)
+        raise
+    if cmd[:2] == ["vagrant", "up"]:
+        try:
+            _terminate_process_group(proc.pid)
+            quiescent = _wait_for_startup_group(proc.pid)
+        except BaseException as original:
+            raise StartupGroupUncertain("startup group cleanup uncertain") from original
+        if not quiescent:
+            raise StartupGroupUncertain("startup group cleanup uncertain")
+    else:
+        _terminate_process_group(proc.pid)
+    return returncode
+
+
+def _run_status_command(command: list[str], timeout: int = 20) -> int:
+    """Report bounded setup status without publishing untrusted child output."""
+    result = subprocess.run(command, cwd=SCRIPT_DIR, capture_output=True, text=True,
+                            timeout=timeout, check=False)
+    print(f"  {command[0]} exit={result.returncode}", flush=True)
+    return result.returncode
+
+
+def _owned_jobs_cleanup_confirmed(marker: Path) -> bool:
+    try:
+        return marker.is_file() and not marker.is_symlink() and marker.read_text(encoding="utf-8") == "clean\n"
+    except OSError:
+        return False
 
 
 def vagrant_ssh(node: str, command: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -133,7 +339,7 @@ def vagrant_cat(node: str, path: str) -> bytes:
         print(f"\n--- vagrant cat {node}:{path} 失败 (exit {proc.returncode}) ---")
         if proc.stderr:
             stderr_str = proc.stderr.decode(errors="replace")
-            print(f"[stderr]\n{stderr_str}")
+            print(f"[stderr]\n{_redacted(stderr_str, dict(os.environ))}")
         print("---")
         proc.check_returncode()
     return proc.stdout
@@ -151,7 +357,7 @@ def vagrant_write(node: str, path: str, data: bytes) -> None:
         print(f"\n--- vagrant write {node}:{path} 失败 (exit {proc.returncode}) ---")
         if proc.stderr:
             stderr_str = proc.stderr.decode(errors="replace")
-            print(f"[stderr]\n{stderr_str}")
+            print(f"[stderr]\n{_redacted(stderr_str, dict(os.environ))}")
         print("---")
         proc.check_returncode()
 
@@ -250,24 +456,8 @@ def cleanup_runtime_state(reason: str) -> None:
         print("  ℹ VM 不在运行状态，跳过运行时清理", flush=True)
         return
 
-    _print_vm_section(
-        "controller",
-        "清理 HTCondor 队列",
-        "echo '=== before condor_q ==='; condor_q -all 2>&1 || true; "
-        "condor_rm -all 2>&1 || true; sleep 2; "
-        "echo '=== after condor_q ==='; condor_q -all 2>&1 || true",
-        timeout=30,
-    )
-    _print_vm_section(
-        "controller",
-        "清理 Slurm 队列",
-        "echo '=== before squeue ==='; squeue 2>&1 || true; "
-        "sudo scancel -u vagrant 2>&1 || true; "
-        "sudo scancel -u root 2>&1 || true; "
-        "for job_id in $(squeue -h -o '%A' 2>/dev/null | sort -u); do sudo scancel ${job_id} 2>&1 || true; done; "
-        "sleep 2; echo '=== after squeue ==='; squeue 2>&1 || true",
-        timeout=30,
-    )
+    # Each pytest fixture removes its own submitted scheduler IDs; never cancel
+    # unrelated jobs when an operator elected to reuse the VMs.
     _print_vm_section(
         "worker",
         "重置 JobLens 运行时状态",
@@ -345,6 +535,23 @@ def find_presets(name: str | None = None, pattern: str | None = None) -> list[Pa
 
     # 无参数 → 列出所有
     return sorted(PRESETS_DIR.glob("*.yaml"))
+
+
+def selected_presets(pattern: str, gate: bool) -> list[Path]:
+    """Do not append gate-only upgrade flows to an ordinary install glob."""
+    matches = find_presets(pattern=pattern)
+    if gate:
+        return matches
+    selected = []
+    for path in matches:
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            config = data.get("joblens", {}) if isinstance(data, dict) else {}
+            if not isinstance(config, dict) or config.get("mode", "install") != "upgrade":
+                selected.append(path)
+        except (OSError, yaml.YAMLError) as exc:
+            raise ValueError("cannot select matched preset") from exc
+    return selected
 
 
 def list_presets():
@@ -450,6 +657,12 @@ def validate_preset(yaml_path: Path) -> bool:
                     f"schedulers.{sname}.enabled: expected boolean, got {type(sched[sname]['enabled']).__name__}"
                     f" '{sched[sname]['enabled']}'"
                 )
+        slurm = sched.get("slurm")
+        if isinstance(slurm, dict) and "oversubscribe" in slurm:
+            if type(slurm["oversubscribe"]) is not int or slurm["oversubscribe"] != 2:
+                errors.append("schedulers.slurm.oversubscribe: only integer 2 is supported")
+            elif slurm.get("enabled") is not True:
+                errors.append("schedulers.slurm.oversubscribe requires Slurm enabled")
 
     # ── 5. joblens ──
     if "joblens" not in data:
@@ -463,6 +676,10 @@ def validate_preset(yaml_path: Path) -> bool:
                 errors.append(f"joblens.{cfg_key}: missing required field")
             elif not isinstance(jl[cfg_key], str) or not jl[cfg_key].strip():
                 errors.append(f"joblens.{cfg_key}: must be a non-empty string file path")
+        try:
+            validate_upgrade_config(jl)
+        except ValueError as exc:
+            errors.append(f"joblens: {exc}")
 
     # ── 6. tests.pytest_files ──
     if "tests" not in data:
@@ -539,6 +756,7 @@ def extract_preset_env(preset_data: dict[str, Any]) -> dict[str, Any]:
         "HTCONDOR_ENABLED": str(sched.get("htcondor", {}).get("enabled", False)).lower(),
         "CONDOR_REPO_URL": sched.get("htcondor", {}).get("repo_rpm_url", ""),
         "SLURM_ENABLED": str(sched.get("slurm", {}).get("enabled", False)).lower(),
+        "SLURM_OVERSUBSCRIBE": str(sched["slurm"]["oversubscribe"]) if "oversubscribe" in sched["slurm"] else "",
         "UNIFIED_RPM_PATTERN": jl.get("rpm_path", ""),
         "CORE_CONFIG_PATH": str(SCRIPT_DIR / jl["core_config"]),
         "TRIGGER_CONFIG_PATH": str(SCRIPT_DIR / jl["trigger_config"]),
@@ -865,7 +1083,66 @@ def _vagrant_capture(node: str, command: str, timeout: int = 15) -> tuple[str, s
         return "", ""
 
 
+class PreflightCleanupUncertain(Exception):
+    """A preflight-owned scheduler job could not be proven absent."""
+
+
+class ReuseCleanupUncertain(SystemExit):
+    """Do not continue a multi-preset run using a contaminated VM."""
+
+
+class OwnedJobsCleanupUncertain(RuntimeError):
+    """Pytest could not prove its scheduler jobs left the reused VMs."""
+
+
+class _PreflightSubmissions(list[tuple[str, str]]):
+    """Known IDs plus submits that have not returned an identifiable ID."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pending: set[object] = set()
+
+
 def run_demo_preflight() -> bool:
+    """Always retire only the scheduler IDs submitted by this preflight."""
+    owned = _PreflightSubmissions()
+    cleanup_ok = True
+    original: BaseException | None = None
+    try:
+        success = _run_demo_preflight(owned)
+    except BaseException as exc:
+        original = exc
+    finally:
+        for scheduler, job_id in owned:
+            command = (f"condor_rm {job_id} >/dev/null 2>&1 || true; condor_q {job_id} -autoformat ClusterId"
+                       if scheduler == "condor" else
+                       f"scancel {job_id} >/dev/null 2>&1 || true; squeue -h -j {job_id}")
+            try:
+                deadline = time.monotonic() + 20
+                while True:
+                    result = subprocess.run(["vagrant", "ssh", "controller", "-c", command], cwd=SCRIPT_DIR,
+                                            capture_output=True, text=True, timeout=10)
+                    if result.returncode == 0 and not result.stdout.strip():
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(1)
+                if result.returncode or result.stdout.strip():
+                    print(f"  ⚠ preflight cleanup unconfirmed for {scheduler} {job_id}", file=sys.stderr)
+                    cleanup_ok = False
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                print(f"  ⚠ preflight cleanup failed for {scheduler} {job_id}", file=sys.stderr)
+                cleanup_ok = False
+    if not cleanup_ok or owned.pending:
+        if isinstance(original, (KeyboardInterrupt, PresetCancelled)):
+            raise original
+        raise PreflightCleanupUncertain("preflight job cleanup unconfirmed") from original
+    if original is not None:
+        raise original
+    return success
+
+
+def _run_demo_preflight(owned: _PreflightSubmissions) -> bool:
     """
     Demo job 预检 — 向所有启用的调度器提交 demo job, 验证调度框架可正常调度任务。
     返回 True 表示全部通过, False 表示至少一个失败。
@@ -887,6 +1164,8 @@ def run_demo_preflight() -> bool:
             print(f"    [提交前] condor_status -schedd:\n{stdout}", flush=True)
 
         try:
+            submission = object()
+            owned.pending.add(submission)
             result = subprocess.run(
                 ["vagrant", "ssh", "controller", "-c",
                  "condor_submit /vagrant/test_jobs/helloworld.condor"],
@@ -897,9 +1176,11 @@ def run_demo_preflight() -> bool:
             for line in result.stdout.splitlines():
                 if line.strip():
                     print(f"    {line.strip()}", flush=True)
-                match = re.search(r"submitted to cluster\s+(\d+)", line, re.IGNORECASE)
+                match = re.search(r"submitted to cluster\s+([1-9]\d*)\.?\s*$", line, re.IGNORECASE)
                 if match:
                     cluster_id = match.group(1)
+                    owned.append(("condor", cluster_id))
+                    owned.pending.discard(submission)
 
             if not cluster_id:
                 elapsed = time.time() - t_start
@@ -966,6 +1247,8 @@ def run_demo_preflight() -> bool:
             print(f"    [提交前] Worker 服务状态:\n{stdout}", flush=True)
 
         try:
+            submission = object()
+            owned.pending.add(submission)
             result = subprocess.run(
                 ["vagrant", "ssh", "controller", "-c",
                  "sbatch /vagrant/test_jobs/helloworld.sbatch"],
@@ -975,8 +1258,11 @@ def run_demo_preflight() -> bool:
             for line in result.stdout.splitlines():
                 if line.strip():
                     print(f"    {line.strip()}", flush=True)
-                if "Submitted batch job" in line:
-                    sbatch_job_id = line.strip().split()[-1]
+                match = re.fullmatch(r"\s*Submitted batch job\s+([1-9]\d*)\s*", line)
+                if match:
+                    sbatch_job_id = match.group(1)
+                    owned.append(("slurm", sbatch_job_id))
+                    owned.pending.discard(submission)
 
             # 立即检查队列和作业状态
             if sbatch_job_id:
@@ -1050,15 +1336,78 @@ def run_demo_preflight() -> bool:
         print(f"  SUMMARY: {passed}/{total_tests} demo jobs passed", flush=True)
         # 任一失败则输出完整诊断 (fast-fail: 诊断失败不影响主流程)
         try:
-            _diagnose_scheduler(htcondor_enabled, slurm_enabled)
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+                _diagnose_scheduler(htcondor_enabled, slurm_enabled)
+            print(_redacted(captured.getvalue(), dict(os.environ)), end="", flush=True)
         except Exception as e:
-            print(f"  ⚠ 调度器诊断异常 (非致命, 已跳过): {e}", flush=True)
+            print(f"  ⚠ 调度器诊断异常: {type(e).__name__}", flush=True)
         return False
 
 
 # ══════════════════════════════════════════════════════════════════════════
 # RPM 文件解析
 # ══════════════════════════════════════════════════════════════════════════
+
+def validate_upgrade_config(config: dict[str, Any]) -> str:
+    """Reject mutable, unapproved or malformed historical inputs."""
+    mode = config.get("mode", "install")
+    if mode not in ("install", "upgrade"):
+        raise ValueError("mode must be install or upgrade")
+    fields = ("baseline_tag", "baseline_rpm", "baseline_sha256")
+    if mode == "install":
+        if any(field in config for field in fields):
+            raise ValueError("baseline fields require upgrade mode")
+        return mode
+    tag = config.get("baseline_tag")
+    match = re.fullmatch(r"ver-([0-9]+\.[0-9]+\.[0-9]+)", tag) if isinstance(tag, str) else None
+    if not match:
+        raise ValueError("baseline tag must be ver-X.Y.Z")
+    name = f"joblens-{match.group(1)}-el9.x86_64.rpm"
+    digest = config.get("baseline_sha256")
+    if config.get("baseline_rpm") != name or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("baseline asset must match tag and use a 64-digit lowercase SHA256")
+    return mode
+
+
+def prepare_baseline(config: dict[str, Any]) -> Path:
+    """Verify the local fixed asset, downloading only when no cached file exists."""
+    if validate_upgrade_config(config) != "upgrade":
+        raise ValueError("not an upgrade preset")
+    name, expected = config["baseline_rpm"], config["baseline_sha256"]
+    directory = SCRIPT_DIR / "rpms" / "baseline"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / name
+    if target.is_symlink():
+        raise ValueError("baseline RPM cannot be a symlink")
+    if not target.exists():
+        url = ("https://github.com/joblens-org/JobLens/releases/download/"
+               f"{config['baseline_tag']}/{name}")
+        fd, temp_name = tempfile.mkstemp(prefix=".baseline-", dir=directory)
+        temporary = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as output, urllib.request.urlopen(url, timeout=120) as response:
+                shutil.copyfileobj(response, output)
+            if _file_sha256(temporary) != expected:
+                raise ValueError("downloaded baseline RPM SHA256 mismatch")
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                pass  # A concurrent writer must still pass the same verification below.
+        finally:
+            temporary.unlink(missing_ok=True)
+    if target.is_symlink() or not target.is_file() or _file_sha256(target) != expected:
+        raise ValueError("baseline RPM SHA256 mismatch")
+    return target
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 def resolve_rpm_glob(pattern: str) -> Path:
     """解析 RPM glob pattern → 第一个匹配的绝对路径。"""
@@ -1068,18 +1417,169 @@ def resolve_rpm_glob(pattern: str) -> Path:
     return matches[0].resolve()
 
 
+def gate_candidate_rpm(pattern: str, expected_sha256: str) -> Path:
+    """Accept exactly one direct candidate and verify its bytes before any VM work."""
+    rpm_dir = SCRIPT_DIR / "rpms"
+    candidates = sorted(rpm_dir.glob("joblens-[0-9]*.rpm"))
+    selected = list(SCRIPT_DIR.glob(pattern))
+    if (len(candidates) != 1 or len(selected) != 1 or selected[0] != candidates[0] or
+            candidates[0].is_symlink() or not candidates[0].is_file()):
+        raise ValueError("gate requires exactly one candidate RPM directly in rpms/")
+    if _file_sha256(candidates[0]) != expected_sha256:
+        raise ValueError("candidate RPM SHA256 mismatch")
+    return candidates[0].resolve()
+
+
+def guest_installed_identity(rpm_name: str) -> tuple[str, str]:
+    """Independently compare guest-installed RPM identity with the synchronized RPM."""
+    package = shlex.quote(f"/vagrant/rpms/{rpm_name}")
+    fmt = shlex.quote("%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n")
+    command = f"rpm -qp --qf {fmt} {package} && rpm -q --qf {fmt} joblens && uname -r"
+    result = subprocess.run(["vagrant", "ssh", "worker", "-c", command], cwd=SCRIPT_DIR,
+                            capture_output=True, text=True, timeout=20, check=False)
+    lines = result.stdout.splitlines()
+    if (result.returncode or len(lines) != 3 or lines[0] != lines[1] or
+            not re.fullmatch(r"joblens-[A-Za-z0-9_.:+~-]+", lines[1]) or
+            not re.fullmatch(r"[A-Za-z0-9_.+~-]+", lines[2])):
+        raise ValueError("cannot verify guest RPM NEVRA and kernel")
+    return lines[1], lines[2]
+
+
+def guest_upgrade_identity(rpm_name: str) -> tuple[str, str]:
+    """Verify candidate on controller and report the actual upgrade worker kernel."""
+    package = shlex.quote(f"/vagrant/rpms/{rpm_name}")
+    fmt = shlex.quote("%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n")
+    result = subprocess.run(["vagrant", "ssh", "controller", "-c",
+                             f"rpm -qp --qf {fmt} {package} && rpm -q --qf {fmt} joblens && uname -r"],
+                            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=20, check=False)
+    lines = result.stdout.splitlines()
+    if (result.returncode or len(lines) != 3 or lines[0] != lines[1] or
+            not re.fullmatch(r"joblens-[A-Za-z0-9_.:+~-]+", lines[1]) or
+            not re.fullmatch(r"[A-Za-z0-9_.+~-]+", lines[2])):
+        raise ValueError("cannot verify independent candidate RPM NEVRA and kernel")
+    worker = subprocess.run(["vagrant", "ssh", "worker", "-c", "uname -r"],
+                            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=20, check=False)
+    worker_lines = worker.stdout.splitlines()
+    if (worker.returncode or len(worker_lines) != 1 or
+            not re.fullmatch(r"[A-Za-z0-9_.+~-]+", worker_lines[0])):
+        raise ValueError("cannot verify upgrade worker kernel")
+    return lines[1], worker_lines[0]
+
+
+def verify_upgrade_candidate(rpm: Path) -> None:
+    """Run the existing package check and compare the complete BPF object set."""
+    root = SCRIPT_DIR.parents[1]
+    subprocess.run(["bash", str(root / "scripts/verify-unified-rpm.sh"), str(rpm)], check=True)
+    # CMake NAME_WE removes the longest extension starting at the first dot.
+    expected = [p.name.split(".", 1)[0] + ".bpf.o" for p in (root / "src/ebpf").glob("*.bpf.c")]
+    listing = subprocess.run(["rpm", "-qpl", str(rpm)], capture_output=True, text=True, check=True)
+    actual = [Path(line).name for line in listing.stdout.splitlines() if "/bpf_obj/" in line and line.endswith(".bpf.o")]
+    if (not expected or len(set(expected)) != len(expected) or len(set(actual)) != len(actual) or
+            set(actual) != set(expected)):
+        raise ValueError("candidate BPF object set does not match source")
+
+
+def provision_upgrade_guests(state: dict[str, Any], rpm: Path) -> None:
+    """Only validate the guest's synchronized candidates; the test owns installs."""
+    script = "/vagrant/upgrade_guest.py"
+    baseline = state["baseline_config"]
+    commands = [
+        ("controller", "verify-package", f"/vagrant/rpms/{rpm.name}", state["rpm_sha256"]),
+        ("worker", "verify-package", f"/vagrant/rpms/baseline/{baseline['baseline_rpm']}", baseline["baseline_sha256"]),
+        ("worker", "verify-package", f"/vagrant/rpms/{rpm.name}", state["rpm_sha256"]),
+    ]
+    for node, action, package, digest in commands:
+        result = subprocess.run(["vagrant", "ssh", node, "-c", "sudo python3 " +
+                                 " ".join(map(shlex.quote, (script, action, package, digest)))],
+                                cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=900)
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, f"{node} {action}")
+        print(f"  {node} {action}: complete", flush=True)
+    state["redaction_env"] = dict(os.environ)
+
+
+def refresh_upgrade_redaction(environment: dict[str, str]) -> dict[str, str]:
+    """Acquire only this run's guest tokens before publishing any guest output."""
+    child = environment.copy()
+    for node in ("controller", "worker"):
+        # Emit every assignment value, not only valid-looking lines: otherwise
+        # one valid line can hide an additional malformed token assignment.
+        command = ("set +x; if sudo test -f /etc/JobLens/secrets.env; then "
+                   "sudo sed -n 's/^JOBLENS_TRIGGER_TOKEN=//p' /etc/JobLens/secrets.env; fi")
+        result = subprocess.run(["vagrant", "ssh", node, "-c", command], cwd=SCRIPT_DIR,
+                                capture_output=True, text=True, timeout=15, check=False)
+        match = re.fullmatch(r"([0-9a-fA-F]{48}|[0-9a-fA-F]{64})(?:\n)?", result.stdout)
+        if result.returncode or match is None:
+            raise ValueError("cannot safely acquire guest credential for redaction")
+        child[f"JOBLENS_GUEST_SECRET_{node.upper()}"] = match.group(1)
+    return child
+
+
+def pytest_child_environment() -> dict[str, str]:
+    """Read the guest RPM token without putting it in argv, files, or logs."""
+    command = ("set +x; sudo sed -n "
+               "'s/^JOBLENS_TRIGGER_TOKEN=\\([[:xdigit:]]\\{48\\}\\|[[:xdigit:]]\\{64\\}\\)$/\\1/p' "
+               "/etc/JobLens/secrets.env")
+    result = subprocess.run(["vagrant", "ssh", "worker", "-c", command], cwd=SCRIPT_DIR,
+                            capture_output=True, text=True, timeout=15, check=False)
+    token = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"(?:[0-9a-fA-F]{48}|[0-9a-fA-F]{64})", token):
+        raise ValueError("cannot obtain a unique valid guest Trigger token")
+    child = os.environ.copy()
+    child["JOBLENS_TRIGGER_TOKEN"] = token
+    return child
+
+
 # ══════════════════════════════════════════════════════════════════════════
 # 主编排函数
 # ══════════════════════════════════════════════════════════════════════════
 
-def run_preset(preset_name: str, skip_vagrant_up: bool = False,
-               skip_vagrant_destroy: bool = False):
+def _provision_slurm_pair(controller_ip: str, nodes_json_slurm: str) -> None:
+    """Provision controller and worker with the same generated Slurm configuration."""
+    oversubscribe = os.environ.get("SLURM_OVERSUBSCRIBE", "")
+    if oversubscribe not in ("", "2"):
+        raise ValueError("invalid SLURM_OVERSUBSCRIBE")
+    extra = " --oversubscribe=2" if oversubscribe == "2" else ""
+    print("  → controller (slurm controller)")
+    _redacted_ssh("controller",
+                  f"sudo bash /vagrant/provisioning/slurm/controller.sh"
+                  f" --rpm-dir=/vagrant/rpms --hostname=controller"
+                  f" --controller-ip={controller_ip}"
+                  f" --nodes-json='{nodes_json_slurm}'{extra}")
+
+    print("  → 传输 munge.key & slurm.conf")
+    slurm_runtime = RUNTIME_DIR / "slurm"
+    slurm_runtime.mkdir(parents=True, exist_ok=True)
+    munge_key = vagrant_cat("controller", "/etc/munge/munge.key")
+    (slurm_runtime / "munge.key").write_bytes(munge_key)
+    slurm_conf = vagrant_cat("controller", "/etc/slurm/slurm.conf")
+    if oversubscribe == "2":
+        lines = slurm_conf.decode("utf-8").splitlines()
+        if not any(re.search(r"(?:^|\s)PartitionName=debug(?:\s|$)", line) and
+                   re.search(r"(?:^|\s)OverSubscribe=YES:2(?:\s|$)", line) for line in lines):
+            raise ValueError("Slurm controller configuration missing debug OverSubscribe=YES:2")
+    (slurm_runtime / "slurm.conf").write_bytes(slurm_conf)
+    _redacted_ssh("worker", "sudo mkdir -p /var/tmp/slurm_runtime")
+    vagrant_write("worker", "/var/tmp/slurm_runtime/munge.key", munge_key)
+    vagrant_write("worker", "/var/tmp/slurm_runtime/slurm.conf", slurm_conf)
+    print("  → worker (slurm worker)")
+    _redacted_ssh("worker",
+                  "sudo bash /vagrant/provisioning/slurm/worker.sh"
+                  " --rpm-dir=/vagrant/rpms --hostname=worker"
+                  " --controller-host=controller"
+                  " --runtime-dir=/var/tmp/slurm_runtime")
+
+
+def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
+                     state: dict[str, Any], report_path: Path | None):
     """
     完整编排工作流: 加载预设 → 环境准备 → Vagrantfile → VM 启动 →
     provisioning → demo 预检 → 测试 → 清理。
     """
     dry_run = os.environ.get("DRY_RUN", "0") == "1"
-    keep_vms = os.environ.get("KEEP_VMS", "0") == "1" or skip_vagrant_destroy
+    log_root = RUNTIME_DIR / "joblens-output-logs"
+    if not state["gate"] and report_path is not None:
+        state["logs_before"] = _log_snapshot(log_root)
     phase = 1
     phase_start = time.time()
 
@@ -1098,12 +1598,17 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         fatal(f"预设加载失败 — 未找到预设 '{preset_name}'")
     preset_file = presets[0]
 
-    if not validate_preset(preset_file):
+    validation_output = io.StringIO()
+    with contextlib.redirect_stdout(validation_output), contextlib.redirect_stderr(validation_output):
+        valid = validate_preset(preset_file)
+    print(_redacted(validation_output.getvalue(), dict(os.environ)), end="")
+    if not valid:
         fatal(f"预设 schema 校验失败 — {preset_file}")
     print(f"✓ 预设: {preset_file}")
     _tick("Phase 1 预设加载")
 
     # ═══ Phase 2: 环境准备 ══════════════════════════════════════════
+    state["stage"] = "setup"
     print(f"=== Phase {phase}/9: 环境准备 ===")
     phase += 1
     prepare_environment(preset_file)
@@ -1117,6 +1622,8 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
 
     # ── DRY-RUN 提前退出 ──
     if dry_run:
+        if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+            fatal("DRY_RUN cannot satisfy hosted execution")
         print("\n=== DRY-RUN 模式: 跳过所有 VM 操作 ===")
         print("已生成文件:")
         print(f"  - {RUNTIME_DIR / 'preset_env.json'}")
@@ -1124,47 +1631,41 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         print("\n导出的环境变量:")
         for key in sorted(os.environ):
             if key.startswith(("JOBLENS_", "CONTROLLER_", "WORKER_", "NODES_",
-                               "HTCONDOR", "SLURM", "CONDOR", "TRIGGER",
-                               "CORE_", "PYTEST", "PRESET_", "RUNTIME")):
-                print(f"  {key}={os.environ[key]}")
+                                "HTCONDOR", "SLURM", "CONDOR", "TRIGGER",
+                                "CORE_", "PYTEST", "PRESET_", "RUNTIME")):
+                print(f"  {key}={_redacted(os.environ[key], dict(os.environ))}")
         return
 
     # ═══ Phase 4: VM 启动 ══════════════════════════════════════════
+    if state.get("private_state") is not None:
+        _save_cleanup_topology(state["private_state"])
+    state["stage"] = "vm_start"
+    state["vm_possible"] = True
     print(f"=== Phase {phase}/9: VM 启动 ===")
     phase += 1
     if skip_vagrant_up:
         print("--skip-vagrant-up: VM 已由外部启动, 跳过 vagrant up")
     else:
-        # ── 诊断: 输出环境信息便于排查 provider 问题 ──
         print("--- 环境诊断 ---")
-        subprocess.run(["vagrant", "--version"], cwd=SCRIPT_DIR, check=False)
-        subprocess.run(["vagrant", "plugin", "list"], cwd=SCRIPT_DIR, check=False)
-        subprocess.run("vagrant plugin list 2>&1 | grep -q libvirt && "
-                       "echo '✓ vagrant-libvirt 插件已安装' || "
-                       "echo '✗ vagrant-libvirt 插件未安装!'",
-                       cwd=SCRIPT_DIR, shell=True, check=False)
-        subprocess.run("systemctl is-active libvirtd 2>/dev/null && "
-                       "echo '✓ libvirtd 运行中' || "
-                       "echo '✗ libvirtd 未运行'",
-                       cwd=SCRIPT_DIR, shell=True, check=False)
-        subprocess.run("ls -la /var/run/libvirt/libvirt-sock 2>/dev/null && "
-                       "echo '✓ libvirt socket 存在' || "
-                       "echo '✗ libvirt socket 不存在'",
-                       cwd=SCRIPT_DIR, shell=True, check=False)
-        subprocess.run(["vagrant", "status"], cwd=SCRIPT_DIR, check=False)
+        for command in (["vagrant", "--version"], ["vagrant", "plugin", "list"],
+                        ["systemctl", "is-active", "libvirtd"], ["vagrant", "status"]):
+            try:
+                _run_status_command(command)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(f"  {command[0]}: {type(exc).__name__}")
         print("---")
 
-        try:
-            subprocess.run(
-                ["vagrant", "up", "--provider=libvirt"],
-                cwd=SCRIPT_DIR, check=True,
-            )
-        except subprocess.CalledProcessError:
-            fatal("vagrant up 失败")
+        code = _run_bounded_group(["vagrant", "up", "--provider=libvirt"], cwd=SCRIPT_DIR,
+                                  env=dict(os.environ), stdout=subprocess.DEVNULL,
+                                  timeout=VAGRANT_UP_TIMEOUT)
+        print(f"  vagrant up exit={code}", flush=True)
+        if code:
+            raise subprocess.CalledProcessError(code, "vagrant up")
         print("✓ VM 启动完成")
         _tick("Phase 4 VM 启动")
 
     # ═══ Phase 5: Provisioning 编排 ═══════════════════════════════
+    state["stage"] = "provisioning"
     print(f"=== Phase {phase}/9: Provisioning 编排 ===")
     phase += 1
 
@@ -1182,7 +1683,7 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         role = "controller" if node == "controller" else "worker"
         print(f"  → {node} (role={role})")
         try:
-            vagrant_ssh(node, f"sudo bash /vagrant/provisioning/common.sh"
+            _redacted_ssh(node, f"sudo bash /vagrant/provisioning/common.sh"
                              f" --hostname={node} --role={role}"
                              f" --nodes-json='{nodes_json_common}'")
         except subprocess.CalledProcessError:
@@ -1195,12 +1696,12 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         print("--- 5b: HTCondor 部署 ---")
         try:
             print("  → controller (condor controller)")
-            vagrant_ssh("controller",
+            _redacted_ssh("controller",
                         f"sudo bash /vagrant/provisioning/condor/controller.sh"
                         f" --repo-url={condor_repo} --hostname=controller"
                         f" --controller-ip={controller_ip}")
             print("  → worker (condor worker)")
-            vagrant_ssh("worker",
+            _redacted_ssh("worker",
                         f"sudo bash /vagrant/provisioning/condor/worker.sh"
                         f" --repo-url={condor_repo} --hostname=worker"
                         f" --controller-host=controller --controller-ip={controller_ip}"
@@ -1216,35 +1717,7 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
     if slurm_enabled:
         print("--- 5c: Slurm 部署 ---")
         try:
-            print("  → controller (slurm controller)")
-            vagrant_ssh("controller",
-                        f"sudo bash /vagrant/provisioning/slurm/controller.sh"
-                        f" --rpm-dir=/vagrant/rpms --hostname=controller"
-                        f" --controller-ip={controller_ip}"
-                        f" --nodes-json='{nodes_json_slurm}'")
-
-            # Slurm 文件传输 (munge.key + slurm.conf)
-            print("  → 传输 munge.key & slurm.conf")
-            slurm_runtime = RUNTIME_DIR / "slurm"
-            slurm_runtime.mkdir(parents=True, exist_ok=True)
-
-            munge_key = vagrant_cat("controller", "/etc/munge/munge.key")
-            (slurm_runtime / "munge.key").write_bytes(munge_key)
-
-            slurm_conf = vagrant_cat("controller", "/etc/slurm/slurm.conf")
-            (slurm_runtime / "slurm.conf").write_bytes(slurm_conf)
-
-            # 在 worker 上创建运行时目录, 然后注入文件
-            vagrant_ssh("worker", "sudo mkdir -p /var/tmp/slurm_runtime")
-            vagrant_write("worker", "/var/tmp/slurm_runtime/munge.key", munge_key)
-            vagrant_write("worker", "/var/tmp/slurm_runtime/slurm.conf", slurm_conf)
-
-            print("  → worker (slurm worker)")
-            vagrant_ssh("worker",
-                        f"sudo bash /vagrant/provisioning/slurm/worker.sh"
-                        f" --rpm-dir=/vagrant/rpms --hostname=worker"
-                        f" --controller-host=controller"
-                        f" --runtime-dir=/var/tmp/slurm_runtime")
+            _provision_slurm_pair(controller_ip, nodes_json_slurm)
         except subprocess.CalledProcessError:
             fatal("slurm 部署失败")
         print("✓ Slurm 部署完成")
@@ -1257,7 +1730,8 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
     rpms_dir = SCRIPT_DIR / "rpms"
     rpms_dir.mkdir(exist_ok=True)
 
-    unified_rpm = resolve_rpm_glob(os.environ["UNIFIED_RPM_PATTERN"])
+    unified_rpm = (gate_candidate_rpm(os.environ["UNIFIED_RPM_PATTERN"], state["rpm_sha256"])
+                   if state["gate"] else resolve_rpm_glob(os.environ["UNIFIED_RPM_PATTERN"]))
 
     if unified_rpm.parent.resolve() != rpms_dir.resolve():
         subprocess.run(["cp", str(unified_rpm), str(rpms_dir / unified_rpm.name)], check=True)
@@ -1273,9 +1747,10 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
         fatal(f"Core 配置文件不存在 — {core_cfg}")
     if not trigger_cfg.is_file():
         fatal(f"Trigger 配置文件不存在 — {trigger_cfg}")
-    subprocess.run(["cp", str(core_cfg), str(RUNTIME_DIR / "joblens_core.yaml")], check=True)
-    subprocess.run(["cp", str(trigger_cfg), str(RUNTIME_DIR / "joblens_trigger.yaml")], check=True)
-    print("✓ 配置文件就绪: .runtime/joblens_core.yaml, .runtime/joblens_trigger.yaml")
+    if state.get("mode") != "upgrade":
+        subprocess.run(["cp", str(core_cfg), str(RUNTIME_DIR / "joblens_core.yaml")], check=True)
+        subprocess.run(["cp", str(trigger_cfg), str(RUNTIME_DIR / "joblens_trigger.yaml")], check=True)
+        print("✓ 配置文件就绪: .runtime/joblens_core.yaml, .runtime/joblens_trigger.yaml")
 
     # Phase 5e 在 vagrant up (Phase 4) 之后才创建配置文件,
     # vagrant-libvirt 默认使用 rsync synced_folder, 仅在 vagrant up 时同步一次。
@@ -1288,121 +1763,726 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
 
     # ── 5f: JobLens 部署 ──
     print("--- 5f: JobLens 部署 ---")
-    try:
-        vagrant_ssh("worker",
-                    f"sudo bash /vagrant/provisioning/joblens/deploy.sh"
-                    f" --rpm-path=/vagrant/rpms/{unified_rpm.name}"
-                    f" --core-config=/vagrant/.runtime/joblens_core.yaml"
-                    f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml")
-    except subprocess.CalledProcessError:
-        fatal("joblens/deploy.sh 失败")
+    if state.get("mode") == "upgrade":
+        state["redaction_env"] = dict(os.environ)
+        provision_upgrade_guests(state, unified_rpm)
+    else:
+        try:
+            gate_args = f" --expected-sha256={state['rpm_sha256']}" if state["gate"] else ""
+            _deploy_with_guest_redaction(
+                         f"sudo bash /vagrant/provisioning/joblens/deploy.sh"
+                         f" --rpm-path=/vagrant/rpms/{unified_rpm.name}"
+                         f" --core-config=/vagrant/.runtime/joblens_core.yaml"
+                         f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml{gate_args}", state)
+        except subprocess.CalledProcessError:
+            fatal("joblens/deploy.sh 失败")
     print("✓ JobLens 部署完成")
+    if state["gate"]:
+        if state.get("mode") != "upgrade":
+            state["installed_nevra"], state["worker_kernel"] = guest_installed_identity(unified_rpm.name)
+            print(f"  guest RPM: {state['installed_nevra']}; kernel: {state['worker_kernel']}", flush=True)
+    _validate_guest_publication_paths(report_path, state, state["redaction_env"])
     _tick("Phase 5 Provisioning 编排")
 
     # ═══ Phase 6: Demo job 预检 ═══════════════════════════════════
+    state["stage"] = "preflight"
     print(f"=== Phase {phase}/9: Demo job 预检 ===")
     phase += 1
     # Fast-fail: demo 预检异常不阻塞后续流程 (Phase 7 跳过测试, Phase 8 仍需清理 VM)
+    preflight_output = io.StringIO()
     try:
-        demo_failed = not run_demo_preflight()
+        with contextlib.redirect_stdout(preflight_output), contextlib.redirect_stderr(preflight_output):
+            demo_failed = not run_demo_preflight()
+    except PreflightCleanupUncertain:
+        state["cleanup_failed"] = True
+        state["reason"] = "preflight job cleanup unconfirmed"
+        raise
     except Exception as e:
-        print(f"⚠ demo 预检异常 (非致命, 继续后续阶段): {e}", file=sys.stderr)
+        print(f"⚠ demo 预检异常: {type(e).__name__}", file=sys.stderr)
         demo_failed = True
+    finally:
+        print(_redacted(preflight_output.getvalue(), state["redaction_env"]), end="", flush=True)
     if not demo_failed:
         print("✓ demo 预检完成")
     else:
-        print("⚠ demo 预检失败 (非致命), 继续后续阶段", file=sys.stderr)
+        print("⚠ demo 预检失败，将在清理后退出", file=sys.stderr)
     _tick("Phase 6 Demo 预检")
+    if demo_failed:
+        state["reason"] = "scheduler preflight failed"
 
     # ═══ Phase 7: 运行测试 ════════════════════════════════════════
+    if not demo_failed:
+        state["stage"] = "pytest"
     print(f"=== Phase {phase}/9: 运行测试 ===")
     phase += 1
-    test_failed = False
+    test_failed = demo_failed
+    if not demo_failed:
+        state["step"] = "ssh_config"
 
     if demo_failed:
         print("⚠ demo 预检失败，跳过 pytest", file=sys.stderr)
-    elif not os.environ.get("PYTEST_FILES"):
+    elif state["gate"]:
+        _run_gate_pytest(state, report_path)
+    elif not os.environ.get("PYTEST_FILES", "").strip():
         print("⚠ 警告: 预设中未定义 pytest_files, 跳过测试", file=sys.stderr)
+        test_failed = True
     else:
         pytest_files = os.environ["PYTEST_FILES"]
         pytest_args = os.environ["PYTEST_ARGS"]
 
-        # ── 生成 Vagrant SSH config (fabric.Connection 需要通过 SSH config 找到 VM) ──
-        print("  → 生成 Vagrant SSH config...")
-        ssh_config_path = os.path.expanduser("~/.ssh/config")
-        os.makedirs(os.path.dirname(ssh_config_path), exist_ok=True)
-        nodes = os.environ["JOBLENS_NODES"].split(",")
-        for node in nodes:
-            try:
-                ssh_config = subprocess.run(
-                    ["vagrant", "ssh-config", node],
-                    cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=10,
-                )
-                if ssh_config.returncode == 0 and ssh_config.stdout.strip():
-                    # 追加到 ~/.ssh/config，去重避免重复条目
-                    existing = ""
-                    if os.path.exists(ssh_config_path):
-                        with open(ssh_config_path, "r") as f:
-                            existing = f.read()
-                    if f"Host {node}" not in existing:
-                        with open(ssh_config_path, "a") as f:
-                            f.write(f"\n# Vagrant: {node}\n{ssh_config.stdout}\n")
-                        print(f"    ✓ ssh-config 已添加: {node}")
-                    else:
-                        print(f"    → ssh-config 已存在 (跳过): {node}")
-                else:
-                    print(f"    ⚠ vagrant ssh-config {node} 失败: {ssh_config.stderr.strip()[:100]}")
-            except Exception as e:
-                print(f"    ⚠ 无法生成 ssh-config for {node}: {e}")
-
-        # CI 环境自动添加 --junitxml
-        junit_part = ""
-        if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
-            junit_part = " --junitxml=test-results.xml"
-        cmd = (f"pytest -s --skip-vagrant-up --skip-vagrant-destroy"
-               f"{junit_part} {pytest_args} {pytest_files}")
-        print(f"  {cmd}")
+        hosted = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+        if hosted and report_path is None:
+            fatal("hosted execution requires --report-dir")
         try:
-            subprocess.run(
-                ["bash", "-o", "pipefail", "-c", f"{cmd} 2>&1 | tee pytest.log"],
-                cwd=SCRIPT_DIR,
-                check=True,
-            )
+            with tempfile.TemporaryDirectory(prefix="joblens-ssh-") as run_dir:
+                child_env = state["redaction_env"].copy()
+                _validate_guest_publication_paths(report_path, state, child_env)
+                child_env["JOBLENS_TEST_RUNNER_MANAGED"] = "1"
+                cleanup_marker = Path(run_dir) / "owned-jobs-clean"
+                child_env["JOBLENS_TEST_CLEANUP_STATUS"] = str(cleanup_marker)
+                child_env["JOBLENS_TEST_SSH_CONFIG"] = str(_write_ssh_config(Path(run_dir)))
+                raw_log = Path(run_dir) / "pytest.log"
+                raw_junit = Path(run_dir) / "junit.xml"
+                cmd = [sys.executable, "-m", "pytest", "-s", "--skip-vagrant-up", "--skip-vagrant-destroy"]
+                if hosted:
+                    cmd.append(f"--junitxml={raw_junit}")
+                cmd.extend(shlex.split(pytest_args))
+                cmd.extend(shlex.split(pytest_files))
+                print("  pytest: running ordinary selection", flush=True)
+                state["step"] = "pytest"
+                try:
+                    with raw_log.open("w", encoding="utf-8") as log:
+                        returncode = _run_bounded_group(cmd, cwd=SCRIPT_DIR, env=child_env,
+                                                        stdout=log, timeout=PYTEST_TIMEOUT)
+                    if returncode:
+                        raise subprocess.CalledProcessError(returncode, cmd)
+                    if hosted:
+                        from gate_evidence import require_executed_case
+                        require_executed_case(raw_junit)
+                finally:
+                    try:
+                        if report_path is not None:
+                            _publish_gate_output(raw_log, raw_junit, report_path, child_env)
+                        else:
+                            _publish_gate_output(raw_log, raw_junit, SCRIPT_DIR, child_env)
+                    finally:
+                        if not _owned_jobs_cleanup_confirmed(cleanup_marker):
+                            state["cleanup_failed"] = True
+                            raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
+                if hosted:
+                    require_executed_case(report_path / "junit.xml")
         except subprocess.CalledProcessError:
             test_failed = True
             print("FATAL: pytest 测试失败 — 输出诊断后将在清理后退出", file=sys.stderr)
-            try:
-                _diagnose_scheduler(
-                    os.environ.get("HTCONDOR_ENABLED", "false") == "true",
-                    os.environ.get("SLURM_ENABLED", "false") == "true",
-                )
-            except Exception as e:
-                print(f"⚠ pytest 失败诊断异常 (非致命, 已跳过): {e}", file=sys.stderr)
         else:
             print("✓ 测试全部通过")
 
     _tick("Phase 7 运行测试")
 
-    # ═══ Phase 8: 清理 ════════════════════════════════════════════
-    print(f"=== Phase {phase}/9: 清理 ===")
-    phase += 1
-    if keep_vms:
-        print("KEEP_VMS=1 — 跳过 VM 销毁")
-    else:
-        try:
-            subprocess.run(["vagrant", "destroy", "-f"], cwd=SCRIPT_DIR, check=True)
-        except subprocess.CalledProcessError:
-            print("⚠ 警告: vagrant destroy 失败 (可能 VM 已被手动销毁)", file=sys.stderr)
-        else:
-            print("✓ VM 已销毁")
-
     if test_failed:
         fatal("测试阶段失败, 请检查上述错误")
 
-    print(f"\n{'═' * 40}")
-    print(f"  run_preset '{preset_name}' 完成 ✓")
-    print(f"{'═' * 40}")
-    _tick("总耗时")
+
+def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
+    """Run exact nodes with an isolated SSH config and validate fresh JUnit."""
+    from gate_evidence import case_outcomes, observed_case_outcomes
+
+    assert report_path is not None
+    with tempfile.TemporaryDirectory(prefix="joblens-gate-") as run_dir:
+        ssh_path = _write_ssh_config(Path(run_dir))
+        child_env = state.get("redaction_env")
+        if child_env is None:
+            child_env = pytest_child_environment()
+            state["redaction_env"] = child_env.copy()
+        else:
+            child_env = child_env.copy()
+        _validate_guest_publication_paths(report_path, state, child_env)
+        child_env["JOBLENS_TEST_RUNNER_MANAGED"] = "1"
+        cleanup_marker = Path(run_dir) / "owned-jobs-clean"
+        child_env["JOBLENS_TEST_CLEANUP_STATUS"] = str(cleanup_marker)
+        child_env["JOBLENS_TEST_SSH_CONFIG"] = str(ssh_path)
+        if state.get("mode") == "upgrade":
+            child_env["JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR"] = str(Path(run_dir) / "guest-logs")
+            child_env["JOBLENS_UPGRADE_BASELINE"] = state["baseline_config"]["baseline_rpm"]
+            child_env["JOBLENS_UPGRADE_BASELINE_TAG"] = state["baseline_config"]["baseline_tag"]
+            child_env["JOBLENS_UPGRADE_BASELINE_SHA256"] = state["baseline_config"]["baseline_sha256"]
+            child_env["JOBLENS_UPGRADE_CANDIDATE"] = gate_candidate_rpm(
+                os.environ["UNIFIED_RPM_PATTERN"], state["rpm_sha256"]).name
+            child_env["JOBLENS_UPGRADE_CANDIDATE_SHA256"] = state["rpm_sha256"]
+        # Ignore external pytest configuration capable of deselecting or changing tests.
+        child_env.pop("PYTEST_ADDOPTS", None)
+        child_env.pop("PYTEST_PLUGINS", None)
+        child_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        junit = Path(run_dir) / "junit.xml"
+        raw_log = Path(run_dir) / "pytest.log"
+        cmd = [sys.executable, "-m", "pytest", "-p", "gate_evidence", "-s",
+               "--skip-vagrant-up", "--skip-vagrant-destroy", "-o", "xfail_strict=true",
+               f"--junitxml={junit}", *state["required_cases"]]
+        print("  pytest: running required selection", flush=True)
+        state["step"] = "pytest"
+        log_root = RUNTIME_DIR / "joblens-output-logs"
+        if state.get("mode") == "upgrade":
+            log_root = Path(child_env["JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR"])
+        before = _log_snapshot(log_root)
+        try:
+            with raw_log.open("w", encoding="utf-8") as log:
+                returncode = _run_bounded_group(cmd, cwd=SCRIPT_DIR, env=child_env,
+                                                stdout=log, timeout=PYTEST_TIMEOUT)
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, cmd)
+            state["stage"] = "evidence"
+            case_outcomes(junit, state["required_cases"])
+        finally:
+            try:
+                if state.get("mode") == "upgrade":
+                    child_env = refresh_upgrade_redaction(child_env)
+                    state["redaction_env"] = child_env.copy()
+                    _validate_guest_publication_paths(report_path, state, child_env)
+                if state.get("mode") == "upgrade":
+                    fixed_digests = {state["rpm_sha256"], state["baseline_config"]["baseline_sha256"]}
+                    _publish_upgrade_output(raw_log, junit, report_path, child_env, fixed_digests)
+                    _copy_changed_logs(log_root, state["log_destination"], before, child_env,
+                                       upgrade_digests=fixed_digests)
+                else:
+                    _publish_gate_output(raw_log, junit, report_path, child_env)
+                    _copy_changed_logs(log_root, state["log_destination"], before, child_env)
+                state["case_outcomes"] = observed_case_outcomes(report_path / "junit.xml", state["required_cases"])
+            finally:
+                if not _owned_jobs_cleanup_confirmed(cleanup_marker):
+                    state["cleanup_failed"] = True
+                    raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
+        if state.get("mode") == "upgrade":
+            state["installed_nevra"], state["worker_kernel"] = guest_upgrade_identity(
+                child_env["JOBLENS_UPGRADE_CANDIDATE"])
+        state["case_outcomes"] = case_outcomes(report_path / "junit.xml", state["required_cases"])
+        state["evidence_verified"] = True
+
+
+def _write_ssh_config(run_dir: Path) -> Path:
+    """Build a per-run Vagrant SSH config without touching the user's config."""
+    configs = []
+    for node in os.environ["JOBLENS_NODES"].split(","):
+        if not re.fullmatch(r"[a-z0-9_-]+", node):
+            raise ValueError("invalid node name")
+        result = subprocess.run(["vagrant", "ssh-config", node], cwd=SCRIPT_DIR,
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode != 0 or not result.stdout.strip():
+            raise SSHConfigError(node, result.returncode)
+        configs.append(result.stdout)
+    path = run_dir / "ssh_config"
+    path.write_text("\n".join(configs), encoding="utf-8")
+    return path
+
+
+class SSHConfigError(Exception):
+    """Trusted structured failure, excluding untrusted child output."""
+
+    def __init__(self, node: str, status: int) -> None:
+        self.node = node
+        self.status = status
+        super().__init__(f"ssh-config node={node} exit={status}")
+
+
+class PresetCancelled(SystemExit):
+    """A signal cancellation, distinct from an ordinary preset failure."""
+
+
+def _publish_upgrade_output(raw_log: Path, raw_junit: Path, report_path: Path,
+                            environment: dict[str, str], fixed_digests: set[str]) -> None:
+    """Publish sanitized upgrade pytest output and a structurally stripped JUnit."""
+    if raw_log.exists():
+        trusted = _upgrade_trusted_digests(environment, fixed_digests)
+        text = _upgrade_redaction_text(raw_log.read_text(encoding="utf-8", errors="replace"),
+                                       environment, trusted)
+        # The fixed values come from host preflight, not guest log fields.
+        if trusted:
+            text += "\nverified_input_sha256=" + ",".join(sorted(trusted)) + "\n"
+        (report_path / "pytest.log").write_text(text, encoding="utf-8")
+    # JUnit is structurally stripped by the common publisher; use a nonexistent
+    # log path so it cannot overwrite the upgrade-sanitized pytest output.
+    _publish_gate_output(raw_junit.parent / ".no-raw-upgrade-log", raw_junit, report_path, environment,
+                         upgrade_digests=fixed_digests)
+
+
+def _upgrade_trusted_digests(environment: dict[str, str], fixed_digests: set[str]) -> set[str]:
+    secrets = {value.lower() for key, value in environment.items() if value and
+               re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)}
+    return {digest.lower() for digest in fixed_digests if re.fullmatch(r"[0-9a-f]{64}", digest)
+            and not any(secret in digest.lower() for secret in secrets)}
+
+
+def _upgrade_redaction_text(text: str, environment: dict[str, str], fixed_digests: set[str]) -> str:
+    """Scrub credential-shaped runs, permitting only host-verified package digests."""
+    text = _redacted(text, environment)
+    trusted = _upgrade_trusted_digests(environment, fixed_digests)
+    return re.sub(r"(?i)[0-9a-f]{48,}", lambda m: m.group(0) if len(m.group(0)) == 64 and
+                  m.group(0).lower() in trusted else "[REDACTED]", text)
+
+
+def _publish_gate_output(raw_log: Path, raw_junit: Path, report_path: Path,
+                         environment: dict[str, str], *, upgrade_digests: set[str] | None = None) -> None:
+    """Publish sanitized test output; remove arbitrary XML diagnostic payloads."""
+    secrets = sorted({value for key, value in environment.items()
+                      if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)},
+                     key=len, reverse=True)
+    if raw_log.exists():
+        text = raw_log.read_text(encoding="utf-8", errors="replace")
+        for secret in secrets:
+            text = text.replace(secret, "[REDACTED]")
+        (report_path / "pytest.log").write_text(text, encoding="utf-8")
+    if raw_junit.exists():
+        target = report_path / "junit.xml"
+        try:
+            root = ET.parse(raw_junit).getroot()
+            for element in root.iter():
+                if element.tag not in {"testsuites", "testsuite", "testcase", "failure", "error", "skipped"}:
+                    element.clear()
+                    continue
+                for name in list(element.attrib):
+                    if name not in {"classname", "name", "tests", "errors", "failures", "skipped"}:
+                        del element.attrib[name]
+                for name, value in element.attrib.items():
+                    if upgrade_digests is not None:
+                        value = _upgrade_redaction_text(value, environment, upgrade_digests)
+                    else:
+                        for secret in secrets:
+                            value = value.replace(secret, "[REDACTED]")
+                    element.attrib[name] = value
+                element.text = None
+                element.tail = None
+            ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
+        except ET.ParseError:
+            target.write_text("invalid JUnit report\n", encoding="utf-8")
+
+
+def _log_snapshot(root: Path) -> dict[Path, tuple[int, int]]:
+    """Remember pre-existing test log versions without deleting user files."""
+    return {path.relative_to(root): (path.stat().st_mtime_ns, path.stat().st_size)
+            for path in root.rglob("*") if path.is_file() and not path.is_symlink()}
+
+
+def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[int, int]],
+                       environment: dict[str, str], *, upgrade_digests: set[str] | None = None) -> None:
+    secrets = [value for key, value in environment.items()
+               if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+    fragments = set(secrets)
+    fragments.update(re.sub(r"[^A-Za-z0-9_.-]+", "_", secret).strip("_") for secret in secrets)
+    fragments.discard("")
+    for relative, version in _log_snapshot(root).items():
+        if before.get(relative) == version:
+            continue
+        source = root / relative
+        if not source.resolve().is_relative_to(root.resolve()):
+            continue
+        relative_text = str(relative)
+        sensitive_path = (any(fragment in relative_text for fragment in fragments) or
+                          upgrade_digests is not None and bool(re.search(r"(?i)[0-9a-f]{48,}", relative_text)))
+        target = destination
+        for part in relative.parts:
+            # Use distinct safe names for credentials and GitHub-incompatible
+            # components, such as listings named after a temp-file glob.
+            if sensitive_path or re.search(r'[":<>|*?\r\n]', part):
+                part = hashlib.sha256(os.fsencode(part)).hexdigest()
+                # Digest-only path components also cover very short known
+                # credentials; if a digest itself collides with one, fail closed.
+                if any(fragment in part for fragment in fragments):
+                    raise ValueError("cannot safely publish export path")
+            target /= part
+        # The upload includes the preset and fixed export prefix too, not just
+        # the source-derived suffix. Never create a sensitive artifact path.
+        artifact_path = str(Path(destination.parent.parent.name) / destination.parent.name /
+                            destination.name / target.relative_to(destination))
+        if any(secret in artifact_path for secret in secrets):
+            raise ValueError("cannot safely publish export path")
+        if target.exists():
+            raise ValueError("export path collision")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = source.read_text(encoding="utf-8", errors="replace")
+        if upgrade_digests is not None:
+            text = _upgrade_redaction_text(text, environment, upgrade_digests)
+        else:
+            for secret in secrets:
+                text = text.replace(secret, "[REDACTED]")
+        target.write_text(text, encoding="utf-8")
+
+
+def _new_log_destination(report_path: Path) -> Path:
+    """Never reuse a previous invocation's exported diagnostic logs."""
+    root = report_path / "joblens-output-logs"
+    root.mkdir(parents=True, exist_ok=True)
+    destination = Path(tempfile.mkdtemp(prefix="run-", dir=root))
+    secrets = [value for key, value in os.environ.items()
+               if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+    if any(secret in f"{report_path.name}/{root.name}/{destination.name}" for secret in secrets):
+        destination.rmdir()
+        raise ValueError("cannot safely publish export path")
+    return destination
+
+
+def _handoff_cleanup_state(path: Path) -> None:
+    """Hand off only this invocation's failed private state, never credentials."""
+    target = os.environ.get("JOBLENS_GATE_CLEANUP_HANDOFF")
+    if not target:
+        return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    fd = os.open(target, flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as output:
+        output.write(str(path) + "\n")
+
+
+def _defer_workflow_cleanup() -> None:
+    """Mark this workflow invocation unsafe for automatic VM cleanup."""
+    handoff = os.environ.get("JOBLENS_GATE_CLEANUP_HANDOFF")
+    if not handoff:
+        return
+    armed = Path(handoff + ".armed")
+    if armed.is_dir() and not armed.is_symlink():
+        armed.rmdir()
+    fd = os.open(handoff + ".defer", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+
+
+def _save_cleanup_topology(path: Path) -> None:
+    """Save only Vagrantfile topology inputs as data for a later cleanup step."""
+    nodes = os.environ.get("JOBLENS_NODES", "").split(",")
+    if not nodes or any(not re.fullmatch(r"[a-z0-9_-]+", node) for node in nodes):
+        raise ValueError("invalid Vagrant node list")
+    names = {"JOBLENS_NODES", "BOX_VERSION", "BOOT_TIMEOUT"}
+    names.update(f"{node.upper()}_{suffix}" for node in nodes
+                 for suffix in ("BOX", "CPUS", "MEMORY", "DISK", "IP"))
+    values = {name: os.environ[name] for name in names if name in os.environ}
+    missing = names - {"BOX_VERSION", "BOOT_TIMEOUT"} - values.keys()
+    if missing:
+        raise ValueError("missing Vagrant topology inputs")
+    fd = os.open(path / "cleanup-topology.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(values, output)
+
+
+def retry_private_cleanup(state_path: Path) -> None:
+    """Restore allowlisted topology data and retry only the named private state."""
+    if state_path.is_symlink() or not state_path.is_dir():
+        fatal("invalid cleanup state")
+    try:
+        data = json.loads((state_path / "cleanup-topology.json").read_text(encoding="utf-8"))
+        nodes = data["JOBLENS_NODES"].split(",")
+        if not nodes or any(not re.fullmatch(r"[a-z0-9_-]+", node) for node in nodes):
+            raise ValueError("invalid nodes")
+        names = {"JOBLENS_NODES", "BOX_VERSION", "BOOT_TIMEOUT"}
+        names.update(f"{node.upper()}_{suffix}" for node in nodes
+                     for suffix in ("BOX", "CPUS", "MEMORY", "DISK", "IP"))
+        if (not isinstance(data, dict) or set(data) - names or
+                names - {"BOX_VERSION", "BOOT_TIMEOUT"} - data.keys() or
+                any(not isinstance(value, str) for value in data.values())):
+            raise ValueError("invalid topology data")
+        environment = dict(os.environ)
+        for node in nodes:
+            for suffix in ("BOX", "CPUS", "MEMORY", "DISK", "IP"):
+                environment.pop(f"{node.upper()}_{suffix}", None)
+        for name in ("BOX_VERSION", "BOOT_TIMEOUT"):
+            environment.pop(name, None)
+        environment.update(data)
+        environment["VAGRANT_DOTFILE_PATH"] = str(state_path)
+        code = _run_bounded_group(["vagrant", "destroy", "-f"], cwd=SCRIPT_DIR,
+                                  env=environment, stdout=subprocess.DEVNULL, timeout=DESTROY_TIMEOUT)
+        if code:
+            raise ValueError("destroy failed")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        fatal("private cleanup retry failed")
+
+
+def verify_selected_reports(selector: str, report_root: Path, gate: bool) -> None:
+    """Check exactly the runner-selected presets, without a second glob implementation."""
+    from gate_evidence import require_executed_case
+    matches = selected_presets(selector, gate) if any(char in selector for char in "*?[") else find_presets(name=selector)
+    if not matches:
+        fatal("no selected preset reports")
+    for preset in matches:
+        directory = report_root / preset.stem
+        try:
+            if not (directory / "pytest.log").is_file():
+                raise ValueError("missing pytest log")
+            if gate:
+                result = json.loads((directory / "verdict.json").read_text(encoding="utf-8"))
+                if result.get("result") != "PASS":
+                    raise ValueError("gate verdict not passing")
+                candidate = os.environ.get("JOBLENS_GATE_CANDIDATE_SHA", "").lower()
+                digest = os.environ.get("JOBLENS_GATE_RPM_SHA256", "").lower()
+                if (not re.fullmatch(r"[0-9a-f]{40}", candidate) or
+                        not re.fullmatch(r"[0-9a-f]{64}", digest) or
+                        result.get("candidate_sha") != candidate or result.get("rpm_sha256") != digest):
+                    raise ValueError("gate report provenance does not match this candidate")
+                if (not re.fullmatch(r"joblens-[A-Za-z0-9_.:+~-]+", result.get("installed_nevra") or "") or
+                        not re.fullmatch(r"[A-Za-z0-9_.+~-]+", result.get("worker_kernel") or "")):
+                    raise ValueError("missing guest RPM NEVRA or kernel evidence")
+                from gate_evidence import require_passing_cases
+                require_passing_cases(directory / "junit.xml", result.get("required_cases"))
+            else:
+                require_executed_case(directory / "junit.xml")
+        except (OSError, ValueError, TypeError):
+            fatal("missing or invalid report")
+
+
+def _record_failure_diagnostics(report_path: Path, environment: dict[str, str] | None = None) -> None:
+    """Capture best-effort VM diagnostics while the current VM still exists."""
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            _diagnose_scheduler(os.environ.get("HTCONDOR_ENABLED") == "true",
+                                os.environ.get("SLURM_ENABLED") == "true")
+    except Exception as exc:
+        output.write(f"diagnostics failed: {type(exc).__name__}\n")
+    text = output.getvalue()
+    for key, value in (environment or dict(os.environ)).items():
+        if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I):
+            text = text.replace(value, "[REDACTED]")
+    (report_path / "diagnostics.log").write_text(text, encoding="utf-8")
+
+
+def _validate_guest_publication_paths(report_path: Path | None, state: dict[str, Any],
+                                      environment: dict[str, str]) -> None:
+    """Fail before test output if the newly acquired guest token overlaps artifact paths."""
+    if report_path is None:
+        return
+    secrets = [value for key, value in environment.items()
+               if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+    paths = [report_path.name, *(str(Path(report_path.name) / name) for name in
+             ("junit.xml", "pytest.log", "verdict.json", "diagnostics.log", "joblens-output-logs"))]
+    if "log_destination" in state:
+        paths.append(str(Path(report_path.name) / "joblens-output-logs" / state["log_destination"].name))
+    if any(secret in path for secret in secrets for path in paths):
+        raise ValueError("guest credential overlaps artifact path")
+
+
+def run_preset(preset_name: str, skip_vagrant_up: bool = False,
+               skip_vagrant_destroy: bool = False, gate: bool = False,
+               report_dir: Path | None = None) -> None:
+    """Run one preset, clean it up, and publish a terminal gate verdict."""
+    from gate_evidence import validate_required_cases
+
+    if not validate_name(preset_name):
+        fatal("无效 preset 名称")
+    if gate and report_dir is None:
+        fatal("--gate requires --report-dir")
+    if report_dir is not None:
+        secrets = [value for key, value in os.environ.items()
+                   if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+        protocol = [preset_name, f"{preset_name}/joblens-output-logs",
+                    *(f"{preset_name}/{filename}" for filename in
+                      ("junit.xml", "pytest.log", "verdict.json", "diagnostics.log"))]
+        if any(secret in path for secret in secrets for path in protocol):
+            fatal("unsafe report path")
+    report_path = (Path(report_dir).resolve() / preset_name) if report_dir is not None else None
+    if report_path is not None and (report_path.is_symlink() or (report_path / "joblens-output-logs").is_symlink()):
+        fatal("report directory cannot be a symlink")
+    state: dict[str, Any] = {"gate": gate, "stage": "preset", "vm_possible": False,
+                             "required_cases": [], "case_outcomes": {}, "reason": None,
+                             "candidate_sha": None, "rpm_sha256": None, "installed_nevra": None,
+                             "worker_kernel": None, "evidence_verified": False,
+                             "cleanup_failed": False}
+    error: BaseException | None = None
+    completed = False
+    original_dotfile = os.environ.get("VAGRANT_DOTFILE_PATH")
+    private_state = None
+    destroy_failed = False
+    startup_uncertain = False
+    previous_sigterm = None
+    cancelled: PresetCancelled | None = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        def terminate(signum, frame):
+            nonlocal cancelled
+            cancelled = PresetCancelled(128 + signum)
+            raise cancelled
+        signal.signal(signal.SIGTERM, terminate)
+    try:
+        if report_path is not None:
+            report_path.mkdir(parents=True, exist_ok=True)
+            # Unlink only our protocol outputs; never accept an earlier run's evidence.
+            for filename in ("junit.xml", "pytest.log", "verdict.json", "diagnostics.log"):
+                (report_path / filename).unlink(missing_ok=True)
+            state["log_destination"] = _new_log_destination(report_path)
+        presets = find_presets(name=preset_name)
+        if not presets:
+            raise ValueError("preset not found")
+        if gate or presets[0].is_file():
+            with presets[0].open(encoding="utf-8") as source:
+                data = yaml.safe_load(source)
+        else:
+            data = {}  # Validation in the ordinary path remains authoritative.
+        if not isinstance(data, dict):
+            raise ValueError("preset must be a mapping")
+        joblens = data.get("joblens", {})
+        mode = validate_upgrade_config(joblens)
+        state["mode"] = mode
+        if mode == "upgrade" and not gate:
+            raise ValueError("upgrade requires --gate and disposable VMs")
+        if gate:
+            (report_path / "pytest.log").write_text("pytest not started\n", encoding="utf-8")
+            for env_name, field, length in (("JOBLENS_GATE_CANDIDATE_SHA", "candidate_sha", 40),
+                                             ("JOBLENS_GATE_RPM_SHA256", "rpm_sha256", 64)):
+                value = os.environ.get(env_name, "")
+                if not re.fullmatch(rf"[0-9a-fA-F]{{{length}}}", value):
+                    raise ValueError(f"missing or invalid {env_name}")
+                state[field] = value.lower()
+            if os.environ.get("DRY_RUN", "0") == "1":
+                state["stage"] = "dry_run"
+                raise ValueError("DRY_RUN cannot produce gate evidence")
+            if skip_vagrant_up or skip_vagrant_destroy or os.environ.get("KEEP_VMS", "0") == "1":
+                raise ValueError("gate requires isolated, disposable VMs")
+            required = data.get("tests", {}).get("required_cases")
+            validate_required_cases(required)
+            state["required_cases"] = required
+            secrets = [value for key, value in os.environ.items()
+                       if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+            if any(secret in node for node in required for secret in secrets):
+                raise ValueError("required case overlaps sensitive input")
+            for node in required:
+                path = SCRIPT_DIR / node.split("::", 1)[0]
+                if not path.is_file() or not path.resolve().is_relative_to((SCRIPT_DIR / "test_cases").resolve()):
+                    raise ValueError(f"required test file missing or outside test_cases: {node}")
+            candidate = gate_candidate_rpm(data.get("joblens", {}).get("rpm_path", ""), state["rpm_sha256"])
+            if mode == "upgrade":
+                state["baseline_config"] = joblens
+                state["baseline_rpm"] = prepare_baseline(joblens)
+                verify_upgrade_candidate(candidate)
+        managed_disposable = (bool(os.environ.get("JOBLENS_GATE_CLEANUP_HANDOFF")) and
+                              not skip_vagrant_up and not skip_vagrant_destroy and
+                              os.environ.get("KEEP_VMS", "0") != "1")
+        if gate or managed_disposable:
+            private_state = Path(tempfile.mkdtemp(prefix="joblens-vagrant-"))
+            state["private_state"] = private_state
+            os.environ["VAGRANT_DOTFILE_PATH"] = str(private_state)
+        _run_preset_body(preset_name, skip_vagrant_up, state, report_path)
+        completed = not gate or state["evidence_verified"]
+    except BaseException as exc:
+        error = exc
+        if isinstance(exc, OwnedJobsCleanupUncertain):
+            state["cleanup_failed"] = True
+            state["reason"] = "pytest job cleanup unconfirmed"
+        if isinstance(exc, StartupGroupUncertain):
+            startup_uncertain = True
+            state["cleanup_failed"] = True
+            state["reason"] = "startup group cleanup uncertain"
+        if not state["reason"]:
+            # Do not serialize exception text: it may contain credentials or remote output.
+            if isinstance(exc, SSHConfigError):
+                state["reason"] = str(exc)
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                state["reason"] = f"{state.get('step', state['stage'])} timeout"
+            elif isinstance(exc, subprocess.CalledProcessError):
+                state["reason"] = f"{state.get('step', state['stage'])} exit={exc.returncode}"
+            else:
+                state["reason"] = f"{type(exc).__name__} during {state['stage']}"
+        print(f"✗ {state['reason']}", file=sys.stderr, flush=True)
+    finally:
+        if not gate and report_path is not None and "logs_before" in state:
+            try:
+                _copy_changed_logs(RUNTIME_DIR / "joblens-output-logs", state["log_destination"],
+                                   state["logs_before"], state.get("redaction_env", dict(os.environ)))
+            except BaseException as exc:
+                if error is None:
+                    error, state["stage"], state["reason"] = exc, "evidence", "log collection failed"
+        if error is not None and state["vm_possible"] and report_path is not None:
+            try:
+                if state.get("redaction_env") is None or state.get("mode") == "upgrade":
+                    (report_path / "diagnostics.log").write_text(
+                        "Guest diagnostics withheld: guest credential unavailable.\n", encoding="utf-8")
+                else:
+                    _record_failure_diagnostics(report_path, state.get("redaction_env"))
+            except BaseException as exc:
+                print(f"⚠ diagnostics failed: {type(exc).__name__}", file=sys.stderr)
+        if error is not None and state.get("mode") == "upgrade" and state["vm_possible"]:
+            try:
+                candidate = gate_candidate_rpm(os.environ["UNIFIED_RPM_PATTERN"], state["rpm_sha256"])
+                state["installed_nevra"], state["worker_kernel"] = guest_upgrade_identity(candidate.name)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                pass  # The candidate may not have installed; never alter the failed verdict.
+        if startup_uncertain:
+            destroy_failed = True
+            print("⚠ startup group cleanup uncertain; VM state retained, automatic destroy deferred", file=sys.stderr)
+            try:
+                _defer_workflow_cleanup()
+            except OSError:
+                print("⚠ could not write workflow cleanup defer marker", file=sys.stderr)
+            if private_state:
+                print(f"⚠ Vagrant state retained for cleanup: {private_state}", file=sys.stderr)
+        elif state["vm_possible"] and not (skip_vagrant_destroy or os.environ.get("KEEP_VMS", "0") == "1"):
+            print("=== Phase 8/9: 清理 ===", flush=True)
+            try:
+                command = ["vagrant", "destroy", "-f"]
+                code = _run_bounded_group(command, cwd=SCRIPT_DIR, env=dict(os.environ),
+                                          stdout=subprocess.DEVNULL, timeout=DESTROY_TIMEOUT)
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
+            except BaseException as exc:
+                destroy_failed = True
+                state["cleanup_failed"] = True
+                print(f"⚠ vagrant destroy failed: {type(exc).__name__}", file=sys.stderr)
+                if private_state:
+                    print(f"⚠ Vagrant state retained for cleanup: {private_state}", file=sys.stderr)
+                    try:
+                        _handoff_cleanup_state(private_state)
+                    except OSError:
+                        print("⚠ cleanup handoff failed", file=sys.stderr)
+                if error is None:
+                    error = exc
+                    state["stage"] = "cleanup"
+                    state["reason"] = "vagrant destroy failed"
+        elif state["vm_possible"]:
+            print("KEEP_VMS=1 — 跳过 VM 销毁")
+        if private_state is not None and not destroy_failed:
+            try:
+                shutil.rmtree(private_state)
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+                    state["stage"] = "cleanup"
+                    state["reason"] = "temporary state cleanup failed"
+        if original_dotfile is None:
+            os.environ.pop("VAGRANT_DOTFILE_PATH", None)
+        else:
+            os.environ["VAGRANT_DOTFILE_PATH"] = original_dotfile
+        if gate and report_path is not None:
+            passed = completed and error is None and cancelled is None
+            verdict = {"preset": preset_name, "candidate_sha": state["candidate_sha"],
+                       "rpm_sha256": state["rpm_sha256"],
+                       "installed_nevra": state["installed_nevra"], "worker_kernel": state["worker_kernel"],
+                       "result": "PASS" if passed else "FAIL",
+                       "required_cases": [_redacted(node, state.get("redaction_env", dict(os.environ))) for node in state["required_cases"]],
+                       "case_outcomes": {_redacted(node, state.get("redaction_env", dict(os.environ))): outcome
+                                         for node, outcome in state["case_outcomes"].items()},
+                       "failure_stage": state["stage"] if not passed else None,
+                       "reason": state["reason"] or ("execution incomplete" if not passed else None),
+                       "cleanup_failed": state["cleanup_failed"]}
+            try:
+                (report_path / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
+            except OSError as exc:
+                print(f"FATAL: cannot write verdict: {exc}", file=sys.stderr)
+                error = error or exc
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+    if error:
+        if cancelled is not None:
+            raise cancelled
+        if startup_uncertain and isinstance(error.__cause__, KeyboardInterrupt):
+            raise error.__cause__
+        if isinstance(error, KeyboardInterrupt):
+            raise error
+        if isinstance(error, PresetCancelled):
+            raise error
+        if destroy_failed and not gate and private_state is not None:
+            raise ReuseCleanupUncertain(1) from error
+        if isinstance(error, (PreflightCleanupUncertain, OwnedJobsCleanupUncertain)):
+            raise ReuseCleanupUncertain(1) from error
+        if startup_uncertain:
+            raise PresetCancelled(1) from error
+        raise SystemExit(1) from error
+    if cancelled is not None:
+        raise cancelled
+    if not completed:
+        raise SystemExit(1)
+    print(f"\n  run_preset '{preset_name}' 完成 ✓")
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1421,22 +2501,58 @@ def main():
         valid = validate_preset(yaml_path)
         sys.exit(0 if valid else 1)
 
-    args = parser.parse_args()
+    if len(sys.argv) == 3 and sys.argv[1] == "cleanup-private":
+        retry_private_cleanup(Path(sys.argv[2]))
+        return
 
+    if len(sys.argv) == 5 and sys.argv[1] == "verify-reports":
+        verify_selected_reports(sys.argv[2], Path(sys.argv[3]), sys.argv[4] == "1")
+        return
+
+    args = parser.parse_args()
+    if args.gate and args.report_dir is None:
+        parser.error("--gate requires --report-dir")
     if args.list:
         list_presets()
     elif args.match:
-        matches = find_presets(pattern=args.match)
+        secrets = [value for key, value in os.environ.items()
+                   if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
+        if args.report_dir is not None and any(secret in args.match for secret in secrets):
+            fatal("unsafe report path")
+        matches = selected_presets(args.match, args.gate)
         if not matches:
             sys.exit(1)
+        root = args.report_dir.resolve() if args.report_dir is not None else None
+        directories = []
+        for preset in matches:
+            if any(secret in preset.stem for secret in secrets):
+                fatal("unsafe report path")
+            validation_output = io.StringIO()
+            with contextlib.redirect_stderr(validation_output):
+                valid = validate_name(preset.stem)
+            if not valid:
+                fatal("invalid matched preset")
+            if root is not None:
+                directory = root / preset.stem
+                if directory.is_symlink() or (directory / "joblens-output-logs").is_symlink():
+                    fatal("report directory cannot be a symlink")
+                if any(secret in str(directory / filename) for secret in secrets for filename in
+                       ("junit.xml", "pytest.log", "verdict.json", "diagnostics.log", "joblens-output-logs")):
+                    fatal("unsafe report path")
+                directories.append(directory)
+        for directory in directories:
+            for filename in ("junit.xml", "pytest.log", "verdict.json", "diagnostics.log"):
+                (directory / filename).unlink(missing_ok=True)
         failed: list[str] = []
-        keep_between_presets = (
+        keep_between_presets = not args.gate and (
             args.keep_vms
             or args.skip_vagrant_destroy
             or os.environ.get("KEEP_VMS", "0") == "1"
         )
         for index, p in enumerate(matches):
             preset_name = p.stem
+            cancelled = False
+            reuse_uncertain = False
             skip_vagrant_up = args.skip_vagrant_up or (keep_between_presets and index > 0)
             print(f"\n{'#' * 60}")
             print(f"# 运行匹配预设: {preset_name}")
@@ -1446,7 +2562,19 @@ def main():
                     preset_name,
                     skip_vagrant_up=skip_vagrant_up,
                     skip_vagrant_destroy=args.skip_vagrant_destroy or args.keep_vms,
+                    gate=args.gate,
+                    report_dir=args.report_dir,
                 )
+            except PresetCancelled:
+                cancelled = True
+                raise
+            except KeyboardInterrupt:
+                cancelled = True
+                raise
+            except ReuseCleanupUncertain:
+                reuse_uncertain = True
+                failed.append(preset_name)
+                print("FATAL: cleanup unconfirmed; refusing to start another preset", file=sys.stderr)
             except SystemExit as e:
                 code = e.code if isinstance(e.code, int) else 1
                 if code != 0:
@@ -1454,19 +2582,31 @@ def main():
                     print(f"✗ 匹配预设失败: {preset_name} (exit={code})", file=sys.stderr)
                 else:
                     print(f"✓ 匹配预设完成: {preset_name}")
+                if args.gate and args.report_dir is not None:
+                    verdict_file = args.report_dir / preset_name / "verdict.json"
+                    try:
+                        cleanup_failed = json.loads(verdict_file.read_text(encoding="utf-8")).get("cleanup_failed")
+                    except (OSError, ValueError):
+                        cleanup_failed = True
+                    if cleanup_failed:
+                        print("FATAL: cleanup uncertain; refusing to start another preset", file=sys.stderr)
+                        break
             finally:
-                if keep_between_presets and index < len(matches) - 1:
+                if not cancelled and not reuse_uncertain and keep_between_presets and index < len(matches) - 1:
                     try:
                         cleanup_runtime_state(f"预设 {preset_name} 结束，准备运行下一个匹配预设")
                     except Exception as e:
                         print(f"⚠ 预设间运行时清理异常 (非致命, 已跳过): {e}", file=sys.stderr)
+            if reuse_uncertain:
+                break
         if failed:
             print(f"FATAL: {len(failed)} 个匹配预设失败: {', '.join(failed)}", file=sys.stderr)
             sys.exit(1)
     elif args.name:
         run_preset(args.name,
                    skip_vagrant_up=args.skip_vagrant_up,
-                   skip_vagrant_destroy=args.skip_vagrant_destroy or args.keep_vms)
+                   skip_vagrant_destroy=args.skip_vagrant_destroy or args.keep_vms,
+                   gate=args.gate, report_dir=args.report_dir)
     else:
         parser.print_help()
         sys.exit(1)

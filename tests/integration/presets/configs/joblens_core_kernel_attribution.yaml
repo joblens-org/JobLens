@@ -1,0 +1,38 @@
+lens_config:
+  rpc_socket_path: /var/JobLens/rpc.sock
+  lock_path: /var/JobLens/JobLens.lock
+  max_collector_threads: 2
+  log_level: debug
+job_registry_config:
+  job_db_path: /var/JobLens/job.db
+  auto_discovery_types: [condor, slurm]
+  reconcile_interval_sec: 5
+condor_job_watcher:
+  auto_add: default
+  auto_add_collectors: [new_io_usage]
+slurm_job_watcher:
+  auto_add: default
+  auto_add_collectors: [new_io_usage]
+collectors_config:
+  enable_collector_perf: false
+  default_freq: 1
+  default_use_writers: [file_writer]
+  collectors:
+    - {name: new_io_usage, type: NewIOUsageCollector, config: new_io_usage_config}
+new_io_usage_config:
+  freq: 1
+  include_process_details: true
+  outputs: {text: [file_writer]}
+writers_config:
+  enable_writer_perf: false
+  buffer_capacity: 256
+  writers:
+    - {name: file_writer, type: FileWriter, config: file_writer_config}
+file_writer_config:
+  path: /var/log/joblens/output.log
+service_registry:
+  enabled: false
+config_manager:
+  enabled: false
+rule_manager:
+  enabled: false
