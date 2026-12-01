@@ -39,8 +39,22 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs:
+      candidate_sha:
+        required: true
+        type: string
+      plan_artifact:
+        required: true
+        type: string
+      rpm_artifact:
+        required: true
+        type: string
+      profiles_json:
+        required: true
+        type: string
   pull_request:
-    branches: [main, develop]
+    branches: [main]
     paths:
       - 'src/**'
       - 'include/**'
@@ -52,6 +66,7 @@ on:
 
 jobs:
   integration-test:
+    if: inputs.candidate_sha == ''
     name: Integration Test (KVM + Vagrant)
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -242,3 +257,130 @@ jobs:
             done < "${JOBLENS_GATE_CLEANUP_HANDOFF}"
           fi
           echo "仅处理已交接的本次私有 VM 状态；其他状态保留"
+
+  gate-vm:
+    if: inputs.candidate_sha != ''
+    name: Gate VM (${{ matrix.check_id }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        check_id: ${{ fromJSON(inputs.profiles_json) }}
+    env:
+      VAGRANT_DEFAULT_PROVIDER: libvirt
+      KEEP_VMS: '0'
+      JOBLENS_GATE_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      CHECK_ID: ${{ matrix.check_id }}
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact }}
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.rpm_artifact }}
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Set up isolated test tools
+        run: |
+          set -euo pipefail
+          sudo bash scripts/install-integration-deps.sh
+          test -c /dev/kvm
+          kvm-ok
+          virsh -c qemu:///system list --all
+          [[ -z "$(virsh -c qemu:///system list --all --name | tr -d '[:space:]')" ]]
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          python3 -m pip install -r tests/integration/requirements.txt
+      - name: Verify candidate and resolve selected preset
+        id: prepare_gate
+        env:
+          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/vm-cleanup
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts/ci')
+          from develop_gate import rpm_manifest
+          plan = Path(os.environ['RUNNER_TEMP']) / 'plan/plan.json'
+          digest = rpm_manifest(Path(os.environ['RUNNER_TEMP']) / 'candidate', os.environ['JOBLENS_GATE_CANDIDATE_SHA'], hashlib.sha256(plan.read_bytes()).hexdigest())
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write('JOBLENS_GATE_RPM_SHA256=' + digest + '\n')
+          PY
+          preset=$(python3 scripts/ci/develop_gate.py vm-resolve --plan "$RUNNER_TEMP/plan/plan.json" --check-id "$CHECK_ID")
+          echo "preset=$preset" >> "$GITHUB_OUTPUT"
+          mkdir -p tests/integration/rpms "$RUNNER_TEMP/vm-report" "$RUNNER_TEMP/vm-evidence"
+          cp "$RUNNER_TEMP"/candidate/*.rpm tests/integration/rpms/
+          mkdir "$JOBLENS_GATE_CLEANUP_HANDOFF.armed"
+      - name: Run strict preset and validate reports
+        working-directory: tests/integration
+        env:
+          PRESET: ${{ steps.prepare_gate.outputs.preset }}
+          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/vm-cleanup
+        run: |
+          set -euo pipefail
+          python3 ./run_preset.py "$PRESET" --gate --report-dir "$RUNNER_TEMP/vm-report"
+          python3 ./run_preset.py verify-reports "$PRESET" "$RUNNER_TEMP/vm-report" 1
+      - name: Host diagnostics on failure
+        if: failure()
+        run: |
+          mkdir -p "$RUNNER_TEMP/vm-report"
+          {
+            echo 'Host diagnostics:'
+            for tool in vagrant virsh python3; do
+              if command -v "$tool" >/dev/null 2>&1; then
+                timeout 10s "$tool" --version || true
+              else
+                echo "$tool unavailable"
+              fi
+            done
+            if [ -c /dev/kvm ]; then echo '/dev/kvm present'; else echo '/dev/kvm unavailable'; fi
+            timeout 15s virsh -c qemu:///system list --all || true
+          } > "$RUNNER_TEMP/vm-report/host-diagnostics.log" 2>&1
+      - name: Cleanup only handed-off private VM state
+        id: gate_cleanup
+        if: always()
+        env:
+          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/vm-cleanup
+        working-directory: tests/integration
+        run: |
+          set -euo pipefail
+          [[ ! -e "$JOBLENS_GATE_CLEANUP_HANDOFF.defer" && ! -L "$JOBLENS_GATE_CLEANUP_HANDOFF.defer" ]]
+          [[ -d "$JOBLENS_GATE_CLEANUP_HANDOFF.armed" ]]
+          if [[ -f "$JOBLENS_GATE_CLEANUP_HANDOFF" ]]; then
+            while IFS= read -r state; do
+              [[ -n "$state" && -d "$state" && ! -L "$state" ]]
+              timeout --kill-after=5s 130s python3 ./run_preset.py cleanup-private "$state"
+            done < "$JOBLENS_GATE_CLEANUP_HANDOFF"
+          fi
+          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
+          [[ -z ${domains//[[:space:]]/} ]]
+          echo 'VM domains after cleanup: 0'
+      - name: Create passing VM evidence after cleanup
+        if: ${{ success() && steps.gate_cleanup.outcome == 'success' }}
+        run: |
+          PYTHONPATH=tests/integration python3 scripts/ci/develop_gate.py vm-record --plan "$RUNNER_TEMP/plan/plan.json" --package-dir "$RUNNER_TEMP/candidate" --report-dir "$RUNNER_TEMP/vm-report" --check-id "$CHECK_ID" --output "$RUNNER_TEMP/vm-evidence/$CHECK_ID.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-evidence-${{ github.run_attempt }}-${{ matrix.check_id }}
+          path: ${{ runner.temp }}/vm-evidence
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-vm-diagnostics-${{ github.run_attempt }}-${{ matrix.check_id }}
+          path: ${{ runner.temp }}/vm-report
+          if-no-files-found: warn

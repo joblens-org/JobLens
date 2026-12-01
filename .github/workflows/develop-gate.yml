@@ -1,0 +1,271 @@
+name: JobLens
+
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      python_fast: ${{ steps.plan.outputs.python_fast }}
+      core_fast: ${{ steps.plan.outputs.core_fast }}
+      rpm_el9: ${{ steps.plan.outputs.rpm_el9 }}
+      kernel: ${{ steps.plan.outputs.kernel }}
+      vm: ${{ steps.plan.outputs.vm }}
+      profiles: ${{ steps.plan.outputs.profiles }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Create immutable candidate plan
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install PyYAML
+          python3 scripts/ci/develop_gate.py classify --base "$BASE_SHA" --candidate "$CANDIDATE_SHA" > "$RUNNER_TEMP/plan.json"
+          python3 scripts/ci/develop_gate.py outputs --plan "$RUNNER_TEMP/plan.json" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+
+  python_fast:
+    needs: scope
+    if: needs.scope.outputs.python_fast == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Run Python checks in EL9 Python 3.9 and modern harness Python
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/python-evidence"
+          export PYTHONDONTWRITEBYTECODE=1
+          sudo apt-get update
+          apt-cache policy rpm rpm2cpio cpio libleveldb1d
+          sudo apt-get install -y rpm cpio rpm2cpio libleveldb-dev
+          python3 -c 'import ctypes,ctypes.util; path=ctypes.util.find_library("leveldb"); assert path; ctypes.CDLL(path); print("leveldb:", path)'
+          python3 -m pip install -r tests/integration/requirements.txt
+          docker run -d --name jlg-trigger -v "$PWD:$PWD:ro" -v /tmp:/tmp -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$PWD" almalinux:9 sleep infinity
+          trap 'docker rm -f jlg-trigger >/dev/null; sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/python-evidence"' EXIT
+          docker exec jlg-trigger bash -c '
+            set -euo pipefail
+            dnf install -y python3 python3-pip python3-devel gcc openssl-devel libffi-devel
+            python3 -m venv /opt/trigger-venv
+            /opt/trigger-venv/bin/pip install --require-hashes -r trigger/requirements.lock
+            /opt/trigger-venv/bin/pip install "pytest>=7,<9"
+          '
+          printf '#!/bin/sh\nexec docker exec -e PYTHONPATH -e PYTHONDONTWRITEBYTECODE jlg-trigger /opt/trigger-venv/bin/python "$@"\n' > "$RUNNER_TEMP/trigger-python"
+          chmod +x "$RUNNER_TEMP/trigger-python"
+          JOBLENS_TRIGGER_PYTHON="$RUNNER_TEMP/trigger-python" PYTHONPATH=tests/integration python3 scripts/ci/run_gate_slot.py python --plan "$RUNNER_TEMP/plan/plan.json" --evidence-dir "$RUNNER_TEMP/python-evidence"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/python-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-evidence-${{ github.run_attempt }}-python
+          path: ${{ runner.temp }}/python-evidence
+          if-no-files-found: error
+
+  core_fast:
+    needs: scope
+    if: needs.scope.outputs.core_fast == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+      - name: Build and execute selected native suites
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/core-evidence"
+          export PYTHONDONTWRITEBYTECODE=1
+          GIT_COMMON=$(git rev-parse --path-format=absolute --git-common-dir)
+          docker run --rm --privileged -v "$PWD:/workspace" -v "$GIT_COMMON:$GIT_COMMON:ro" -v "$RUNNER_TEMP:/gate" -w /workspace almalinux:9 bash -c '
+            set -euo pipefail
+            export PYTHONDONTWRITEBYTECODE=1
+            export HOME=/gate/core-home
+            mkdir -p "$HOME"
+            bash scripts/install-deps.sh
+            dnf install -y python3-pyyaml rpm-build rpmdevtools cpio
+            git config --global --add safe.directory /workspace
+            cmake --preset rpm-system-deps -B /gate/core-build
+            cmake --build /gate/core-build --parallel 2
+            JOBLENS_GATE_PLAN=/gate/plan/plan.json JOBLENS_GATE_EVIDENCE_DIR=/gate/core-evidence bash tests/integration/run_gate_core.sh /gate/core-build
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-evidence-${{ github.run_attempt }}-core
+          path: ${{ runner.temp }}/core-evidence
+          if-no-files-found: error
+
+  rpm_el9:
+    needs: scope
+    if: needs.scope.outputs.rpm_el9 == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+      - name: Build and verify one unified RPM
+        env:
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/rpm-evidence"
+          mkdir "$RUNNER_TEMP/rpm-source"
+          tar --exclude='./.git' -cf - . | tar -xf - -C "$RUNNER_TEMP/rpm-source"
+          GIT_COMMON=$(git rev-parse --path-format=absolute --git-common-dir)
+          docker run --rm --privileged -e JOBLENS_BUILD_ID="$CANDIDATE_SHA" -v "$PWD:/checkout:ro" -v "$GIT_COMMON:$GIT_COMMON:ro" -v "$RUNNER_TEMP/rpm-source:/workspace" -v "$RUNNER_TEMP:/gate" -w /workspace almalinux:9 bash -c '
+            set -euo pipefail
+            export PYTHONDONTWRITEBYTECODE=1
+            export HOME=/gate/rpm-home
+            mkdir -p "$HOME"
+            bash scripts/install-deps.sh
+            dnf install -y rpm-build rpmdevtools cpio python3 python3-devel python3-pip python3-setuptools python3-wheel python3-pyyaml systemd-rpm-macros
+            bash scripts/build-unified-rpm.sh --preset rpm-system-deps
+            mapfile -t rpms < <(find "$HOME/rpmbuild/RPMS" -type f -name "joblens-[0-9]*.rpm")
+            [[ ${#rpms[@]} -eq 1 ]]
+            bash scripts/verify-unified-rpm.sh "${rpms[0]}"
+            cp "${rpms[0]}" /gate/candidate/
+            git config --global --add safe.directory /checkout
+            cd /checkout
+            python3 scripts/ci/develop_gate.py artifact --plan /gate/plan/plan.json --package-dir /gate/candidate --evidence-dir /gate/rpm-evidence
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: joblens-el9-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-evidence-${{ github.run_attempt }}-rpm
+          path: ${{ runner.temp }}/rpm-evidence
+          if-no-files-found: error
+
+  kernel:
+    needs: scope
+    if: needs.scope.outputs.kernel == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+      - name: Prepare disposable KVM environment
+        run: |
+          sudo bash scripts/install-integration-deps.sh
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml
+      - name: Run real kernel fixtures
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          mkdir "$RUNNER_TEMP/kernel-evidence"
+          bash scripts/ci/run_kernel_vm.sh "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/kernel-evidence" 2>&1 | tee "$RUNNER_TEMP/kernel.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-evidence-${{ github.run_attempt }}-kernel
+          path: ${{ runner.temp }}/kernel-evidence
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kernel.log
+          if-no-files-found: warn
+
+  vm:
+    needs: [scope, rpm_el9]
+    if: needs.scope.outputs.vm == 'true'
+    uses: ./.github/workflows/integration-test.yml
+    with:
+      candidate_sha: ${{ github.sha }}
+      plan_artifact: gate-plan-${{ github.run_attempt }}
+      rpm_artifact: joblens-el9-candidate-${{ github.run_attempt }}
+      profiles_json: ${{ needs.scope.outputs.profiles }}
+
+  gate:
+    name: develop-gate
+    needs: [scope, python_fast, core_fast, rpm_el9, kernel, vm]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: Use Python 3.13 for aggregate plan validation
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install verification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          python3 -m pip install PyYAML
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@v4
+        if: needs.scope.result == 'success' && needs.scope.outputs.rpm_el9 == 'true'
+        with:
+          pattern: gate-evidence-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/evidence
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        if: needs.rpm_el9.result == 'success'
+        with:
+          name: joblens-el9-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/evidence/candidate
+      - name: Verify every required slot and record
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/ci/develop_gate.py verify --plan "$RUNNER_TEMP/plan/plan.json" --needs "$NEEDS_JSON" --evidence-dir "$RUNNER_TEMP/evidence"
