@@ -49,5 +49,6 @@ tests:
     - test_cases/test_08_rule_engine_template.py::test_rule_routes_only_selected_workloads[condor]
     - test_cases/test_08_rule_engine_template.py::test_rule_routes_only_selected_workloads[slurm]
   pytest_files:
+    - test_cases/test_01_health.py
     - test_cases/test_08_rule_engine_template.py
   pytest_args: "-v --tb=short"

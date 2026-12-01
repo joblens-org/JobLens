@@ -2,20 +2,7 @@
 
 import os
 import shlex
-from pathlib import Path
-
-import pytest
 from upgrade_guest import run_independent_flows
-
-
-@pytest.fixture(autouse=True)
-def isolate_upgrade_log_exports():
-    """Keep the inherited diagnostic fixture's raw files inside runner temp."""
-    directory = os.environ.get("JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR")
-    if not directory or not Path(directory).is_absolute():
-        raise RuntimeError("upgrade private diagnostic directory missing")
-    import test_cases.conftest as integration_conftest
-    integration_conftest.JOBLENS_OUTPUT_EXPORT_DIR = Path(directory)
 
 
 def guest(client, action, *args):

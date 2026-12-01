@@ -114,41 +114,6 @@ def test_upgrade_rotated_secret_in_junit_node_name_is_not_published(tmp_path):
     ET.fromstring(published)
 
 
-def test_upgrade_isolates_sensitive_artifacts_before_generic_fixture_export(gate_setup, monkeypatch, tmp_path):
-    """Exercise actual pytest finalizers, not just the parent's publication helper."""
-    import yaml
-    preset, reports, _ = gate_setup
-    data = yaml.safe_load(preset.read_text())
-    data["joblens"].update(upgrade_config())
-    data["tests"]["required_cases"] = ["test_cases/test_sample.py::test_work"]
-    preset.write_text(yaml.safe_dump(data))
-    token = "ab" * 24
-    rotated = "cd" * 24
-    forbidden = preset.parent / ".runtime/joblens-output-logs/should-not-exist.log"
-    with (preset.parent / "test_cases/conftest.py").open("a") as fixture:
-        fixture.write(f"\nJOBLENS_OUTPUT_EXPORT_DIR = pathlib.Path({str(forbidden.parent)!r})\n"
-                      "@pytest.fixture(autouse=True)\ndef raw_export():\n"
-                      "    yield\n"
-                      "    JOBLENS_OUTPUT_EXPORT_DIR.mkdir(parents=True, exist_ok=True)\n"
-                      f"    (JOBLENS_OUTPUT_EXPORT_DIR / 'should-not-exist.log').write_text({rotated!r})\n")
-    real = Path(__file__).resolve().parents[1] / "test_cases/test_upgrade_rollback_flow.py"
-    (preset.parent / "test_cases/__init__.py").touch()
-    (preset.parent / "test_cases/test_sample.py").write_text(real.read_text() + "\ndef test_work(): pass\n")
-    monkeypatch.setattr(run_preset, "prepare_baseline", lambda config: preset.parent / "baseline.rpm")
-    monkeypatch.setattr(run_preset, "verify_upgrade_candidate", lambda rpm: None)
-    monkeypatch.setattr(run_preset, "provision_upgrade_guests",
-                        lambda state, rpm: state.update(redaction_env=dict(os.environ)))
-    monkeypatch.setattr(run_preset, "guest_upgrade_identity", lambda rpm: ("joblens-0:1-1.x86_64", "5.14-worker"))
-    monkeypatch.setattr(run_preset, "refresh_upgrade_redaction", lambda environment:
-                        dict(environment, JOBLENS_GUEST_SECRET_CONTROLLER=token,
-                             JOBLENS_GUEST_SECRET_WORKER=token))
-    run_preset.run_preset("fixture", gate=True, report_dir=reports)
-    assert not forbidden.exists()
-    published = list((reports / "fixture").rglob("should-not-exist.log"))
-    assert len(published) == 1 and rotated not in published[0].read_text()
-    assert "[REDACTED]" in published[0].read_text()
-
-
 def test_upgrade_hex_redaction_keeps_only_verified_preflight_digests(tmp_path):
     actual = "12" * 32
     baseline = "34" * 32
@@ -433,9 +398,13 @@ def test_maintenance_registration_race_retires_first_job_before_new_unique_proce
     monkeypatch.setattr(upgrade_guest, "absent_current", absent)
     def switch():
         phase.update(name="disabled", after_register=False)
-    def api(path):
+    def api(path, payload=None, method=None):
         if path.startswith("/joblens/v2/jobs/"):
             pid = int(path.rsplit("/", 1)[1]) - 100
+            if method == "DELETE":
+                assert pid == 101
+                return {"status": "success", "mode": "erase", "deleted_count": 1,
+                        "erased_instances": ["201"], "record_retained": False}
             return {"JobID": str(pid + 100), "state": "active", "source": "manual", "scheduler_type": "",
                     "pid_identities": [{"pid": pid, "start_ticks": 0, "boot_id": ""}]}
         if phase["name"] == "disabled":

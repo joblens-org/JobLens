@@ -383,7 +383,8 @@ def verify_maintenance_checkpoint_control(switch_to_disabled, valid_timeout=20, 
     if observe_seconds < 30:
         raise ValueError("maintenance observation must cover the 30 second default")
     registration_deadline = time.monotonic() + valid_timeout
-    last_pid = None
+    used_pids = set()
+    used_ids = set()
     while True:
         if time.monotonic() >= registration_deadline:
             raise RuntimeError("valid maintenance registration race budget exhausted")
@@ -391,10 +392,14 @@ def verify_maintenance_checkpoint_control(switch_to_disabled, valid_timeout=20, 
         valid_id = None
         raced = False
         try:
-            if valid.pid == last_pid:
+            if valid.pid in used_pids:
                 raise ValueError("maintenance retry reused a process PID")
+            used_pids.add(valid.pid)
             initial = _control_store_status()
             valid_id = current_register(valid.pid)
+            if type(valid_id) is not int or valid_id <= 0 or valid_id in used_ids:
+                raise ValueError("maintenance retry reused or produced an invalid JobID")
+            used_ids.add(valid_id)
             _control_job_identity(valid_id, valid.pid, valid_ticks)
             store = _control_store_status()
             if store["sync_commits"] < initial["sync_commits"]:
@@ -418,7 +423,11 @@ def verify_maintenance_checkpoint_control(switch_to_disabled, valid_timeout=20, 
         if not raced:
             break
         print("maintenance_control_registration_raced_checkpoint=true", flush=True)
-        last_pid = valid.pid
+        result = api(f"/joblens/v2/jobs/{valid_id}", method="DELETE")
+        if (result.get("status") != "success" or result.get("mode") != "erase" or
+                result.get("deleted_count") != 1 or result.get("erased_instances") != [str(valid_id)] or
+                result.get("record_retained") is not False):
+            raise ValueError("raced maintenance control deletion was not accepted")
         wait("retire raced maintenance control", lambda: absent_current(valid_id), valid_timeout)
 
     switch_to_disabled()

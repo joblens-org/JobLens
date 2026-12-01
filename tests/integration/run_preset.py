@@ -1470,11 +1470,12 @@ def verify_upgrade_candidate(rpm: Path) -> None:
     """Run the existing package check and compare the complete BPF object set."""
     root = SCRIPT_DIR.parents[1]
     subprocess.run(["bash", str(root / "scripts/verify-unified-rpm.sh"), str(rpm)], check=True)
-    # CMake NAME_WE strips the longest extension (.bpf.c), then appends .bpf.o.
-    expected = {p.name.removesuffix(".bpf.c") + ".bpf.o" for p in (root / "src/ebpf").glob("*.bpf.c")}
+    # CMake NAME_WE removes the longest extension starting at the first dot.
+    expected = [p.name.split(".", 1)[0] + ".bpf.o" for p in (root / "src/ebpf").glob("*.bpf.c")]
     listing = subprocess.run(["rpm", "-qpl", str(rpm)], capture_output=True, text=True, check=True)
-    actual = {Path(line).name for line in listing.stdout.splitlines() if "/bpf_obj/" in line and line.endswith(".bpf.o")}
-    if not expected or actual != expected:
+    actual = [Path(line).name for line in listing.stdout.splitlines() if "/bpf_obj/" in line and line.endswith(".bpf.o")]
+    if (not expected or len(set(expected)) != len(expected) or len(set(actual)) != len(actual) or
+            set(actual) != set(expected)):
         raise ValueError("candidate BPF object set does not match source")
 
 
