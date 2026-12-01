@@ -977,5 +977,3 @@ PARAMS:
   freq       Sampling frequency in Hz, e.g., 0.2 for once every 5 seconds
   summary    Whether to summarize data across all processes (true/false), default false
 ```
-
-<!-- Disposable PR: docs-only scope verification. -->
