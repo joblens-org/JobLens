@@ -423,12 +423,27 @@ def verify_maintenance_checkpoint_control(switch_to_disabled, valid_timeout=20, 
         if not raced:
             break
         print("maintenance_control_registration_raced_checkpoint=true", flush=True)
-        result = api(f"/joblens/v2/jobs/{valid_id}", method="DELETE")
-        if (result.get("status") != "success" or result.get("mode") != "erase" or
-                result.get("deleted_count") != 1 or result.get("erased_instances") != [str(valid_id)] or
-                result.get("record_retained") is not False):
-            raise ValueError("raced maintenance control deletion was not accepted")
-        wait("retire raced maintenance control", lambda: absent_current(valid_id), valid_timeout)
+        try:
+            result = api(f"/joblens/v2/jobs/{valid_id}", method="DELETE")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 503:
+                raise
+            try:
+                error = json.load(exc)
+            except ValueError:
+                raise exc from None
+            if (not isinstance(error, dict) or error.get("code") != "remove_failed" or
+                    not isinstance(error.get("message"), str) or not error["message"].strip()):
+                raise
+            if not absent_current(valid_id):
+                raise
+            print(f"maintenance_control_remove_failed_confirmed_absent=true job={valid_id}", flush=True)
+        else:
+            if (result.get("status") != "success" or result.get("mode") != "erase" or
+                    result.get("deleted_count") != 1 or result.get("erased_instances") != [str(valid_id)] or
+                    result.get("record_retained") is not False):
+                raise ValueError("raced maintenance control deletion was not accepted")
+            wait("retire raced maintenance control", lambda: absent_current(valid_id), valid_timeout)
 
     switch_to_disabled()
     disabled, disabled_ticks = start_workload()

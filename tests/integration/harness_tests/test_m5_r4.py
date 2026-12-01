@@ -1,9 +1,11 @@
 """M5 R4: real pytest import layout and scoped checkpoint-race cleanup."""
 
+import io
 import json
 import os
 import shutil
 import subprocess
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -260,6 +262,194 @@ def test_raced_positive_control_explicitly_deletes_only_created_job_before_retry
     assert phase["registered"] == [101, 102, 103]
     assert stopped == [101, 102, 103]
     assert [(method, path) for method, path in calls if method == "DELETE"] == [("DELETE", "/joblens/v2/jobs/201")]
+
+
+@pytest.fixture
+def naturally_retired_control(monkeypatch):
+    """Drive the real guest control/API code with only OS and HTTP boundaries faked."""
+    state = SimpleNamespace(clock=0.0, started=[], stopped=[], registered=[], calls=[],
+                            phase="valid", delete_seen=False, confirmed_404=False,
+                            delete_status=503,
+                            delete_body=b'{"code":"remove_failed","message":"could not remove instance 201"}',
+                            probe_status=404, probe_body=b'{"code":"job_not_found","message":"not found"}',
+                            probe_responses=None,
+                            identity_error=False)
+    monkeypatch.setattr(upgrade_guest.time, "monotonic", lambda: state.clock)
+    monkeypatch.setattr(upgrade_guest.time, "sleep", lambda delay: setattr(state, "clock", state.clock + delay))
+    monkeypatch.setattr(upgrade_guest, "token", lambda: "fixture-token")
+    monkeypatch.setattr(upgrade_guest, "identity_is_live", lambda pid, ticks: ticks == 9876)
+
+    def start():
+        pid = 101 + len(state.started)
+        if pid == 102:
+            assert state.confirmed_404 and state.stopped == [101]
+        state.started.append(pid)
+        return SimpleNamespace(pid=pid), 9876
+
+    monkeypatch.setattr(upgrade_guest, "start_workload", start)
+    monkeypatch.setattr(upgrade_guest, "stop_workload", lambda process: state.stopped.append(process.pid))
+
+    class Opener:
+        def open(self, request, timeout):
+            assert timeout == 5
+            assert request.get_header("Authorization") == "Bearer fixture-token"
+            assert request.full_url.startswith("http://127.0.0.1:7592/")
+            path = request.full_url.removeprefix("http://127.0.0.1:7592")
+            method = request.get_method()
+            state.calls.append((method, path))
+
+            def response(status, body):
+                stream = io.BytesIO(body)
+                if status != 200:
+                    raise urllib.error.HTTPError(request.full_url, status, "fixture error",
+                                                 {"Content-Type": "application/json"}, stream)
+                return stream
+
+            def ok(payload):
+                return response(200, json.dumps(payload).encode())
+
+            if path == "/joblens/v2/status" and method == "GET":
+                if state.phase == "disabled":
+                    dirty, sync = (1 if 103 in state.registered else 0), 20
+                elif not state.registered:
+                    dirty, sync = 0, 3
+                elif state.registered == [101]:
+                    dirty, sync = 0, 4
+                else:
+                    dirty, sync = (1, 4) if state.clock < 2 else (0, 5)
+                return ok({"store": {"running": True, "migration_complete": True,
+                                      "dirty_records": dirty, "sync_commits": sync}})
+            if path == "/joblens/v2/jobs" and method == "POST":
+                data = json.loads(request.data)
+                pid = data["JobPIDs"][0]
+                assert data == {"type": "job.common", "JobPIDs": [pid], "Lens": ["cpumem_collector"]}
+                state.registered.append(pid)
+                return ok({"JobID": str(pid + 100)})
+            if path.endswith("/collection") and method == "GET":
+                return ok({"desired_collectors": ["cpumem_collector"],
+                           "applied_collectors": ["cpumem_collector"]})
+            if path.startswith("/joblens/v2/jobs/"):
+                job = int(path.rsplit("/", 1)[1])
+                if method == "DELETE":
+                    assert job == 201 and state.registered == [101] and state.stopped == [101]
+                    state.delete_seen = True
+                    return response(state.delete_status, state.delete_body)
+                if job == 201 and state.delete_seen:
+                    status, body = ((state.probe_status, state.probe_body) if state.probe_responses is None
+                                    else state.probe_responses.pop(0))
+                    state.confirmed_404 = status == 404
+                    return response(status, body)
+                if job == 201 and state.identity_error:
+                    return response(503, state.delete_body)
+                return ok({"JobID": str(job), "state": "active", "source": "manual", "scheduler_type": "",
+                           "pid_identities": [{"pid": job - 100, "start_ticks": 0, "boot_id": ""}]})
+            raise AssertionError(f"unexpected API call: {method} {path}")
+
+    monkeypatch.setattr(upgrade_guest.urllib.request, "build_opener", lambda *handlers: Opener())
+    return state
+
+
+def test_raced_control_already_retired_allows_retry_only_after_same_job_404(naturally_retired_control, capsys):
+    state = naturally_retired_control
+
+    def switch():
+        assert state.registered == [101, 102] and state.stopped == [101, 102]
+        state.phase = "disabled"
+
+    upgrade_guest.verify_maintenance_checkpoint_control(switch, valid_timeout=10)
+    output = capsys.readouterr().out
+    assert "maintenance_positive_checkpoint=true job=202 pid=102" in output
+    assert "maintenance_disabled_no_checkpoint=true job=203 pid=103" in output
+    assert "observed_seconds=35.000" in output
+    assert state.registered == [101, 102, 103] and state.stopped == [101, 102, 103]
+    assert state.calls.count(("DELETE", "/joblens/v2/jobs/201")) == 1
+    delete_index = state.calls.index(("DELETE", "/joblens/v2/jobs/201"))
+    assert state.calls[delete_index + 1] == ("GET", "/joblens/v2/jobs/201")
+    assert [call for call in state.calls if call[0] == "DELETE"] == [("DELETE", "/joblens/v2/jobs/201")]
+
+
+@pytest.mark.parametrize(("status", "body"), [
+    (401, b'{"code":"remove_failed","message":"not authorized"}'),
+    (404, b'{"code":"remove_failed","message":"not found"}'),
+    (500, b'{"code":"remove_failed","message":"failure"}'),
+    (503, b'{"code":"rpc_unavailable","message":"core unavailable"}'),
+    (503, b'{"code":"other_remove_failed","message":"failure"}'),
+    (503, b'{"message":"remove_failed"}'),
+    (503, b''),
+    (503, b'{not json'),
+    (503, b'[]'),
+    (503, b'null'),
+    (503, b'{"code":"remove_failed"}'),
+    (503, b'{"code":"remove_failed","message":null}'),
+    (503, b'{"code":"remove_failed","message":false}'),
+    (503, b'{"code":"remove_failed","message":" "}'),
+])
+def test_raced_control_other_or_invalid_delete_errors_never_probe_or_retry(naturally_retired_control, status, body):
+    state = naturally_retired_control
+    state.delete_status, state.delete_body = status, body
+    with pytest.raises(urllib.error.HTTPError) as error:
+        upgrade_guest.verify_maintenance_checkpoint_control(lambda: pytest.fail("must not switch"), valid_timeout=10)
+    assert error.value.code == status
+    assert state.started == state.registered == state.stopped == [101]
+    delete_index = state.calls.index(("DELETE", "/joblens/v2/jobs/201"))
+    assert state.calls[delete_index + 1:] == []
+
+
+@pytest.mark.parametrize(("status", "body", "error_type", "error_code"), [
+    (200, b'{"JobID":"201","state":"active"}', urllib.error.HTTPError, 503),
+    (200, b'null', urllib.error.HTTPError, 503),
+    (200, b'{invalid', json.JSONDecodeError, None),
+    (401, b'{"code":"unauthorized","message":"denied"}', urllib.error.HTTPError, 401),
+    (503, b'{"code":"rpc_unavailable","message":"unavailable"}', urllib.error.HTTPError, 503),
+])
+def test_raced_control_remove_failed_requires_actual_same_job_404(
+        naturally_retired_control, status, body, error_type, error_code):
+    state = naturally_retired_control
+    state.probe_status, state.probe_body = status, body
+    with pytest.raises(error_type) as error:
+        upgrade_guest.verify_maintenance_checkpoint_control(lambda: pytest.fail("must not switch"), valid_timeout=10)
+    if error_code is not None:
+        assert error.value.code == error_code
+    assert state.started == state.registered == state.stopped == [101]
+    delete_index = state.calls.index(("DELETE", "/joblens/v2/jobs/201"))
+    assert state.calls[delete_index + 1:] == [("GET", "/joblens/v2/jobs/201")]
+
+
+def test_raced_control_remove_failed_does_not_poll_past_existing_record(naturally_retired_control):
+    state = naturally_retired_control
+    state.probe_responses = [(200, b'{"JobID":"201","state":"active"}'),
+                             (404, b'{"code":"job_not_found","message":"not found"}')]
+    with pytest.raises(urllib.error.HTTPError) as error:
+        upgrade_guest.verify_maintenance_checkpoint_control(lambda: pytest.fail("must not switch"), valid_timeout=10)
+    assert error.value.code == 503
+    assert state.started == state.registered == state.stopped == [101]
+    assert len(state.probe_responses) == 1
+    delete_index = state.calls.index(("DELETE", "/joblens/v2/jobs/201"))
+    assert state.calls[delete_index + 1:] == [("GET", "/joblens/v2/jobs/201")]
+
+
+def test_raced_control_does_not_delete_before_ownership_check(naturally_retired_control):
+    state = naturally_retired_control
+    state.identity_error = True
+    with pytest.raises(urllib.error.HTTPError):
+        upgrade_guest.verify_maintenance_checkpoint_control(lambda: pytest.fail("must not switch"), valid_timeout=10)
+    assert state.started == state.registered == state.stopped == [101]
+    assert not state.delete_seen
+    assert all(method != "DELETE" for method, _ in state.calls)
+
+
+def test_raced_control_successful_delete_still_waits_for_real_same_job_404(naturally_retired_control):
+    state = naturally_retired_control
+    state.delete_status = 200
+    state.delete_body = (b'{"status":"success","mode":"erase","deleted_count":1,'
+                         b'"erased_instances":["201"],"record_retained":false}')
+    state.probe_responses = [(200, b'{"JobID":"201","state":"closing"}'),
+                             (404, b'{"code":"job_not_found","message":"not found"}')]
+    upgrade_guest.verify_maintenance_checkpoint_control(lambda: setattr(state, "phase", "disabled"), valid_timeout=10)
+    assert state.started == state.registered == state.stopped == [101, 102, 103]
+    delete_index = state.calls.index(("DELETE", "/joblens/v2/jobs/201"))
+    assert state.calls[delete_index + 1:delete_index + 3] == [
+        ("GET", "/joblens/v2/jobs/201"), ("GET", "/joblens/v2/jobs/201")]
 
 
 @pytest.mark.parametrize("reply", [
