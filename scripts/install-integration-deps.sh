@@ -68,8 +68,11 @@ echo "=== Step 1: 安装 libvirt + KVM 虚拟化栈 ==="
 apt-get update -qq
 
 # 检查是否已安装 (避免重复安装)
+# `qemu-kvm` is a transitional virtual package on current Ubuntu images and has
+# no installation candidate there; `qemu-system-x86` is the real package that
+# provides the same KVM/QEMU binaries (and still satisfies `qemu-kvm` users).
 MISSING_PKGS=""
-for pkg in qemu-kvm libvirt-daemon-system libvirt-clients \
+for pkg in qemu-system-x86 libvirt-daemon-system libvirt-clients \
            libvirt-dev virtinst bridge-utils cpu-checker \
            qemu-utils dnsmasq-base; do
     if ! dpkg -s "$pkg" >/dev/null 2>&1; then
