@@ -350,5 +350,3 @@ bool RuleEngine::check_lua_syntax(const std::string& lua_code) {
         return false;
     }
 }
-
-// Disposable PR: rules-risk scope verification.
