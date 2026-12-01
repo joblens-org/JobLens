@@ -5,14 +5,17 @@
 ### 1.1 核心分支
 - **main**: 生产稳定分支
   - 只包含已发布的生产代码
-  - 只能通过Pull Request（PR）合并
+  - 只接收同一仓库的 `develop` 提交的合并请求（PR）
   - 受保护分支，禁止直接推送
   - 触发 GitHub Actions CI/CD 工作流进行生产验证
 
 - **develop**: 集成分支
   - 日常开发集成分支
   - 所有功能开发完成后合并至此
+  - 受保护分支，禁止直接推送
   - 触发 GitHub Actions CI/CD 工作流进行开发/测试验证
+
+两条分支均要求经 PR 合并，且至少一名审查者批准。新变更使旧批准失效。
 
 ### 1.2 临时分支
 - **feature/\***: 功能分支
@@ -26,7 +29,7 @@
   - 格式：`hotfix/问题描述-日期`
   - 示例：`hotfix/fix-crash-20231015`
   - 从`main`分支创建
-  - 修复完成后合并到`main`和`develop`
+  - 修复先合入 `develop`，再随 `develop` 合入 `main`
   - **不触发自动部署**
 
 ## 2. 开发流程
@@ -65,13 +68,12 @@
 2. 进行修复和测试
    # 修复问题并充分测试
 
-3. 创建两个合并请求
-   PR1: hotfix → main
-   PR2: hotfix → develop
+3. 发起 hotfix 到 develop 的合并请求
+   - 审查和必需检查通过后合并
 
-4. 合并顺序
-   - 先合并到main（部署到生产）
-   - 再合并到develop（保持同步）
+4. 将 develop 合入 main
+   - 另开一个同仓 develop 到 main 的合并请求
+   - 审查 develop 到 main 的完整差异，等待必需检查通过
 ```
 
 ## 3. 提交规范

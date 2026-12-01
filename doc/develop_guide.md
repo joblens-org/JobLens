@@ -5,14 +5,17 @@
 ### 1.1 Core Branches
 - **main**: Production stable branch
   - Contains only released production code
-  - Can only be merged via Pull Request (PR)
+  - Accepts pull requests only from `develop` in this repository
   - Protected branch, direct pushes are forbidden
   - Triggers the GitHub Actions CI/CD workflow for production validation
 
 - **develop**: Integration branch
   - Daily development integration branch
   - All feature development is merged here upon completion
+  - Protected branch, direct pushes are forbidden
   - Triggers the GitHub Actions CI/CD workflow for dev/test validation
+
+Both branches require a pull request approved by at least one reviewer. New changes invalidate earlier approvals.
 
 ### 1.2 Temporary Branches
 - **feature/***: Feature branches
@@ -26,7 +29,7 @@
   - Format: `hotfix/<issue-description>-<date>`
   - Example: `hotfix/fix-crash-20231015`
   - Created from the `main` branch
-  - Merged into both `main` and `develop` after the fix
+  - Merged into `develop` before promotion to `main`
   - **Does not trigger automatic deployment**
 
 ## 2. Development Workflow
@@ -65,13 +68,12 @@
 2. Fix and test
    # Fix the issue and test thoroughly
 
-3. Create two Pull Requests
-   PR1: hotfix → main
-   PR2: hotfix → develop
+3. Open a pull request from hotfix to develop
+   - Merge after review and required checks pass
 
-4. Merge order
-   - Merge into main first (deploy to production)
-   - Then merge into develop (keep in sync)
+4. Promote develop to main
+   - Open a separate pull request from this repository's develop to main
+   - Review the full develop-to-main diff and wait for the required checks
 ```
 
 ## 3. Commit Conventions
