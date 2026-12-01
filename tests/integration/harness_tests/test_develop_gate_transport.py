@@ -12,8 +12,8 @@ from test_develop_gate import ROOT
 
 
 SCRIPT = ROOT / "scripts/ci/kernel_results.py"
-PASS = {"kernel.events": {"exit_code": 0, "test_processes": [{"binary": "/tmp/test", "mode": "default", "exit_code": 0}]},
-        "kernel.netns": {"exit_code": 0, "test_processes": [{"binary": "/tmp/test", "mode": "namespace-race", "exit_code": 0}]}}
+PASS = {"kernel.events": {"exit_code": 0, "test_processes": [{"binary": "/tmp/check/test", "scope": "/tmp/check", "mode": "default", "exit_code": 0}]},
+        "kernel.netns": {"exit_code": 0, "test_processes": [{"binary": "/tmp/check/test", "scope": "/tmp/check", "mode": "namespace-race", "exit_code": 0}]}}
 
 
 @pytest.fixture
@@ -21,7 +21,7 @@ def transport(tmp_path):
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({"candidate_sha": "a" * 40, "required_checks": [
         {"id": "kernel.events", "slot": "kernel", "capability": "bpf"},
-        {"id": "kernel.netns", "slot": "kernel", "capability": "user_netns"}]}))
+        {"id": "kernel.netns", "slot": "kernel", "capability": "user_netns", "required_test_mode": "namespace-race"}]}))
     binary = tmp_path / "bin"
     binary.mkdir()
     fake = binary / "vagrant"
@@ -90,7 +90,7 @@ def test_guest_export_refuses_symlink_and_nonregular_paths(tmp_path):
     assert invoke(os.environ, "export", "--path", tmp_path).returncode != 0
 
 
-@pytest.mark.parametrize("damage", ["missing-race", "failed-process", "foreign-binary", "empty-processes"])
+@pytest.mark.parametrize("damage", ["missing-race", "failed-process", "foreign-binary", "empty-processes", "escape", "root-scope"])
 def test_transport_rechecks_real_process_and_namespace_evidence(transport, damage):
     plan, output, _, env = transport
     payload = json.loads(json.dumps(PASS))
@@ -101,11 +101,27 @@ def test_transport_rechecks_real_process_and_namespace_evidence(transport, damag
         record["test_processes"][0]["exit_code"] = 77
     elif damage == "foreign-binary":
         record["test_processes"][0]["binary"] = "/usr/bin/true"
+    elif damage == "escape":
+        record["test_processes"][0]["binary"] = "/tmp/check/../../usr/bin/true"
+    elif damage == "root-scope":
+        record["test_processes"][0]["scope"] = "/"
     else:
         record["test_processes"] = []
     env["GUEST_RESULT"] = json.dumps(payload)
     assert invoke(env, "collect", "--plan", plan, "--output", output).returncode != 0
     assert not output.exists()
+
+
+def test_new_user_netns_without_required_mode_accepts_default_driver_result(transport):
+    plan, output, _, env = transport
+    data = json.loads(plan.read_text())
+    data["required_checks"][1].pop("required_test_mode")
+    plan.write_text(json.dumps(data))
+    payload = json.loads(json.dumps(PASS))
+    payload["kernel.netns"]["test_processes"][0]["mode"] = "default"
+    env["GUEST_RESULT"] = json.dumps(payload)
+    result = invoke(env, "collect", "--plan", plan, "--output", output)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("case", ["success", "missing", "ssh-failed", "destroy-failed"])
@@ -114,7 +130,7 @@ def test_vm_session_transfers_before_cleanup_and_only_publishes_after_success(tm
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({"candidate_sha": "a" * 40, "required_checks": [
         {"id": "kernel.events", "slot": "kernel", "capability": "bpf"},
-        {"id": "kernel.netns", "slot": "kernel", "capability": "user_netns"}]}))
+        {"id": "kernel.netns", "slot": "kernel", "capability": "user_netns", "required_test_mode": "namespace-race"}]}))
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     tools = tmp_path / "bin"

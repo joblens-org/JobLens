@@ -207,6 +207,21 @@ def test_risk_scoped_catalog_extensions_do_not_require_hardcoded_ids(repo):
     assert {"vm.extra-rule", "vm.extra-upgrade", "kernel.extra"} <= selected
 
 
+def test_required_kernel_test_mode_is_carried_through_the_plan(repo):
+    root, _ = repo
+    path = root / "tests/gate/catalog.yaml"
+    data = yaml.safe_load(path.read_text())
+    for row in data["checks"]:
+        if row["id"] == "kernel.event":
+            row.update(capability="user_netns", required_test_mode="namespace-race")
+    path.write_text(yaml.safe_dump(data))
+    base = commit(root, "declare mode")
+    sha = candidate((root, base), "src/ebpf/probe.bpf.c")
+    plan = classify((root, base), sha)
+    row = next(item for item in plan["required_checks"] if item["id"] == "kernel.event")
+    assert row["required_test_mode"] == "namespace-race"
+
+
 def test_docs_only_verify_accepts_no_artifacts_but_rejects_extra_evidence(repo, tmp_path):
     sha = candidate(repo, "README.md")
     plan = tmp_path / "plan.json"

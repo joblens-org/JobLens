@@ -22,7 +22,7 @@ def kernel_fixture(repo, tmp_path):
     data = yaml.safe_load(path.read_text())
     for row in data["checks"]:
         if row["id"] == "kernel.event":
-            row.update(capability="user_netns", needs_build=False)
+            row.update(capability="user_netns", needs_build=False, required_test_mode="namespace-race")
     path.write_text(yaml.safe_dump(data))
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -95,3 +95,69 @@ def test_driver_executes_namespace_race_inside_unshare_before_recording(kernel_f
     result = execute(kernel_fixture)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(output.read_text())["kernel.event"]["test_processes"][-1]["mode"] == "namespace-race"
+
+
+@pytest.mark.parametrize("binary", ["/tmp/../usr/bin/true", "link", "outside"])
+def test_foreign_test_binary_is_not_executed_or_accepted(kernel_fixture, tmp_path, binary):
+    root, _, _, _ = kernel_fixture
+    outside = tmp_path / "outside-test"
+    subprocess.run(["cc", "-x", "c", "-o", str(outside), "-"],
+                   input="int main(void) { return 0; }\n", text=True, check=True)
+    target = {"/tmp/../usr/bin/true": "/tmp/../usr/bin/true", "link": "$work/test-link",
+              "outside": str(outside)}[binary]
+    write_runner(root, 'work=$(mktemp -d)\nln -s /usr/bin/true "$work/test-link"\n'
+                      f'JOBLENS_GATE_TEST_MODE=namespace-race gate_run_test 5 "{target}" --namespace-race')
+    result = execute(kernel_fixture)
+    assert result.returncode != 0, result.stdout + result.stderr
+
+
+def test_new_user_netns_check_without_special_mode_executes_in_unshare(kernel_fixture):
+    root, _, output, env = kernel_fixture
+    source = root / "tests/integration/fixture_test.c"
+    source.write_text('#include <stdlib.h>\nint main(void){return getenv("INSIDE_UNSHARE") ? 0 : 19;}\n')
+    unshare = Path(env["PATH"].split(os.pathsep)[0]) / "unshare"
+    unshare.write_text('#!/bin/sh\nif [ "$3" = --net ]; then exit 0; fi\n'
+                       'shift 2\nexport INSIDE_UNSHARE=1\nexec "$@"\n')
+    # A newly registered user_netns suite is not automatically a namespace-race suite.
+    catalog = root / "tests/gate/catalog.yaml"
+    data = yaml.safe_load(catalog.read_text())
+    for row in data["checks"]:
+        if row["id"] == "kernel.event":
+            row.pop("required_test_mode", None)
+    catalog.write_text(yaml.safe_dump(data))
+    write_runner(root, 'work=$(mktemp -d)\ncc "$root/tests/integration/fixture_test.c" -o "$work/test"\n'
+                      'gate_run_test 5 "$work/test"')
+    result = execute(kernel_fixture)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(output.read_text())["kernel.event"]["test_processes"][0]["mode"] == "default"
+
+
+def test_driver_accepts_existing_executable_in_declared_private_build_dir(kernel_fixture, tmp_path):
+    root, _, output, env = kernel_fixture
+    tools = Path(env["PATH"].split(os.pathsep)[0])
+    cmake = tools / "cmake"
+    cmake.write_text('#!/bin/sh\nif [ "$1" = --preset ]; then '
+                     'mkdir -p "$4"; printf "int main(void){return 0;}\\n" | cc -x c -o "$4/test" -; fi\n')
+    cmake.chmod(0o755)
+    catalog = root / "tests/gate/catalog.yaml"
+    data = yaml.safe_load(catalog.read_text())
+    for row in data["checks"]:
+        if row["id"] == "kernel.event":
+            row["needs_build"] = True
+            row.pop("required_test_mode", None)
+    catalog.write_text(yaml.safe_dump(data))
+    write_runner(root, 'gate_run_test 5 "$1/test"')
+    result = execute(kernel_fixture)
+    assert result.returncode == 0, result.stdout + result.stderr
+    process = json.loads(output.read_text())["kernel.event"]["test_processes"][0]
+    assert "/build/test" in process["binary"]
+
+
+def test_invalid_driver_call_cannot_be_hidden_by_later_success(kernel_fixture):
+    root, _, _, _ = kernel_fixture
+    compiled_fixture(root)
+    write_runner(root, 'gate_run_test 5 /usr/bin/true || true\n'
+                      'work=$(mktemp -d)\ncc "$root/tests/integration/fixture_test.c" -o "$work/test"\n'
+                      'JOBLENS_GATE_TEST_MODE=namespace-race gate_run_test 5 "$work/test" --namespace-race')
+    result = execute(kernel_fixture)
+    assert result.returncode != 0, result.stdout + result.stderr

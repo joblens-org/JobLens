@@ -103,7 +103,7 @@ def classify(root, base, candidate):
             risks = set(catalog["risk_paths"])
         checks = select_checks(catalog, risks)
         selected = [{"id": row["id"], "slot": SLOTS[row["kind"]], "target": row["target"],
-                     **{key: row[key] for key in ("suite", "capability", "needs_build") if key in row}}
+                     **{key: row[key] for key in ("suite", "capability", "needs_build", "required_test_mode") if key in row}}
                     for row in checks]
         selected.append(dict(RPM_ROW))
     return {"schema_version": 1, "base_sha": base, "candidate_sha": candidate,

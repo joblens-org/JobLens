@@ -51,9 +51,15 @@ static int service_executes_job(const char *path) {
         *end = '\0';
         if (*p == '#') continue;
         if (*p == '[') { in_service = strcmp(p, "[Service]") == 0; continue; }
-        if (!in_service || strncmp(p, "ExecStart=", 10) != 0) continue;
+        if (!in_service) continue;
+        char *equals = strchr(p, '=');
+        if (!equals) continue;
+        char *key_end = equals;
+        while (key_end > p && isspace((unsigned char)key_end[-1])) --key_end;
+        *key_end = '\0';
+        if (strcmp(p, "ExecStart") != 0) continue;
         ++commands;
-        p += 10;
+        p = equals + 1;
         while (*p == ' ' || *p == '\t') ++p;
         const char *executable = "/usr/bin/JobLens";
         size_t size = strlen(executable);

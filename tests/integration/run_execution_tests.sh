@@ -69,7 +69,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 run_executor() {
-    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
+    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_defines $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
         "$root/tests/integration/task_executor_test.cpp" \
         "$root/src/common/task_executor.cpp" \
         -lspdlog -lfmt -o "$work/task_executor_test"
@@ -77,7 +77,7 @@ run_executor() {
 }
 
 run_poller() {
-    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
+    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_defines $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
         "$root/tests/integration/event_poller_test.cpp" \
         "$root/src/common/event_poller.cpp" \
         "$root/src/common/task_executor.cpp" \

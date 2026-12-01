@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import posixpath
 import stat
 import subprocess
 import sys
@@ -44,11 +45,17 @@ def validate(plan_path, content):
         processes = results[row["id"]]["test_processes"]
         if any(not isinstance(process, dict) or process.get("mode") not in {"default", "namespace-race"} or
                type(process.get("exit_code")) is not int or process["exit_code"] != 0 or
-               not isinstance(process.get("binary"), str) or not process["binary"].startswith("/tmp/")
+               not isinstance(process.get("binary"), str) or not isinstance(process.get("scope"), str) or
+               not Path(process["binary"]).is_absolute() or
+               posixpath.normpath(process["binary"]) != process["binary"] or
+               any(not Path(scope).is_absolute() or posixpath.normpath(scope) != scope or scope == "/"
+                   for scope in process["scope"].split(os.pathsep)) or
+               not any(Path(process["binary"]).is_relative_to(scope) and Path(process["binary"]) != Path(scope)
+                       for scope in process["scope"].split(os.pathsep) if Path(scope).is_absolute())
                for process in processes):
             raise ValueError("invalid test process evidence")
-        if row.get("capability") == "user_netns" and not any(p["mode"] == "namespace-race" for p in processes):
-            raise ValueError("missing namespace-race evidence")
+        if row.get("required_test_mode") and not any(p["mode"] == row["required_test_mode"] for p in processes):
+            raise ValueError("missing required test mode")
     return plan, results
 
 

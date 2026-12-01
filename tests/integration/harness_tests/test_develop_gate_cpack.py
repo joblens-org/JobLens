@@ -17,7 +17,7 @@ def checker(tmp_path):
     return binary
 
 
-@pytest.mark.parametrize("damage", [None, "executable", "non-executable", "bad-version", "fake-elf", "service", "wrong-exec", "duplicate-exec", "object", "object-elf", "extra-object"])
+@pytest.mark.parametrize("damage", [None, "executable", "non-executable", "bad-version", "fake-elf", "service", "wrong-exec", "duplicate-exec", "spaced-duplicate", "spaced-wrong", "object", "object-elf", "extra-object"])
 def test_unpacked_core_package_contents_are_checked(checker, tmp_path, damage):
     exe = tmp_path / "JobLens"
     service = tmp_path / "joblens.service"
@@ -47,6 +47,10 @@ def test_unpacked_core_package_contents_are_checked(checker, tmp_path, damage):
         service.write_text("[Unit]\nDescription=JobLens\n[Service]\nExecStart=/bin/true\n")
     elif damage == "duplicate-exec":
         service.write_text("[Service]\nExecStart=/usr/bin/JobLens\nExecStart=/bin/true\n")
+    elif damage == "spaced-duplicate":
+        service.write_text("[Service]\nExecStart=/usr/bin/JobLens\nExecStart = /bin/true\n")
+    elif damage == "spaced-wrong":
+        service.write_text("[Unit]\nDescription=JobLens\n[Service]\nExecStart = /bin/true\n")
     elif damage == "object":
         obj.unlink()
     elif damage == "object-elf":

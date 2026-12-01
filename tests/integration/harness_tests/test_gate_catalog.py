@@ -152,3 +152,20 @@ def test_symlink_to_in_repository_non_test_target_is_rejected(tmp_path, valid_ca
     path.write_text(yaml.safe_dump(valid_catalog))
     with pytest.raises(ValueError):
         catalog_module().load_catalog(path, root)
+
+
+@pytest.mark.parametrize("mutation", [
+    {"kind": "kernel_runner", "target": "tests/integration/run_net_usage_test.sh", "capability": "user_netns", "required_test_mode": "invented"},
+    {"kind": "kernel_runner", "target": "tests/integration/run_event_bpf_test.sh", "capability": "bpf", "required_test_mode": "namespace-race"},
+    {"required_test_mode": "namespace-race"},
+])
+def test_required_test_mode_rejects_unknown_mode_or_wrong_kind(tmp_path, valid_catalog, mutation):
+    valid_catalog["checks"][0].update(mutation)
+    with pytest.raises(ValueError):
+        load(tmp_path, valid_catalog)
+
+
+def test_user_netns_mode_is_optional_but_validated_when_present(tmp_path, valid_catalog):
+    valid_catalog["checks"][0].update(kind="kernel_runner", target="tests/integration/run_net_usage_test.sh",
+                                      capability="user_netns", required_test_mode="namespace-race")
+    assert load(tmp_path, valid_catalog)["checks"][0]["required_test_mode"] == "namespace-race"
