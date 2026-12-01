@@ -59,3 +59,16 @@ def test_unpacked_core_package_contents_are_checked(checker, tmp_path, damage):
         (directory / "extra.bpf.o").write_bytes(b"\x7fELFobject")
     result = subprocess.run([str(checker), str(exe), str(service), str(directory), str(src)])
     assert (result.returncode == 0) is (damage is None)
+
+
+def test_default_filewriter_directory_is_packaged():
+    """A bare install must ship the default FileWriter parent directory.
+
+    The default config writes /var/log/joblens/output.log; before this, a
+    factory install registered no FileWriter because the parent did not exist.
+    """
+    spec = (ROOT / "scripts/rpm/joblens-unified.spec").read_text()
+    assert "install -d -m 750 %{buildroot}/var/log/joblens" in spec
+    assert "%dir %attr(0750, root, root) /var/log/joblens" in spec
+    packaging = (ROOT / "scripts/cmake/Packaging.cmake").read_text()
+    assert "install(DIRECTORY DESTINATION /var/log/joblens" in packaging

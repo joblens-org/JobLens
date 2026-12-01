@@ -300,6 +300,12 @@ install -m 644 build/90-joblens.preset %{buildroot}/usr/lib/systemd/system-prese
 install -d -m 700 %{buildroot}/var/JobLens
 install -d -m 700 %{buildroot}/var/JobLens/node_pids
 
+# 21. FileWriter 默认输出目录
+#     默认配置写 /var/log/joblens/output.log；目录必须由包创建，否则裸装后
+#     FileWriter 因父目录不存在而注册失败。0750 root:root：目录仅 root 可写，
+#     写出的采样文件仍是 0600。
+install -d -m 750 %{buildroot}/var/log/joblens
+
 # 21. 清理冗余文件（原 Packaging.cmake install(CODE) 逻辑：
 #     防止 cmake 将开发头文件和 cmake 模块安装到系统目录）
 rm -rf %{buildroot}%{_includedir}/date 2>/dev/null || :
@@ -339,6 +345,7 @@ rm -rf %{buildroot}%{_libdir}/cmake/date 2>/dev/null || :
 # ===== 运行时目录（%%dir 声明，不含内容）=====
 %dir /var/JobLens/
 %dir /var/JobLens/node_pids/
+%dir %attr(0750, root, root) /var/log/joblens
 %dir %{_sharedstatedir}/joblens
 
 # ===== 文档 & 许可证 =====
