@@ -634,6 +634,8 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
     std::optional<std::uint64_t> job_number;
     std::optional<std::uint32_t> step_id;
     std::string step_env_error;
+    bool saw_job_environment = false;
+    bool saw_step_environment = false;
     for (pid_t pid : pids) {
         std::map<std::string, std::string> env_values;
         std::string env_error;
@@ -661,6 +663,7 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
             continue;
         }
         job_number = candidate_job_number;
+        saw_job_environment = true;
 
         // Descriptive facts and groups are read before the step decision: a
         // missing SLURM_STEP_ID must not hide the namespace or the user.
@@ -706,6 +709,7 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
         const auto step_it = env_values.find("SLURM_STEP_ID");
         const std::string step_env = step_it != env_values.end() ? step_it->second
                                                                  : std::string{};
+        if (step_it != env_values.end()) saw_step_environment = true;
         std::string step_error;
         const auto candidate_step = SlurmJob::parse_step_id(step_env, step_error);
         if (!candidate_step) {
@@ -730,9 +734,13 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
     }
 
     // Pids: stepd children plus step-cgroup pids, so a child created before
-    // registration is still attributed. Only a successfully read step cgroup
-    // makes the identity set authoritative; a failed read is never reported as
-    // a confirmed pid identity set. The same path is the step source for the
+    // registration is still attributed. Only a job-scoped step cgroup is an
+    // execution scope: a shared daemon tree (for example
+    // "/system.slice/slurmd.service" on a node without per-job cgroups) lists
+    // every job on the node, so it is never read as this job's membership or
+    // recorded for kernel attribution. A successfully read step cgroup makes
+    // the identity set authoritative; a failed read is never reported as a
+    // confirmed pid identity set. The same path is the step source for the
     // batch step, which does not export SLURM_STEP_ID.
     std::string cgroup_path =
         read_proc_cgroup_path(env.proc_root, stepd_pid, env.cgroup_root);
@@ -743,29 +751,64 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
             notes.push_back(fmt::format(
                 "stepd cgroup unknown; used job pid {} cgroup", pids.front()));
     }
-    attributes.cgroup_path = cgroup_path;
 
-    if (!cgroup_path.empty()) {
-        const auto cgroup_step = SlurmJob::parse_cgroup_job_step(cgroup_path);
-        if (cgroup_step && job_number && cgroup_step->job_id != *job_number) {
-            notes.push_back(fmt::format(
-                "step cgroup {} belongs to job {}; ignored", cgroup_path,
-                cgroup_step->job_id));
-        } else if (cgroup_step && job_number) {
-            if (!step_id) {
-                step_id = cgroup_step->step;
+    std::optional<SlurmJob::CgroupJobStep> cgroup_step;
+    if (!cgroup_path.empty()) cgroup_step = SlurmJob::parse_cgroup_job_step(cgroup_path);
+    if ((!cgroup_step || !job_number || cgroup_step->job_id != *job_number) &&
+        !pids.empty()) {
+        // The stepd can sit in a shared daemon cgroup while a member already
+        // lives in the job's own step cgroup; prefer the member's scope then.
+        const std::string member_cgroup =
+            read_proc_cgroup_path(env.proc_root, pids.front(), env.cgroup_root);
+        if (!member_cgroup.empty() && member_cgroup != cgroup_path) {
+            if (const auto member_step = SlurmJob::parse_cgroup_job_step(member_cgroup);
+                member_step && job_number && member_step->job_id == *job_number) {
+                cgroup_path = member_cgroup;
+                cgroup_step = member_step;
                 notes.push_back(fmt::format(
-                    "step identity derived from step cgroup: {}",
-                    SlurmJob::step_id_name(cgroup_step->step)));
-            } else if (*step_id != cgroup_step->step) {
-                // Environment and cgroup disagree: neither is silently chosen.
-                reasons.push_back(fmt::format(
-                    "slurmstepd {} step {} disagrees with step cgroup {}",
-                    stepd_pid, SlurmJob::step_id_name(*step_id),
-                    SlurmJob::step_id_name(cgroup_step->step)));
-                step_id.reset();
+                    "stepd cgroup is not job-scoped; used job pid {} step cgroup",
+                    pids.front()));
             }
         }
+    }
+    if (cgroup_step && job_number && cgroup_step->job_id != *job_number) {
+        notes.push_back(fmt::format(
+            "step cgroup {} belongs to job {}; ignored", cgroup_path,
+            cgroup_step->job_id));
+        cgroup_step.reset();
+    }
+    if (!cgroup_step) {
+        if (!cgroup_path.empty())
+            notes.push_back(fmt::format(
+                "cgroup {} is not a job-scoped step cgroup; execution membership "
+                "stays partial (stepd children only)", cgroup_path));
+        cgroup_path.clear();
+    }
+    attributes.cgroup_path = cgroup_path;
+
+    if (cgroup_step && job_number) {
+        if (!step_id) {
+            step_id = cgroup_step->step;
+            notes.push_back(fmt::format(
+                "step identity derived from step cgroup: {}",
+                SlurmJob::step_id_name(cgroup_step->step)));
+        } else if (*step_id != cgroup_step->step) {
+            // Environment and cgroup disagree: neither is silently chosen.
+            reasons.push_back(fmt::format(
+                "slurmstepd {} step {} disagrees with step cgroup {}",
+                stepd_pid, SlurmJob::step_id_name(*step_id),
+                SlurmJob::step_id_name(cgroup_step->step)));
+            step_id.reset();
+        }
+    }
+
+    // A batch step does not export SLURM_STEP_ID and, on a node without
+    // per-job cgroups, has no job-scoped step cgroup either. Its processes are
+    // the only ones that export the job id without a step id, so that shape
+    // names the batch step; an explicit but unparsable value stays unresolved.
+    if (!step_id && job_number && saw_job_environment && !saw_step_environment) {
+        step_id = SlurmJob::kSlurmBatchStepValue;
+        notes.push_back("batch step inferred from job processes without SLURM_STEP_ID");
     }
 
     if (!step_id) {

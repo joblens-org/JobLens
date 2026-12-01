@@ -265,17 +265,23 @@ RefreshResult SlurmSchedulerAdapter::refreshFacts(
     // never a process-table scan.
     if (!execution.manager.complete())
         return probeExecutionEvidence(job, process_probe, cgroup_probe);
-    const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr);
     return refreshPidIdentities(
         job, env.proc_root, env.cgroup_root,
-        attr != nullptr ? attr->cgroup_path : std::string{},
+        cgroupPathOf(job),
         process_probe, cgroup_probe);
 }
 
 std::string SlurmSchedulerAdapter::cgroupPathOf(const Job& job) const
 {
     const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr);
-    return attr ? attr->cgroup_path : std::string{};
+    if (attr == nullptr || attr->cgroup_path.empty()) return {};
+    // Only a job-scoped step cgroup names this execution. A row written by an
+    // older build could still carry a shared daemon tree (slurmd.service);
+    // that path answers for every job on the node, so it is never this job's
+    // scope — not for membership, and not for kernel attribution.
+    const auto step = SlurmJob::parse_cgroup_job_step(attr->cgroup_path);
+    if (!step || step->job_id != attr->job_id) return {};
+    return attr->cgroup_path;
 }
 
 NamespaceFacts SlurmSchedulerAdapter::namespaceFacts(const Job& job) const

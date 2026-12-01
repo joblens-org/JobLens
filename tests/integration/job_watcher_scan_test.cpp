@@ -841,6 +841,17 @@ void slurm_adapter_refresh_evidence(const Fixture& fixture)
     job.sub_attr = attr;
     job.execution.pid_identities = {ProcessIdentity{5110, 8010, "boot-fixture-0001"}};
 
+    // A persisted shared daemon tree (an older row) must not become this job's
+    // scope for probing or kernel attribution.
+    Job shared_path = job;
+    SlurmJobAttr shared_attr = attr;
+    shared_attr.cgroup_path = (fixture.cgroup / "system.slice" / "slurmd.service").string();
+    shared_path.sub_attr = shared_attr;
+    check(adapter.cgroupPathOf(shared_path).empty(),
+          "a shared slurmd cgroup must never be reported as the job scope");
+    check(adapter.cgroupPathOf(job) == attr.cgroup_path,
+          "a job-scoped step cgroup must stay this job's scope");
+
     std::vector<pid_t> asked;
     const ProcessLivenessProbe process_probe = recording_probe(asked, 5101);
     const RefreshResult result =
@@ -1795,6 +1806,71 @@ void slurm_batch_step_derived_from_cgroup(const Fixture& /*shared*/)
     }
 }
 
+// A node without Slurm per-job cgroups keeps every process in the shared
+// daemon tree ("/system.slice/slurmd.service"). That tree answers for the
+// whole node, so it must never become one job's membership or its recorded
+// cgroup: doing so leaked another job's stepd children into accepted samples
+// and kept a finished job alive through slurmd. The batch step still publishes
+// from the stepd's own children and is named by the missing step id.
+void slurm_shared_daemon_cgroup_is_not_job_scope(const Fixture& /*shared*/)
+{
+    Fixture fixture;
+    make_fixture(fixture, "/tmp/job_watcher_scan_slurm_shared_cgroup");
+
+    make_process(fixture.proc, 5400, "slurmd", 1, 9000,
+                 {}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5401, "slurmstepd", 5400, 8200,
+                 {{"SLURM_VERSION", "23.02"}}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5410, "bash", 5401, 8210,
+                 {{"SLURM_JOB_ID", "9201"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"},
+                  {"SLURM_JOB_USER", "alice"}},
+                 "/system.slice/slurmd.service");
+    // Another job's stepd and payload in the same shared cgroup.
+    make_process(fixture.proc, 5421, "slurmstepd", 5400, 8220,
+                 {{"SLURM_VERSION", "23.02"}}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5430, "sleep", 5421, 8230,
+                 {{"SLURM_JOB_ID", "9202"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}},
+                 "/system.slice/slurmd.service");
+    make_children(fixture.proc, 5401, {5410});
+    make_children(fixture.proc, 5421, {5430});
+    make_cgroup(fixture.cgroup, "/system.slice/slurmd.service",
+                {5400, 5401, 5410, 5421, 5430});
+
+    auto options = fixture_options(fixture, "");
+    SlurmJobWatcher watcher(options);
+    const auto pass = run_pass(watcher);
+    check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
+
+    const auto* job = find_complete(pass.jobs, "9201");
+    check(job != nullptr, "the batch job must publish from its stepd children");
+    if (job) {
+        const auto& attr = std::get<SlurmJobAttr>(job->sub_attr);
+        check(attr.step_id == SlurmJob::kSlurmBatchStepValue,
+              "a step id-less job without a job-scoped cgroup is the batch step");
+        check(attr.cgroup_path.empty(),
+              "a shared daemon cgroup must not be recorded for kernel attribution, got '" +
+                  attr.cgroup_path + "'");
+        const auto members = member_pids(*job);
+        check(members.size() == 1 && members[0] == 5410,
+              "the batch scope must be the stepd children only, got " +
+                  std::to_string(members.size()));
+        check(std::find(members.begin(), members.end(), 5430) == members.end(),
+              "another job's payload must not be attributed");
+        check(!job->execution.pid_identities_authoritative,
+              "children-only membership is partial evidence, not the whole scope");
+    }
+
+    const auto* other = find_complete(pass.jobs, "9202");
+    check(other != nullptr, "the other job must publish too");
+    if (other) {
+        const auto members = member_pids(*other);
+        check(members.size() == 1 && members[0] == 5430,
+              "the other job must keep only its own child");
+    }
+}
+
 int main(int argc, char** argv)
 {
     const std::string base =
@@ -1845,6 +1921,8 @@ int main(int argc, char** argv)
              condor_daemon_shared_cgroup_falls_back},
             {"slurm_empty_cgroup_stays_authoritative", slurm_empty_cgroup_stays_authoritative},
             {"slurm_batch_step_derived_from_cgroup", slurm_batch_step_derived_from_cgroup},
+            {"slurm_shared_daemon_cgroup_is_not_job_scope",
+             slurm_shared_daemon_cgroup_is_not_job_scope},
             // Fact refresh without a readable cgroup, appended last: it adds
             // its own starter/child pair to the shared fixture.
             {"condor_refresh_without_cgroup_reads_children",
