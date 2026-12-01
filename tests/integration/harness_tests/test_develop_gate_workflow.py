@@ -1,7 +1,9 @@
 """The fixed workflow graph must fail closed and retain old event routes."""
 
+import ast
 from pathlib import Path
 
+import pytest
 import yaml
 
 from test_develop_gate import ROOT
@@ -26,6 +28,41 @@ def test_develop_workflow_has_unfiltered_single_aggregate_and_all_slots():
     assert any(step.get("with", {}).get("python-version") == "3.13" for step in jobs["python_fast"]["steps"])
     kernel_run = next(step["run"] for step in jobs["kernel"]["steps"] if step.get("name") == "Run real kernel fixtures")
     assert "set -euo pipefail" in kernel_run
+
+
+@pytest.mark.parametrize("upstream,run_cancelled,should_run", [
+    ("success", False, True),
+    ("failure", False, True),
+    ("skipped", False, True),
+    ("cancelled", True, False),
+    ("success", True, False),
+    ("failure", True, False),
+])
+def test_aggregate_runs_for_failure_but_not_workflow_cancellation(upstream, run_cancelled, should_run):
+    """Evaluate the actual status-expression subset; GitHub itself needs a live test."""
+    expression = load(".github/workflows/develop-gate.yml")["jobs"]["gate"]["if"].strip()
+    if expression.startswith("${{") and expression.endswith("}}"):
+        expression = expression[3:-2].strip()
+    expression = expression.replace("&&", " and ").replace("||", " or ").replace("!", " not ").strip()
+    tree = ast.parse(expression, mode="eval")
+
+    def evaluate(node):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+            values = [evaluate(value) for value in node.values]
+            return all(values) if isinstance(node.op, ast.And) else any(values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not evaluate(node.operand)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.args and not node.keywords:
+            statuses = {"always": True, "cancelled": run_cancelled,
+                        "success": upstream == "success" and not run_cancelled,
+                        "failure": upstream == "failure" and not run_cancelled}
+            if node.func.id in statuses:
+                return statuses[node.func.id]
+        raise AssertionError(f"unsupported status expression: {ast.dump(node)}")
+
+    assert evaluate(tree) is should_run
 
 
 def test_integration_preserves_old_events_and_exposes_one_reusable_entry():

@@ -231,7 +231,7 @@ jobs:
   gate:
     name: develop-gate
     needs: [scope, python_fast, core_fast, rpm_el9, kernel, vm]
-    if: ${{ always() }}
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
