@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -10,7 +9,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
+    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -26,7 +25,7 @@ if [ -n "${JOBLENS_TEST_SANITIZER:-}" ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
+cmake --build "$build" -j 2
 link=""
 while IFS= read -r command; do
     if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
@@ -44,4 +43,4 @@ command=${command/ -o JobLens / $wraps -o \"$work\/test\" }
 (cd "$build"; bash -c "$command")
 clang -g -O2 -target bpf -I"$build/include" -I"$root/include" \
     -c "$root/tests/integration/power_cache_maps.bpf.c" -o "$work/maps.bpf.o"
-gate_run_test 30 "$work/test" "$work/maps.bpf.o" "$work/runtime"
+timeout 30 "$work/test" "$work/maps.bpf.o" "$work/runtime"

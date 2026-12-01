@@ -15,7 +15,6 @@
 # an unavailable event source is reported as an explicit pass note.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-source "$root/tests/integration/gate_core_test.sh"
 
 if [[ $# -ge 1 ]]; then
     build=$1
@@ -31,7 +30,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
+    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -72,4 +71,4 @@ command=${command/ -o JobLens / -o \"$work\/job_watcher_scan_test\" }
 (cd "$build"; bash -c "$command")
 
 # The test creates its own fixture root below the given prefix and removes it.
-gate_run_test 180 "$work/job_watcher_scan_test" "$work/fixture"
+timeout 180 "$work/job_watcher_scan_test" "$work/fixture"

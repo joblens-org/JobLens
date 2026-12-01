@@ -1,75 +1,177 @@
-"""Manual-only profiles must collect the scheduler's actual process generation."""
+import importlib
+from typing import Any, Dict
 
-from utils import (
-    assert_manual_profile, assert_unauthorized_trigger_absent, exact_job_record,
-    list_v2_jobs, sample_offset, trigger_payload,
-    wait_gate_attached, wait_gate_job, wait_gate_quiet, wait_gate_samples, wait_phase,
-)
-
-
-def _manual_flow(scheduler, gate_workloads, worker, api):
-    assert_manual_profile(api)
-    workload = gate_workloads(scheduler)
-    assert_unauthorized_trigger_absent(api, workload)
-    offset = sample_offset(worker)
-    path, payload = trigger_payload(workload)
-    response = api.post_json(path, payload)
-    assert response.status_code == 200, f"manual trigger: HTTP {response.status_code}: {response.text[:300]}"
-    assert response.json()["status"] == "ok"
-    record = wait_gate_job(api, workload)
-    job_id = int(record["JobID"])
-    wait_gate_attached(api, job_id)
-    wait_gate_samples(worker, offset, job_id, workload.worker)
-    response = api.post_json(f"/joblens/v2/jobs/{job_id}/stop", {})
-    assert response.status_code == 200, f"stop: HTTP {response.status_code}: {response.text[:300]}"
-    wait_gate_quiet(api, worker, job_id)
+_utils = importlib.import_module("utils")
+JobLensAPI = _utils.JobLensAPI
+RemoteClient = _utils.RemoteClient
+retry_with_backoff = _utils.retry_with_backoff
+submit_condor_job = _utils.submit_condor_job
+submit_slurm_job = _utils.submit_slurm_job
 
 
-def test_manual_condor_produces_samples(gate_workloads, worker, joblens_api):
-    _manual_flow("condor", gate_workloads, worker, joblens_api)
+def _jobs_matching_sub_attr(api: JobLensAPI, key: str, value: int) -> list[Dict[str, Any]]:
+    resp = api.jobs()
+    assert resp.status_code == 200, (
+        f"GET /joblens/jobs 期望 200，实际 {resp.status_code}, body={resp.text[:300]}"
+    )
+    return [
+        job for job in resp.json().get("jobs", [])
+        if int(job.get("sub_attr", {}).get(key, -1)) == value
+    ]
 
 
-def test_manual_slurm_produces_samples(gate_workloads, worker, joblens_api):
-    _manual_flow("slurm", gate_workloads, worker, joblens_api)
+def _assert_no_automatic_condor_registration(api: JobLensAPI, cluster_id: int) -> None:
+    matching_jobs = _jobs_matching_sub_attr(api, "cluster_id", cluster_id)
+    assert matching_jobs == [], (
+        "自动发现已关闭时，提交 HTCondor 作业后不应自动注册到 JobLens；"
+        f"实际匹配到: {matching_jobs}"
+    )
 
 
-def test_manual_condor_single_seed_expands_and_samples(gate_workloads, worker, joblens_api):
-    assert_manual_profile(joblens_api)
-    target = gate_workloads("condor")
-    other = gate_workloads("condor")
-    assert target.slot != other.slot, "exclusion job must have a different scheduler slot"
-    assert exact_job_record(list_v2_jobs(joblens_api), target.identity) is None
-    cluster, proc = map(int, target.native_id.split("."))
-    offset = sample_offset(worker)
-    payload = {"type": "job.condor", "JobPIDs": [target.parent["pid"]],
-               "Lens": ["cpumem_collector"],
-               "sub_attr": {"cluster_id": cluster, "proc_id": proc,
-                            "scheduler_name": target.identity["clusterTag"],
-                            "collector_host": target.identity["clusterName"]}}
-    response = joblens_api.put_json("/joblens/v2/jobs", payload)
-    assert response.status_code == 200, f"single-seed upsert: HTTP {response.status_code}: {response.text[:300]}"
-    record = wait_gate_job(joblens_api, target)
-    job_id = int(record["JobID"])
+def _assert_no_automatic_slurm_registration(api: JobLensAPI, slurm_job_id: int) -> None:
+    matching_jobs = _jobs_matching_sub_attr(api, "job_id", slurm_job_id)
+    assert matching_jobs == [], (
+        "自动发现已关闭时，提交 Slurm 作业后不应自动注册到 JobLens；"
+        f"实际匹配到: {matching_jobs}"
+    )
 
-    def membership():
-        row = exact_job_record(list_v2_jobs(joblens_api), target.identity)
-        if not row:
-            return None
-        identities = {(item["pid"], item["start_ticks"]) for item in row["pid_identities"]}
-        assert (other.worker["pid"], other.worker["start_ticks"]) not in identities, "other job leaked into target"
-        assert (target.worker["pid"], target.worker["start_ticks"]) in identities, "unseeded member missing"
-        return row
 
-    wait_phase("single-seed expansion", membership, 60)
-    wait_gate_attached(joblens_api, job_id)
-    rows = wait_gate_samples(worker, offset, job_id, target.worker)
-    assert all(p.get("pid") != other.worker["pid"] for row in rows
-               if str(row.get("_job_id")) == str(job_id) for p in row.get("process_data", []))
-    for process in (target.worker, other.worker):
-        stat = worker.run(f"cat /proc/{process['pid']}/stat", hide=True, timeout=10).stdout
-        assert int(stat.rsplit(") ", 1)[1].split()[19]) == process["start_ticks"], "exclusion workload no longer live"
-    # Recheck the exclusion on a fresh current JobRecord as well as the samples.
-    membership()
-    response = joblens_api.post_json(f"/joblens/v2/jobs/{job_id}/stop", {})
-    assert response.status_code == 200
-    wait_gate_quiet(joblens_api, worker, job_id)
+def _manual_add_condor_job(api: JobLensAPI, cluster_id: int) -> Dict[str, Any]:
+    def _post() -> Dict[str, Any]:
+        resp = api.add_condor_job(cluster_id)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"POST /joblens/condor_job 返回 HTTP {resp.status_code}: {resp.text[:500]}"
+            )
+        data = resp.json()
+        if data.get("status") != "ok":
+            raise RuntimeError(f"手动添加 HTCondor 作业响应异常: {data}")
+        return data
+
+    return retry_with_backoff(
+        _post, timeout=60.0, initial=1.0, max_wait=5.0,
+    )
+
+
+def _manual_add_slurm_job(api: JobLensAPI, slurm_job_id: int) -> Dict[str, Any]:
+    resp = api.add_slurm_job(slurm_job_id)
+    assert resp.status_code == 200, (
+        f"POST /joblens/slurm_job 期望 200，实际 {resp.status_code}, body={resp.text[:500]}"
+    )
+    data = resp.json()
+    assert data.get("status") == "ok", (
+        f"手动添加 Slurm 作业期望 status=ok，实际响应: {data}"
+    )
+    return data
+
+
+def _wait_for_manual_condor_job(api: JobLensAPI, cluster_id: int) -> Dict[str, Any]:
+    def _check() -> Dict[str, Any]:
+        matching_jobs = _jobs_matching_sub_attr(api, "cluster_id", cluster_id)
+        if matching_jobs:
+            return matching_jobs[0]
+        raise RuntimeError(f"尚未找到手动注册的 HTCondor 作业 {cluster_id}")
+
+    return retry_with_backoff(
+        _check, timeout=30.0, initial=1.0, max_wait=5.0,
+    )
+
+
+def _wait_for_manual_slurm_job(api: JobLensAPI, slurm_job_id: int) -> Dict[str, Any]:
+    def _check() -> Dict[str, Any]:
+        resp = api.jobs()
+        if resp.status_code != 200:
+            raise RuntimeError(f"jobs API 返回 HTTP {resp.status_code}")
+        for job in resp.json().get("jobs", []):
+            sub_attr = job.get("sub_attr", {})
+            if int(sub_attr.get("job_id", -1)) == slurm_job_id:
+                return job
+        raise RuntimeError(f"尚未找到手动注册的 Slurm 作业 {slurm_job_id}")
+
+    return retry_with_backoff(
+        _check, timeout=30.0, initial=1.0, max_wait=5.0,
+    )
+
+
+def test_manual_trigger_adds_condor_job_by_default_slot(
+    controller: RemoteClient,
+    joblens_api: JobLensAPI,
+) -> None:
+    controller.run("condor_rm -all 2>/dev/null || true", hide=True, warn=True)
+
+    cluster_id_text = submit_condor_job(controller, sleep_seconds=180)
+    assert cluster_id_text != "unknown", (
+        f"condor_submit 提交失败，期望返回 ClusterId，实际 '{cluster_id_text}'"
+    )
+    cluster_id = int(cluster_id_text)
+
+    _assert_no_automatic_condor_registration(joblens_api, cluster_id)
+    _manual_add_condor_job(joblens_api, cluster_id)
+    job = _wait_for_manual_condor_job(joblens_api, cluster_id)
+
+    subtype = str(job.get("subtype", "")).lower()
+    assert "condor" in subtype, (
+        f"手动注册后期望 subtype 包含 condor，实际 job={job}"
+    )
+
+    pids = job.get("JobPIDs", [])
+    assert isinstance(pids, list) and len(pids) > 0, (
+        f"手动触发追踪后期望 JobPIDs 非空，实际 JobPIDs={pids}"
+    )
+
+    collectors = job.get("CollectorNames", [])
+    assert "cpumem_collector" in collectors, (
+        f"手动触发追踪后期望包含 cpumem_collector，实际 CollectorNames={collectors}"
+    )
+
+    sub_attr = job.get("sub_attr", {})
+    assert int(sub_attr.get("cluster_id", -1)) == cluster_id, (
+        f"期望 sub_attr.cluster_id={cluster_id}，实际 sub_attr={sub_attr}"
+    )
+    assert int(sub_attr.get("proc_id", -1)) == 0, (
+        f"期望 sub_attr.proc_id=0，实际 sub_attr={sub_attr}"
+    )
+
+
+def test_manual_trigger_adds_slurm_job_by_scheduler_job_id(
+    controller: RemoteClient,
+    joblens_api: JobLensAPI,
+) -> None:
+    controller.run(
+        "scancel -u vagrant 2>/dev/null || true; sudo scancel -u root 2>/dev/null || true",
+        hide=True,
+        warn=True,
+    )
+
+    slurm_job_id_text = submit_slurm_job(controller, sleep_seconds=180)
+    assert slurm_job_id_text != "unknown", (
+        f"sbatch 提交失败，期望返回数字 JobID，实际 '{slurm_job_id_text}'"
+    )
+    slurm_job_id = int(slurm_job_id_text)
+
+    _assert_no_automatic_slurm_registration(joblens_api, slurm_job_id)
+    _manual_add_slurm_job(joblens_api, slurm_job_id)
+    job = _wait_for_manual_slurm_job(joblens_api, slurm_job_id)
+
+    subtype = str(job.get("subtype", "")).lower()
+    assert "slurm" in subtype, (
+        f"手动注册后期望 subtype 包含 slurm，实际 job={job}"
+    )
+
+    pids = job.get("JobPIDs", [])
+    assert isinstance(pids, list) and len(pids) > 0, (
+        f"手动触发追踪后期望 JobPIDs 非空，实际 JobPIDs={pids}"
+    )
+
+    collectors = job.get("CollectorNames", [])
+    assert "cpumem_collector" in collectors, (
+        f"手动触发追踪后期望包含 cpumem_collector，实际 CollectorNames={collectors}"
+    )
+
+    sub_attr = job.get("sub_attr", {})
+    assert int(sub_attr.get("job_id", -1)) == slurm_job_id, (
+        f"期望 sub_attr.job_id={slurm_job_id}，实际 sub_attr={sub_attr}"
+    )
+    assert "step_id" in sub_attr, (
+        f"期望 sub_attr 包含 step_id，实际 sub_attr={sub_attr}"
+    )

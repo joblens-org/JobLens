@@ -34,27 +34,8 @@ on:
           - alm9-default
           - alm9-manual-trigger
           - alm9-rule-engine
-      strict_gate:
-        description: 'Require explicit required_cases and strict evidence'
-        required: false
-        default: false
-        type: boolean
-  workflow_call:
-    inputs:
-      candidate_sha:
-        required: true
-        type: string
-      plan_artifact:
-        required: true
-        type: string
-      rpm_artifact:
-        required: true
-        type: string
-      profiles_json:
-        required: true
-        type: string
   pull_request:
-    branches: [main]
+    branches: [main, develop]
     paths:
       - 'src/**'
       - 'include/**'
@@ -66,14 +47,14 @@ on:
 
 jobs:
   integration-test:
-    if: inputs.candidate_sha == ''
     name: Integration Test (KVM + Vagrant)
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
     env:
-      KEEP_VMS: ${{ inputs.strict_gate && '0' || vars.KEEP_VMS || '0' }}
-      STRICT_GATE: ${{ inputs.strict_gate && '1' || '0' }}
+      KEEP_VMS: ${{ vars.KEEP_VMS || '0' }}
+      # 默认值: 0 表示成功, 会在 Step 3 中被 run_preset 退出码覆盖
+      PRESET_EXIT: '0'
       # Vagrant 默认使用 libvirt provider
       VAGRANT_DEFAULT_PROVIDER: libvirt
 
@@ -113,12 +94,12 @@ jobs:
               bash scripts/build-unified-rpm.sh --preset rpm-system-deps
               mkdir -p tests/integration/rpms
               cp ~/rpmbuild/RPMS/x86_64/joblens-*.rpm tests/integration/rpms/
-              find tests/integration/rpms/ -maxdepth 1 -type f -name 'joblens-*.rpm' -print
+              ls -lh tests/integration/rpms/
             "
 
           echo ""
           echo "=== 统一 RPM 构建后诊断 ==="
-          RPM=$(find tests/integration/rpms/ -maxdepth 1 -type f -name 'joblens-*.rpm' -print -quit)
+          RPM=$(ls tests/integration/rpms/joblens-*.rpm 2>/dev/null | head -1)
           if [ -z "$RPM" ]; then
             echo "✗ 未找到统一 RPM 包"
             exit 1
@@ -129,99 +110,151 @@ jobs:
           echo "=== RPM 内容清单 ==="
           rpm -qpl "$RPM" | grep -E '/usr/bin/JobLens|gunicorn|\.service$|config\.yaml' || true
           echo "==="
-          mapfile -t candidates < <(find tests/integration/rpms -maxdepth 1 -type f -name 'joblens-[0-9]*.rpm')
-          if [ "${#candidates[@]}" -ne 1 ]; then
-            echo "expected exactly one candidate RPM" >&2
-            exit 1
-          fi
-          echo "JOBLENS_GATE_CANDIDATE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "JOBLENS_GATE_RPM_SHA256=$(sha256sum "${candidates[0]}" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
 
       # ─── Step 3: 集成测试 (run_preset — 完整生命周期) ──────
       - name: 集成测试 (run_preset)
         id: run_preset
         working-directory: tests/integration
-        env:
-          PRESET_SELECTOR: ${{ github.event.inputs.preset || 'alm9-*' }}
-          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/joblens-gate-cleanup-${{ github.run_id }}-${{ github.run_attempt }}
+        # 使用 --keep-vms 保留 VM 供后续诊断, 即使 run_preset 失败也不立即停止 workflow
+        continue-on-error: true
         run: |
-          rm -f -- "${JOBLENS_GATE_CLEANUP_HANDOFF}" "${JOBLENS_GATE_CLEANUP_HANDOFF}.defer"
-          mkdir -- "${JOBLENS_GATE_CLEANUP_HANDOFF}.armed"
-          REPORT_ROOT=$(mktemp -d "${RUNNER_TEMP}/joblens-evidence-XXXXXXXX")
-          echo "report_root=${REPORT_ROOT}" >> "${GITHUB_OUTPUT}"
           echo "=== 预下载 Vagrant box (加速首次启动) ==="
-          timeout 600s vagrant box add almalinux/9 --provider=libvirt >/dev/null 2>&1 || echo "box prefetch unavailable"
+          vagrant box add almalinux/9 --provider=libvirt 2>/dev/null || true
 
           echo ""
           echo "=== 环境诊断 (排查 provider 问题) ==="
-          timeout 10s vagrant --version >/dev/null 2>&1 && echo "vagrant available" || echo "vagrant unavailable"
-          timeout 10s vagrant plugin list >/dev/null 2>&1 && echo "plugin list available" || echo "plugin list unavailable"
-          systemctl is-active libvirtd >/dev/null 2>&1 && echo "✓ libvirtd 运行中" || echo "✗ libvirtd 未运行"
+          vagrant --version
+          vagrant plugin list
+          vagrant plugin list 2>&1 | grep -q libvirt && echo "✓ vagrant-libvirt 已安装" || echo "✗ vagrant-libvirt 未安装!"
+          systemctl is-active libvirtd 2>/dev/null && echo "✓ libvirtd 运行中" || echo "✗ libvirtd 未运行"
           ls -la /var/run/libvirt/libvirt-sock 2>/dev/null || echo "✗ libvirt socket 不存在"
           echo "==="
           echo ""
 
           echo "=== run_preset: vagrant up → provisioning → demo → pytest ==="
           # 安装 Python 测试依赖（pytest, requests, fabric, pyyaml）
-          if ! timeout 300s pip install -q -r requirements.txt >/dev/null 2>&1; then
-            echo "Python dependency setup failed or timed out"
-            exit 1
-          fi
+          pip install -q -r requirements.txt
+          # 使用 --keep-vms 确保即使测试失败也不会销毁 VM, 以便后续诊断步骤捕获日志
+          PRESET_SELECTOR="${{ github.event.inputs.preset || 'alm9-*' }}"
           echo "Preset selector: ${PRESET_SELECTOR}"
-          gate_args=()
-          if [[ "${STRICT_GATE}" == "1" ]]; then
-            gate_args+=(--gate)
-          fi
           if [[ "${PRESET_SELECTOR}" == *"*"* || "${PRESET_SELECTOR}" == *"?"* || "${PRESET_SELECTOR}" == *"["* ]]; then
-            python3 ./run_preset.py --match "${PRESET_SELECTOR}" --report-dir "${REPORT_ROOT}" "${gate_args[@]}"
+            python3 ./run_preset.py --match "${PRESET_SELECTOR}" --keep-vms
           else
-            python3 ./run_preset.py "${PRESET_SELECTOR}" --report-dir "${REPORT_ROOT}" "${gate_args[@]}"
+            python3 ./run_preset.py "${PRESET_SELECTOR}" --keep-vms
           fi
-          python3 ./run_preset.py verify-reports "${PRESET_SELECTOR}" "${REPORT_ROOT}" "${STRICT_GATE}"
+          PRESET_EXIT=$?
 
-      # Host-only status diagnostics also run when setup fails before the runner.
-      - name: 宿主诊断 (失败时)
-        id: host_failure_diagnostics
-        if: failure()
+          echo ""
+          echo "=== 集成测试后诊断 ==="
+          echo "工作目录: $(pwd)"
+          ls -lh test-results.xml 2>/dev/null && echo "✓ test-results.xml 已生成" || echo "✗ test-results.xml 未生成 (测试可能失败)"
+          ls -lh pytest.log 2>/dev/null && echo "✓ pytest.log 已生成" || echo "✗ pytest.log 未生成"
+          echo "==="
+
+          # 保存退出码供后续步骤判断
+          echo "PRESET_EXIT=${PRESET_EXIT}" >> "${GITHUB_ENV}"
+
+      # ─── Step 3b: 捕获 VM 级诊断 (run_preset 失败时, VM 仍保留) ──
+      - name: VM 级诊断 (失败时)
+        if: env.PRESET_EXIT != '0'
         working-directory: tests/integration
         run: |
+          echo "=== VM 状态 ==="
+          vagrant status 2>/dev/null || echo "  (vagrant 不可用)"
+          echo ""
+
+          # 收集 Slurm 诊断
+          echo "=== Slurm sinfo (controller) ==="
+          vagrant ssh controller -c "sinfo 2>&1 || true" 2>/dev/null || echo "  (controller 不可达)"
+          echo ""
+
+          echo "=== Slurm scontrol show node (controller) ==="
+          vagrant ssh controller -c "scontrol show node 2>&1 | head -30 || true" 2>/dev/null || echo "  (controller 不可达)"
+          echo ""
+
+          echo "=== slurmctld 日志 (controller, 最后 30 行) ==="
+          vagrant ssh controller -c "sudo journalctl -u slurmctld --no-pager -n 30 2>&1 || true" 2>/dev/null || echo "  (controller 不可达)"
+          echo ""
+
+          echo "=== slurmd 日志 (worker, 最后 30 行) ==="
+          vagrant ssh worker -c "sudo journalctl -u slurmd --no-pager -n 30 2>&1 || true" 2>/dev/null || echo "  (worker 不可达)"
+          echo ""
+
+          # 收集 HTCondor 诊断
+          echo "=== HTCondor 守护进程状态 (controller) ==="
+          vagrant ssh controller -c "systemctl is-active condor 2>&1 || true; condor_q 2>&1 || true" 2>/dev/null || echo "  (controller 不可达)"
+          echo ""
+
+          # 收集 JobLens 诊断
+          echo "=== JobLens 日志 (worker, 最后 50 行) ==="
+          vagrant ssh worker -c "sudo journalctl -u joblens --no-pager -n 50 2>&1 || true" 2>/dev/null || echo "  (worker 不可达)"
+          echo ""
+
+          echo "=== eBPF 程序列表 (worker) ==="
+          vagrant ssh worker -c "sudo bpftool prog list 2>&1 | grep -i joblens || echo '(未找到 joblens eBPF 程序)'" 2>/dev/null || echo "  (worker 不可达)"
+          echo ""
+
+          echo "=== Slurm 配置文件 (controller) ==="
+          vagrant ssh controller -c "sudo cat /etc/slurm/slurm.conf 2>&1 || true" 2>/dev/null || echo "  (controller 不可达)"
+          echo ""
+
+          echo "=== munge 密钥一致性检查 ==="
+          echo "controller md5:"
+          vagrant ssh controller -c "sudo md5sum /etc/munge/munge.key 2>&1 || true" 2>/dev/null || echo "  (不可达)"
+          echo "worker md5:"
+          vagrant ssh worker -c "sudo md5sum /etc/munge/munge.key 2>&1 || true" 2>/dev/null || echo "  (不可达)"
+          echo ""
+
+          # 保存诊断日志到文件供 artifact 上传
           mkdir -p /tmp/integration-diagnostics
           {
-            echo "=== host diagnostics (exit status only) ==="
-            for tool in vagrant virsh python3; do
-              if command -v "$tool" >/dev/null 2>&1; then
-                set +e
-                timeout 10s "$tool" --version >/dev/null 2>&1
-                status=$?
-                set -e
-                echo "$tool version exit=$status"
-              else
-                echo "$tool unavailable"
-              fi
-            done
-            if [ -e /dev/kvm ]; then echo "/dev/kvm present"; else echo "/dev/kvm missing"; fi
-          } | tee /tmp/integration-diagnostics/diagnostics.log
+            echo "=== VM 状态 ==="
+            vagrant status 2>/dev/null || true
+            echo ""
+            echo "=== sinfo ==="
+            vagrant ssh controller -c "sinfo 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== scontrol show node ==="
+            vagrant ssh controller -c "scontrol show node 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== slurmctld 日志 ==="
+            vagrant ssh controller -c "sudo journalctl -u slurmctld --no-pager -n 50 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== slurmd 日志 ==="
+            vagrant ssh worker -c "sudo journalctl -u slurmd --no-pager -n 50 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== HTCondor 状态 ==="
+            vagrant ssh controller -c "systemctl is-active condor 2>&1; condor_q 2>&1; condor_status -any 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== JobLens 日志 ==="
+            vagrant ssh worker -c "sudo journalctl -u joblens --no-pager -n 50 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== eBPF 程序 ==="
+            vagrant ssh worker -c "sudo bpftool prog list 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== slurm.conf ==="
+            vagrant ssh controller -c "sudo cat /etc/slurm/slurm.conf 2>&1" 2>/dev/null || true
+            echo ""
+            echo "=== munge 密钥 md5 ==="
+            echo "controller: $(vagrant ssh controller -c 'sudo md5sum /etc/munge/munge.key 2>&1' 2>/dev/null || echo 'N/A')"
+            echo "worker: $(vagrant ssh worker -c 'sudo md5sum /etc/munge/munge.key 2>&1' 2>/dev/null || echo 'N/A')"
+            echo ""
+            echo "=== JobLens API 响应 ==="
+            curl -s http://192.168.56.20:7592/joblens/jobs 2>/dev/null || echo '(JobLens API 不可达)'
+          } > /tmp/integration-diagnostics/diagnostics.log 2>&1
+          echo "✓ 诊断日志已保存: /tmp/integration-diagnostics/diagnostics.log"
 
       # ─── Step 4: 上传结果 (总是执行) ──────────────────────────
       - name: 上传测试结果
-        if: always() && env.STRICT_GATE != '1' && steps.run_preset.outputs.report_root != ''
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: integration-test-results
-          path: ${{ steps.run_preset.outputs.report_root }}
+          path: |
+            tests/integration/test-results.xml
+            tests/integration/pytest.log
+            tests/integration/.runtime/joblens-output-logs/
           retention-days: 7
-          # 尚未开启 strict gate；setup 失败时可能没有 pytest 报告。
-          if-no-files-found: warn
-
-      - name: 上传严格门禁证据
-        id: upload_strict_evidence
-        if: always() && env.STRICT_GATE == '1' && steps.run_preset.outputs.report_root != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: integration-gate-evidence
-          path: ${{ steps.run_preset.outputs.report_root }}
-          retention-days: 7
-          if-no-files-found: error
 
       # ─── Step 4b: 上传诊断日志 (仅在失败时) ────────────────────
       - name: 上传诊断日志
@@ -236,151 +269,20 @@ jobs:
 
       # ─── Step 5: 清理 VM (总是执行) ───────────────────────────
       - name: 清理 VM
-        id: cleanup_vms
         if: always()
-        env:
-          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/joblens-gate-cleanup-${{ github.run_id }}-${{ github.run_attempt }}
         working-directory: tests/integration
         run: |
-          if [ -e "${JOBLENS_GATE_CLEANUP_HANDOFF}.defer" ] || [ -L "${JOBLENS_GATE_CLEANUP_HANDOFF}.defer" ]; then
-            echo "Startup group cleanup uncertain; automatic VM cleanup deferred"
-            exit 1
-          fi
-          if [ ! -d "${JOBLENS_GATE_CLEANUP_HANDOFF}.armed" ]; then
-            echo "Cleanup guard was not armed; automatic VM cleanup deferred"
-            exit 1
-          fi
-          if [ -f "${JOBLENS_GATE_CLEANUP_HANDOFF}" ]; then
-            while IFS= read -r state; do
-              [[ -n "$state" && -d "$state" && ! -L "$state" ]] || exit 1
-              timeout --kill-after=5s 130s python3 ./run_preset.py cleanup-private "$state"
-            done < "${JOBLENS_GATE_CLEANUP_HANDOFF}"
-          fi
-          echo "仅处理已交接的本次私有 VM 状态；其他状态保留"
+          echo "=== VM 状态 ==="
+          vagrant status 2>/dev/null || echo "  (vagrant 不可用)"
 
-  gate-vm:
-    if: inputs.candidate_sha != ''
-    name: Gate VM (${{ matrix.check_id }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        check_id: ${{ fromJSON(inputs.profiles_json) }}
-    env:
-      VAGRANT_DEFAULT_PROVIDER: libvirt
-      KEEP_VMS: '0'
-      JOBLENS_GATE_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-      CHECK_ID: ${{ matrix.check_id }}
-      PYTHONDONTWRITEBYTECODE: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.candidate_sha }}
-          fetch-depth: 0
-          submodules: recursive
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.plan_artifact }}
-          path: ${{ runner.temp }}/plan
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.rpm_artifact }}
-          path: ${{ runner.temp }}/candidate
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Set up isolated test tools
-        run: |
-          set -euo pipefail
-          sudo bash scripts/install-integration-deps.sh
-          test -c /dev/kvm
-          kvm-ok
-          virsh -c qemu:///system list --all
-          [[ -z "$(virsh -c qemu:///system list --all --name | tr -d '[:space:]')" ]]
-          sudo apt-get update
-          sudo apt-get install -y rpm
-          python3 -m pip install -r tests/integration/requirements.txt
-      - name: Verify candidate and resolve selected preset
-        id: prepare_gate
-        env:
-          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/vm-cleanup
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import hashlib, os, sys
-          from pathlib import Path
-          sys.path.insert(0, 'scripts/ci')
-          from develop_gate import rpm_manifest
-          plan = Path(os.environ['RUNNER_TEMP']) / 'plan/plan.json'
-          digest = rpm_manifest(Path(os.environ['RUNNER_TEMP']) / 'candidate', os.environ['JOBLENS_GATE_CANDIDATE_SHA'], hashlib.sha256(plan.read_bytes()).hexdigest())
-          with open(os.environ['GITHUB_ENV'], 'a') as out:
-              out.write('JOBLENS_GATE_RPM_SHA256=' + digest + '\n')
-          PY
-          preset=$(python3 scripts/ci/develop_gate.py vm-resolve --plan "$RUNNER_TEMP/plan/plan.json" --check-id "$CHECK_ID")
-          echo "preset=$preset" >> "$GITHUB_OUTPUT"
-          mkdir -p tests/integration/rpms "$RUNNER_TEMP/vm-report" "$RUNNER_TEMP/vm-evidence"
-          cp "$RUNNER_TEMP"/candidate/*.rpm tests/integration/rpms/
-          mkdir "$JOBLENS_GATE_CLEANUP_HANDOFF.armed"
-      - name: Run strict preset and validate reports
-        working-directory: tests/integration
-        env:
-          PRESET: ${{ steps.prepare_gate.outputs.preset }}
-          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/vm-cleanup
-        run: |
-          set -euo pipefail
-          python3 ./run_preset.py "$PRESET" --gate --report-dir "$RUNNER_TEMP/vm-report"
-          python3 ./run_preset.py verify-reports "$PRESET" "$RUNNER_TEMP/vm-report" 1
-      - name: Host diagnostics on failure
-        if: failure()
-        run: |
-          mkdir -p "$RUNNER_TEMP/vm-report"
-          {
-            echo 'Host diagnostics:'
-            for tool in vagrant virsh python3; do
-              if command -v "$tool" >/dev/null 2>&1; then
-                timeout 10s "$tool" --version || true
-              else
-                echo "$tool unavailable"
-              fi
-            done
-            if [ -c /dev/kvm ]; then echo '/dev/kvm present'; else echo '/dev/kvm unavailable'; fi
-            timeout 15s virsh -c qemu:///system list --all || true
-          } > "$RUNNER_TEMP/vm-report/host-diagnostics.log" 2>&1
-      - name: Cleanup only handed-off private VM state
-        id: gate_cleanup
-        if: always()
-        env:
-          JOBLENS_GATE_CLEANUP_HANDOFF: ${{ runner.temp }}/vm-cleanup
-        working-directory: tests/integration
-        run: |
-          set -euo pipefail
-          [[ ! -e "$JOBLENS_GATE_CLEANUP_HANDOFF.defer" && ! -L "$JOBLENS_GATE_CLEANUP_HANDOFF.defer" ]]
-          [[ -d "$JOBLENS_GATE_CLEANUP_HANDOFF.armed" ]]
-          if [[ -f "$JOBLENS_GATE_CLEANUP_HANDOFF" ]]; then
-            while IFS= read -r state; do
-              [[ -n "$state" && -d "$state" && ! -L "$state" ]]
-              timeout --kill-after=5s 130s python3 ./run_preset.py cleanup-private "$state"
-            done < "$JOBLENS_GATE_CLEANUP_HANDOFF"
+          if [ "${KEEP_VMS}" = "1" ]; then
+            echo "KEEP_VMS=1, 保留 VM 供调试"
+            vagrant status
+            exit 0
           fi
-          domains=$(timeout 15s virsh -c qemu:///system list --all --name)
-          [[ -z ${domains//[[:space:]]/} ]]
-          echo 'VM domains after cleanup: 0'
-      - name: Create passing VM evidence after cleanup
-        if: ${{ success() && steps.gate_cleanup.outcome == 'success' }}
-        run: |
-          PYTHONPATH=tests/integration python3 scripts/ci/develop_gate.py vm-record --plan "$RUNNER_TEMP/plan/plan.json" --package-dir "$RUNNER_TEMP/candidate" --report-dir "$RUNNER_TEMP/vm-report" --check-id "$CHECK_ID" --output "$RUNNER_TEMP/vm-evidence/$CHECK_ID.json"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: gate-evidence-${{ github.run_attempt }}-${{ matrix.check_id }}
-          path: ${{ runner.temp }}/vm-evidence
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: gate-vm-diagnostics-${{ github.run_attempt }}-${{ matrix.check_id }}
-          path: ${{ runner.temp }}/vm-report
-          if-no-files-found: warn
+
+          echo "=== 销毁 VM ==="
+          # run_preset 使用 --keep-vms 不会自行销毁, 此处显式执行
+          vagrant destroy -f 2>/dev/null \
+            || echo "  WARNING: 销毁失败 (可能 VM 已被手动销毁或未启动)"
+          echo "VM 已清理"

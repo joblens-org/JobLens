@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -10,7 +9,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
+    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -26,7 +25,7 @@ if [ -n "${JOBLENS_TEST_SANITIZER:-}" ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
+cmake --build "$build" -j 2
 link=""
 while IFS= read -r command; do
     if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
@@ -38,12 +37,8 @@ ${CXX:-c++} -std=c++17 -O0 -g $joblens_test_defines \
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/test.o\"}
 command=${command/ -o JobLens / -Wl,--wrap=sysconf -o \"$work\/test\" }
 (cd "$build"; bash -c "$command")
-# Only the optional syscall-count gate is skipped; the same binary always runs.
-if [[ ${JOBLENS_SYSCALL_TRACE:-1} == 0 ]]; then
-    gate_run_test 30 "$work/test"
-else
-    timeout 30 strace -f -s 256 -e trace=openat,write -o "$work/trace" "$work/test"
-    python3 - "$work/trace" <<'PY'
+timeout 30 strace -f -s 256 -e trace=openat,write -o "$work/trace" "$work/test"
+python3 - "$work/trace" <<'PY'
 import collections
 import re
 import sys
@@ -69,4 +64,3 @@ expected = dict(system_stat=1, stat=1, status=2, comm=1)
 assert dict(phases['fallback']) == expected, (dict(phases['fallback']), expected)
 print('Verified one /proc/stat read per Job, no redundant comm reads and stat-failure fallback')
 PY
-fi

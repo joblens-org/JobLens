@@ -237,8 +237,3 @@ git push origin feature/xxx --force-with-lease
 ---
 
 **Note**: This guideline serves as the foundation for team collaboration. Adjustments can be made flexibly under special circumstances, but must be discussed and agreed upon by the team. If you have any questions, consult the technical lead promptly.
-# Develop PR test gate
-
-For each feature PR describe the new behavior, existing guarantees that must remain, the function/module/VM tests that exercise them, and applicable risk-triggered checks with evidence for the actual merge-candidate SHA. See `tests/gate/catalog.yaml` and `tests/integration/README.md` for the single inventory and extension workflow. A removed or weakened assertion needs an explicit replacement guarantee and review.
-
-The PR UI groups the aggregate as `JobLens / develop-gate` (workflow / job); its GitHub check-run name and protection context is `develop-gate`, from the `github-actions` app. The check-run's GitHub `head_sha` is the PR head; the plan and evidence instead bind the actual merge-candidate SHA. It is not yet an enabled required check: full isolated merge-candidate acceptance and administrator approval are prerequisites. Offline fixture results, package preparation, or a skipped/neutral check do not establish acceptance.

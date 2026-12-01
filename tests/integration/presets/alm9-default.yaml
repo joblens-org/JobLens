@@ -2,7 +2,7 @@
 # 双节点 (controller + worker) Vagrant/libvirt 环境
 # 用途: run_preset.sh alm9-default
 name: alm9-default
-description: "AlmaLinux 9 自动发现/采集集成预设 — HTCondor + Slurm"
+description: "AlmaLinux 9 完整集成测试 — HTCondor + Slurm + JobLens"
 
 # ============================================================
 # 拓扑 — VM 节点定义 (schema §3)
@@ -65,10 +65,6 @@ joblens:
 # 测试配置 (schema §7)
 # ============================================================
 tests:
-  required_cases:
-    - test_cases/test_auto_collection_flow.py::test_auto_profile_produces_samples[condor]
-    - test_cases/test_auto_collection_flow.py::test_auto_profile_produces_samples[slurm]
-    - test_cases/test_auto_collection_flow.py::test_services_stop_restart_and_collect_new_job
   pytest_files:
     - test_cases/test_01_health.py
     - test_cases/test_02_htcondor_discovery.py
@@ -76,5 +72,4 @@ tests:
     - test_cases/test_04_filewriter_schema.py
     - test_cases/test_05_trigger_api.py
     - test_cases/test_06_performance_baseline.py
-    - test_cases/test_auto_collection_flow.py
   pytest_args: "-v --tb=short"

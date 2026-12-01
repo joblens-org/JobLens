@@ -22,7 +22,6 @@ Slurm 控制器部署脚本 — 安装 slurmctld + munge, 动态生成 slurm.con
 可选参数:
   --help, -h            显示此帮助信息
   --dry-run             仅生成并打印 slurm.conf, 不安装任何包或启动服务
-  --oversubscribe=2     测试环境的 debug 分区允许两个共享作业 (默认不启用)
 
 示例:
   controller.sh --rpm-dir=/tmp/slurm-rpms --hostname=controller \\
@@ -37,8 +36,6 @@ HOSTNAME=""
 CONTROLLER_IP=""
 NODES_JSON=""
 DRY_RUN=false
-OVERSUBSCRIBE=""
-OVERSUBSCRIBE_SET=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -78,11 +75,6 @@ while [[ $# -gt 0 ]]; do
             DRY_RUN=true
             shift
             ;;
-        --oversubscribe=*)
-            OVERSUBSCRIBE="${1#*=}"
-            OVERSUBSCRIBE_SET=true
-            shift
-            ;;
         --help|-h)
             usage
             exit 0
@@ -115,9 +107,6 @@ if [[ -z "${CONTROLLER_IP}" ]]; then
 fi
 if [[ -z "${NODES_JSON}" ]]; then
     fatal "缺少 --nodes-json 参数"
-fi
-if [[ "$OVERSUBSCRIBE_SET" == true && "$OVERSUBSCRIBE" != "2" ]]; then
-    fatal "--oversubscribe 仅支持 2"
 fi
 
 # ---- 校验并解析 nodes-json ----
@@ -156,8 +145,6 @@ print(','.join(n['host'] for n in nodes))
 
 # ---- slurm.conf 内容生成 ----
 generate_slurm_conf() {
-    local share_option=""
-    if [[ "$OVERSUBSCRIBE" == "2" ]]; then share_option=" OverSubscribe=YES:2"; fi
     cat << SLURM_EOF
 ClusterName=${HOSTNAME}
 SlurmctldHost=${HOSTNAME}
@@ -176,7 +163,7 @@ StateSaveLocation=/var/spool/slurmctld
 SlurmctldLogFile=/var/log/slurm/slurmctld.log
 SlurmdLogFile=/var/log/slurm/slurmd.log
 ${NODENAME_LINES}
-PartitionName=debug Nodes=${NODE_LIST} Default=YES MaxTime=INFINITE State=UP${share_option}
+PartitionName=debug Nodes=${NODE_LIST} Default=YES MaxTime=INFINITE State=UP
 SLURM_EOF
 }
 
