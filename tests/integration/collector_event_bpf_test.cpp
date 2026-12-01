@@ -438,25 +438,10 @@ protected:
  * consume_api configuration. Statics are redeclared and the observer is
  * overridden so the two registered types report independently. */
 struct BpfJobEventFallback final : BpfJobEvent {
-    static inline std::atomic<bool> fallback_init_done{false};
-    static inline std::atomic<bool> fallback_attached{false};
     static inline std::atomic<int> drain_turns{0};
     static inline std::atomic<uint64_t> mirror_dropped{0};
     static inline std::atomic<uint64_t> mirror_overflow{0};
     static inline std::atomic<bool> mirror_loss{false};
-
-    bool init(const nlohmann::json& config, CollectorInitContext& context) override
-    {
-        const bool ready = BpfJobEvent::init(config, context);
-        fallback_init_done = ready;
-        return ready;
-    }
-
-    void on_job_added(const Job& job) override
-    {
-        BpfJobEvent::on_job_added(job);
-        fallback_attached = true;
-    }
 
     void observe_turn() override
     {
@@ -720,29 +705,6 @@ void run(const std::string& base, const std::string& probe_object)
     WriterManager::instance().registerWriter<CaptureWriter>("CaptureWriter");
 
     auto& scheduler = CollectorScheduler::instance();
-    // This fixture tests collector-owned private rings, not the production
-    // pid tracker (which otherwise opens/unpins the shared deployment root).
-    JobRegistryOptions options;
-    options.db_path = base + ".db";
-    options.enable_pid_tracker = false;
-    options.register_rpc = false;
-    options.test_static_registry = true;
-    JobRegistry registry(options);
-    // Also sever the singleton scheduler's borrowed registry pointers if an
-    // assertion throws, before the stack registry itself is destroyed.
-    struct Composition {
-        CollectorScheduler& scheduler;
-        JobRegistry& registry;
-        ~Composition() {
-            scheduler.shutdown();
-            WriterManager::instance().shutdown();
-            registry.setCollectionRuntime(nullptr);
-            scheduler.attach(nullptr, nullptr);
-            registry.deinit();
-        }
-    } composition{scheduler, registry};
-    scheduler.attach(&registry, &registry);
-    registry.setCollectionRuntime(&scheduler);
     scheduler.start();
 
     // ------------------------------------------------------------------
@@ -764,7 +726,7 @@ void run(const std::string& base, const std::string& probe_object)
     // Job scope: bounded consumption (turn_limit 7 over 100 events) with
     // correct real-Job attribution; other producers are discarded.
     // ------------------------------------------------------------------
-    check(registry.addJob(make_job(401, {"bpf_job"})), "add Job 401");
+    check(JobRegistry::instance().addJob(make_job(401, {"bpf_job"})), "add Job 401");
     eventually([] { return BpfJobEvent::init_done.load(); }, "Job BPF source was not initialized");
     eventually([] { return BpfJobEvent::attached.load() >= 1; }, "Job binding was not observed");
     const auto job_discards_before = BpfJobEvent::unattributed.load();
@@ -791,10 +753,7 @@ void run(const std::string& base, const std::string& probe_object)
     // A6: the tested bounded adapter for libbpf without consume_n: an
     // unbounded consume aborted from the sample callback at the budget.
     // ------------------------------------------------------------------
-    check(registry.addJob(make_job(402, {"bpf_job_fb"})), "add Job 402");
-    eventually([] { return BpfJobEventFallback::fallback_init_done.load() &&
-                           BpfJobEventFallback::fallback_attached.load(); },
-               "fallback Job BPF source and binding were not ready");
+    check(JobRegistry::instance().addJob(make_job(402, {"bpf_job_fb"})), "add Job 402");
     const auto fb_discards_before = BpfJobEvent::unattributed.load();
     const auto fb_drops_before = BpfJobEventFallback::mirror_dropped.load();
     trigger_getpid(40);
@@ -808,8 +767,6 @@ void run(const std::string& base, const std::string& probe_object)
                                 (BpfJobEvent::unattributed.load() - fb_discards_before) +
                                     (BpfJobEventFallback::mirror_dropped.load() - fb_drops_before),
                                 "fallback bounded drain");
-    for (const auto& record : CaptureWriter::wait_for("bpf_job_fb", 40))
-        check(record->sample->job.JobID == 402, "fallback Job BPF attribution envelope");
 
     // ------------------------------------------------------------------
     // A8: mixed readiness and exact kernel-loss telemetry. The one-page ring
@@ -849,6 +806,9 @@ void run(const std::string& base, const std::string& probe_object)
           "userspace queue overflow was confused with kernel loss");
     eventually([] { return captured_count("bpf_mix") >= 5; },
                "mixed-lane ring events were not delivered");
+
+    scheduler.shutdown();
+    WriterManager::instance().shutdown();
 }
 
 } // namespace

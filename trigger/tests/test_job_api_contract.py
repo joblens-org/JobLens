@@ -815,6 +815,17 @@ def test_read_status_passes_through_lifecycle_states(install_core, core_status: 
     assert response.get_json() == core_status
 
 
+def test_read_status_does_not_upgrade_disabled_registry_to_healthy(install_core) -> None:
+    core_status = {"status": "disabled", "enabled": False, "sources": []}
+    install_core(response=core_status)
+
+    body = _app().test_client().get("/joblens/jobs/status").get_json()
+
+    assert body["status"] == "disabled"
+    assert body["enabled"] is False
+    assert "healthy" not in body
+
+
 def test_read_status_missing_registry_returns_404(install_core) -> None:
     install_core(
         response={

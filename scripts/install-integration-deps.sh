@@ -69,7 +69,7 @@ apt-get update -qq
 
 # 检查是否已安装 (避免重复安装)
 MISSING_PKGS=""
-for pkg in qemu-system-x86 libvirt-daemon-system libvirt-clients \
+for pkg in qemu-kvm libvirt-daemon-system libvirt-clients \
            libvirt-dev virtinst bridge-utils cpu-checker \
            qemu-utils dnsmasq-base; do
     if ! dpkg -s "$pkg" >/dev/null 2>&1; then

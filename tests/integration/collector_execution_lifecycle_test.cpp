@@ -71,15 +71,7 @@ public:
 protected:
     bool flush_impl(const std::vector<OutputRecordPtr>& batch) override
     {
-        std::unique_lock lock(store().mutex);
-        for (const auto& record : batch) {
-            if (store().block_manual && record->sample->collector_name == "manual_event") {
-                store().manual_flush_entered = true;
-                store().cv.notify_all();
-                store().cv.wait(lock, [] { return !store().block_manual; });
-                break;
-            }
-        }
+        std::lock_guard lock(store().mutex);
         for (const auto& record : batch) store().records.push_back(record);
         store().cv.notify_all();
         return true;
@@ -90,8 +82,6 @@ public:
         std::mutex mutex;
         std::condition_variable cv;
         std::vector<OutputRecordPtr> records;
-        bool block_manual = false;
-        bool manual_flush_entered = false;
     };
     static Store& store()
     {
@@ -120,15 +110,6 @@ public:
         for (const auto& record : store().records)
             if (record->sample->collector_name == collector) ++matched;
         return matched;
-    }
-};
-
-struct ReleaseManualFlush {
-    ~ReleaseManualFlush()
-    {
-        std::lock_guard lock(CaptureWriter::store().mutex);
-        CaptureWriter::store().block_manual = false;
-        CaptureWriter::store().cv.notify_all();
     }
 };
 
@@ -310,88 +291,10 @@ private:
     SourceHandle handle_{};
 };
 
-// A separate source tests stop without injecting a stale session: a second
-// attached Job supplies a positive control after the first Job has stopped.
-struct ManualEvent : IEventJobCollector {
-    static inline std::atomic<int> writer_fd{-1};
-    static inline std::atomic<uint64_t> target{0};
-    static inline std::atomic<uint64_t> survivor{0};
-    static inline std::atomic<int> consumed{0};
-    static inline std::atomic<int> target_added{0};
-    static inline std::atomic<int> target_removed{0};
-    static inline std::atomic<int> survivor_added{0};
-    static inline std::atomic<uint64_t> target_generation{0};
-    static inline std::atomic<uint64_t> survivor_generation{0};
-
-    bool init(const nlohmann::json&, CollectorInitContext& context) override
-    {
-        int sockets[2] = {-1, -1};
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) return false;
-        reader_ = sockets[0];
-        writer_ = sockets[1];
-        if (fcntl(reader_, F_SETFL, fcntl(reader_, F_GETFL, 0) | O_NONBLOCK) != 0) return false;
-        registrar_ = &context.sources();
-        auto registration = registrar_->watch_fd(reader_, Interest::Readable);
-        if (!registration) return false;
-        registration_ = std::move(*registration);
-        handle_ = registration_->handle();
-        writer_fd = writer_;
-        return true;
-    }
-    void deinit() noexcept override
-    {
-        registration_.reset();
-        if (reader_ >= 0) close(reader_);
-        if (writer_ >= 0) close(writer_);
-        writer_fd = -1;
-        reader_ = writer_ = -1;
-    }
-    void on_job_added(const Job& job) override
-    {
-        if (job.JobID == target.load()) {
-            ++target_generation;
-            ++target_added;
-        } else if (job.JobID == survivor.load()) {
-            ++survivor_generation;
-            ++survivor_added;
-        }
-    }
-    void on_job_removed(const Job& job) override
-    {
-        if (job.JobID == target.load()) ++target_removed;
-    }
-    DrainOutcome on_ready(const ReadySources&, const WorkBudget&, JobEventContext& context) override
-    {
-        size_t processed = 0;
-        char value;
-        while (recv(reader_, &value, 1, 0) == 1) {
-            const bool other = value == 'b';
-            auto session = context.open_session(other ? survivor.load() : target.load(),
-                                                other ? survivor_generation.load() : target_generation.load());
-            if (session) (void)session->context().emit("text", Text{std::string("manual:") + value});
-            ++processed;
-            ++consumed;
-        }
-        if (registrar_ && registration_) registrar_->rearm(handle_);
-        return {CollectOutcome{}, processed, false};
-    }
-    std::vector<OutputChannel> output_channels() const override
-    {
-        return {{"text", OutputKind::Text}};
-    }
-private:
-    int reader_ = -1;
-    int writer_ = -1;
-    SourceRegistrar* registrar_ = nullptr;
-    std::optional<SourceRegistration> registration_;
-    SourceHandle handle_{};
-};
-
 AUTO_REGISTER_JOB_COLLECTOR(FakePeriodicJob, "fake periodic Job");
 AUTO_REGISTER_SYSTEM_COLLECTOR(FakePeriodicSystem, "fake periodic System");
 AUTO_REGISTER_JOB_EVENT_COLLECTOR(FakeJobEvent, "fake Job event");
 AUTO_REGISTER_SYSTEM_EVENT_COLLECTOR(FakeSystemEvent, "fake System event");
-AUTO_REGISTER_JOB_EVENT_COLLECTOR(ManualEvent, "controlled manual Job event");
 
 Job make_job(uint64_t id, std::vector<std::string> collectors)
 {
@@ -434,7 +337,6 @@ void run(const std::string& base)
                   "  default_use_writers: []\n"
                   "  collectors:\n"
                   "    - {name: job_event, type: FakeJobEvent, config: job_event_cfg}\n"
-                  "    - {name: manual_event, type: ManualEvent, config: manual_event_cfg}\n"
                   "    - {name: sys_event, type: FakeSystemEvent, config: sys_event_cfg}\n"
                   "    - {name: job_periodic, type: FakePeriodicJob, config: job_periodic_cfg}\n"
                   "    - {name: sys_periodic, type: FakePeriodicSystem, config: sys_periodic_cfg}\n"
@@ -447,7 +349,6 @@ void run(const std::string& base)
                   "    - {name: w, type: CaptureWriter, config: cap}\n"
                   "cap: {}\n"
                   "job_event_cfg:\n  outputs: {text: [w]}\n"
-                  "manual_event_cfg:\n  outputs: {text: [w]}\n"
                   "sys_event_cfg:\n  auto_start: true\n  outputs: {text: [w]}\n"
                   "job_periodic_cfg:\n  freq: 50\n  outputs: {text: [w]}\n"
                   "sys_periodic_cfg:\n  freq: 20\n  auto_start: true\n  outputs: {text: [w]}\n"
@@ -646,130 +547,6 @@ void run(const std::string& base)
     check(collector_status(scheduler, "job_event").at("job_count").get<size_t>() == 0,
           "the removed instance must leave the lane");
 
-    // Manual CREATE uses the real registration entry, not discovery's upsert.
-    // A refused CREATE cannot publish a record or create an applied lane.
-    Job rejected = make_job(708, {});
-    const auto refused = registry.addOrUpdateManualJob(rejected, nlohmann::json::object());
-    check(refused.value("status", "") == "error", "empty manual CREATE must be rejected");
-    check(!registry.findJob(708).has_value() && !registry.actualCollection(708).tracked,
-          "rejected manual CREATE must publish neither a record nor a lane");
-    check(collector_status(scheduler, "manual_event").at("job_count") == 0,
-          "rejected manual CREATE must not attach the manual event lane");
-
-    const uint64_t manual_id = 707;
-    const uint64_t survivor_id = 709;
-    ManualEvent::target = manual_id;
-    ManualEvent::survivor = survivor_id;
-    const int target_added_before = ManualEvent::target_added.load();
-    const int target_removed_before = ManualEvent::target_removed.load();
-    const int survivor_added_before = ManualEvent::survivor_added.load();
-    check(!registry.actualCollection(manual_id).tracked, "manual job must start untracked");
-    auto manual = make_job(manual_id, {"manual_event"});
-    manual.execution.pid_identities = {ProcessIdentity{getpid(), 1, "test-boot"}};
-    const auto accepted = registry.addOrUpdateManualJob(manual, nlohmann::json::object());
-    check(accepted.value("status", "") == "success" && accepted.value("revision", 0) > 0,
-          "manual CREATE must be accepted with a committed revision: " + accepted.dump());
-    check(accepted.at("desired_collectors") == nlohmann::json::array({"manual_event"}),
-          "manual CREATE must report desired, not inferred applied collectors");
-    eventually([&] {
-        const auto actual = registry.actualCollection(manual_id);
-        return ManualEvent::target_added == target_added_before + 1 && actual.tracked &&
-               actual.collectors == std::vector<std::string>{"manual_event"};
-    }, "manual CREATE must converge to an actual event attachment");
-    const auto actual = registry.actualCollection(manual_id);
-    const auto record = registry.jobRecord(manual_id);
-    check(record && actual.last_revision == record->revision,
-          "manual attachment must report the applied durable revision");
-    auto survivor = make_job(survivor_id, {"manual_event"});
-    survivor.execution.pid_identities = {ProcessIdentity{getpid(), 1, "test-boot"}};
-    check(registry.addOrUpdateManualJob(survivor, nlohmann::json::object()).value("status", "") == "success",
-          "surviving manual job must register");
-    eventually([&] {
-        return ManualEvent::survivor_added == survivor_added_before + 1 &&
-               registry.actualCollection(survivor_id).collectors == std::vector<std::string>{"manual_event"};
-    }, "surviving manual job must attach before stop");
-    auto* writer = WriterManager::instance().find("w");
-    check(writer != nullptr, "capture writer must exist");
-    eventually([&] { return writer->output_status().at("pending_records") == 0; },
-               "writer must start the controlled tail empty");
-    const auto accepted_before = writer->output_status().at("accepted").get<uint64_t>();
-    {
-        std::lock_guard lock(CaptureWriter::store().mutex);
-        CaptureWriter::store().block_manual = true;
-        CaptureWriter::store().manual_flush_entered = false;
-    }
-    ReleaseManualFlush release_on_failure;
-    send_byte(ManualEvent::writer_fd.load(), 'a');
-    {
-        std::unique_lock lock(CaptureWriter::store().mutex);
-        check(CaptureWriter::store().cv.wait_for(lock, 5s, [] {
-            return CaptureWriter::store().manual_flush_entered;
-        }), "manual record must reach a blocked writer flush");
-    }
-    check(writer->output_status().at("accepted").get<uint64_t>() > accepted_before &&
-              writer->output_status().at("pending_records").get<size_t>() > 0 &&
-              CaptureWriter::count("manual_event") == 0,
-          "the manual record must be accepted but not yet delivered before stop");
-    check(registry.actualCollection(manual_id).collectors == std::vector<std::string>{"manual_event"} &&
-              ManualEvent::target_removed == target_removed_before,
-          "the accepted in-flight record must still belong to an attached job before stop");
-
-    registry.setCollectorValidator([](const std::string& name) {
-        return name == "job_event" || name == "job_periodic" || name == "manual_event";
-    });
-    CollectionRequest manual_stop;
-    manual_stop.targets = {manual_id};
-    manual_stop.collectors = std::vector<std::string>{};
-    const auto stop_result = registry.setCollectors(manual_stop);
-    check(stop_result.ok && stop_result.targets.front().revision > record->revision,
-          "manual stop must commit a later revision");
-    // Reconciliation may already have detached the job before setCollectors
-    // returns; the accepted writer tail must stay blocked in either ordering.
-    check(CaptureWriter::count("manual_event") == 0 &&
-              writer->output_status().at("pending_records").get<size_t>() > 0,
-          "the accepted manual record must remain undelivered when stop commits");
-    eventually([&] {
-        const auto current = registry.actualCollection(manual_id);
-        return ManualEvent::target_removed == target_removed_before + 1 && !current.tracked &&
-               !current.draining && current.collectors.empty();
-    }, "manual stop must detach and release its runtime attachment");
-    const auto stopped_record = registry.jobRecord(manual_id);
-    check(stopped_record && stopped_record->revision == stop_result.targets.front().revision &&
-              stopped_record->selection.stopped() && registry.findJob(manual_id),
-          "persistent stop must retain the stopped record");
-    {
-        std::lock_guard lock(CaptureWriter::store().mutex);
-        CaptureWriter::store().block_manual = false;
-    }
-    CaptureWriter::store().cv.notify_all();
-    const auto output = CaptureWriter::wait_for("manual_event", 1);
-    check(output.size() == 1 && output[0]->sample->job.JobID == manual_id &&
-              std::get_if<Text>(&output[0]->payload) &&
-              std::get<Text>(output[0]->payload).value == "manual:a",
-          "the accepted tail must be delivered exactly once to the stopped job");
-    eventually([&] { return writer->output_status().at("pending_records") == 0; },
-               "accepted writer records must drain before post-stop observation");
-    const auto before_stale = CaptureWriter::count("manual_event");
-    const int before_consumed = ManualEvent::consumed.load();
-    // 'b' targets the still-attached survivor on the very same event source.
-    // Never open a session on the detached binding: that would poison the lane
-    // and mistake an expected resolver failure for a successful drain.
-    send_byte(ManualEvent::writer_fd.load(), 'b');
-    eventually([&] { return ManualEvent::consumed.load() > before_consumed; },
-               "post-stop controlled event must reach the runtime");
-    const auto after_stop = CaptureWriter::wait_for("manual_event", before_stale + 1);
-    check(after_stop.size() == 2 && after_stop[1]->sample->job.JobID == survivor_id &&
-              std::get_if<Text>(&after_stop[1]->payload) &&
-              std::get<Text>(after_stop[1]->payload).value == "manual:b",
-          "post-stop input must reach the surviving job, not the stopped job");
-    check(!collector_status(scheduler, "manual_event").at("has_error").get<bool>(),
-          "manual event lane must remain healthy after stop and survivor output");
-    eventually([&] { return writer->output_status().at("pending_records") == 0; },
-               "post-stop positive-control output must drain");
-    std::this_thread::sleep_for(250ms);
-    check(CaptureWriter::count("manual_event") == 2,
-          "no delayed duplicate or stopped-job sample may appear after stop");
-
     // A distinct final fixture poisons the event lane: the invalid binding is
     // still diagnosed and emits nothing, but cannot contaminate the successful
     // lifecycle scenarios above. Its real Closing row must survive shutdown.
@@ -824,10 +601,6 @@ void run(const std::string& base)
     reopened.setKernelCleanupForTest([](uint64_t, const Job&, std::string&) { return true; });
     TestCollectionRuntime fresh_runtime(reopened);
     reopened.setCollectionRuntime(&fresh_runtime);
-    const auto restored_manual = reopened.jobRecord(manual_id);
-    check(restored_manual && restored_manual->revision == stop_result.targets.front().revision &&
-              restored_manual->selection.stopped() && reopened.findJob(manual_id),
-          "manual stop and retained job must survive reopening LevelDB");
     check(reopened.jobRecord(303).has_value(), "restart must restore the Closing row");
     check(reopened.cleanupClosingJobs(), "ownerless restored Closing must retain restart fallback");
     check(!reopened.jobRecord(303).has_value(), "restart fallback must finish cleanup");

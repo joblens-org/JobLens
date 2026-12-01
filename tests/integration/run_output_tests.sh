@@ -3,7 +3,6 @@
 # 需要先构建成功；SKIP_BUILD=1 可跳过重新构建。
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
-source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -12,7 +11,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
+    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -101,7 +100,7 @@ run_test() {
     local command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$name.o\"}
     command=${command/ -o JobLens / -o \"$work\/$name\" }
     (cd "$build"; bash -c "$command")
-    gate_run_test 120 "$work/$name" "$config"
+    timeout 120 "$work/$name" "$config"
 }
 
 cat > "$work/wm_lifecycle.yaml" <<EOF
