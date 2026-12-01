@@ -7,16 +7,15 @@ import shlex
 import subprocess
 import sys
 import time
+import json
 from pathlib import Path
 from typing import Generator, Optional
 
 import pytest
 
-try:
-    utils = importlib.import_module("test_cases.utils")
-except ModuleNotFoundError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    utils = importlib.import_module("utils")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+utils = importlib.import_module("test_cases.utils")
+sys.modules["utils"] = utils
 
 CONTROLLER_HOST = utils.CONTROLLER_HOST
 FILEWRITER_OUTPUT_PATHS = utils.build_filewriter_paths
@@ -51,7 +50,7 @@ def _write_export_file(target: Path, content: str) -> None:
 def _export_remote_command(worker: RemoteClient, command: str, target: Path) -> None:
     """执行远程命令并将 stdout/stderr 最佳努力写入本地文件。"""
     try:
-        result = worker.sudo(command, hide=True, warn=True, timeout=30)
+        result = utils.sudo_shell(worker, command, hide=True, warn=True, timeout=30)
         content = result.stdout or result.stderr
         _write_export_file(target, content)
     except Exception as e:
@@ -73,7 +72,7 @@ def _export_joblens_logs(
 
     _export_remote_command(
         worker,
-        f"test -f {JOBLENS_OUTPUT_LOG} && tail -n 5000 {JOBLENS_OUTPUT_LOG} || true",
+        f"tail -n 5000 {shlex.quote(JOBLENS_OUTPUT_LOG)}",
         test_log_dir / "output.log",
     )
     if extra_paths is not None:
@@ -83,7 +82,7 @@ def _export_joblens_logs(
             safe_name = Path(ap).name
             _export_remote_command(
                 worker,
-                f"test -f {ap} && tail -n 5000 {ap} || true",
+                f"tail -n 5000 {shlex.quote(ap)}",
                 test_log_dir / safe_name,
             )
         for rg in extra_paths.rotated_globs:
@@ -180,60 +179,105 @@ def joblens_api(request: pytest.FixtureRequest) -> JobLensAPI:
 # ── 内部清理辅助函数 ──────────────────────────────────────────────────
 
 def _cleanup_condor(controller: RemoteClient) -> None:
-    try:
-        submit_user = os.environ.get("JOBLENS_TEST_CONDOR_USER", "").strip()
-
-        def as_user(command: str) -> str:
-            if not submit_user:
-                return command
-            return f"su - {shlex.quote(submit_user)} -c {shlex.quote(command)}"
-
-        controller.run(as_user("condor_rm -all 2>/dev/null || true"), hide=True, warn=True)
-        # 单 slot 环境：等作业真正离队，避免下一个测试的作业排队到超时。
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            result = controller.run(
-                as_user("condor_q -allusers -af ClusterId 2>/dev/null"),
-                hide=True, warn=True,
-            )
-            if not (result.stdout or "").strip():
-                break
-            time.sleep(1)
-        time.sleep(2)
-    except Exception as e:
-        print(f"[cleanup] condor cleanup failed: {type(e).__name__}: {e}",
-              file=sys.stderr, flush=True)
+    for job in list(utils.OWNED_CONDOR_JOBS):
+        assert re.fullmatch(r"[1-9]\d*(?:\.\d+)?", job)
+        controller.run(utils._scheduler_user(f"condor_rm {job}"), hide=True, warn=True, timeout=10)
+        def absent() -> bool:
+            query = controller.run(f"condor_q {job} -autoformat ClusterId", hide=True, timeout=10)
+            return query.ok and not query.stdout.strip()
+        utils.wait_phase(f"cleanup Condor {job}", absent, 30)
+        utils.OWNED_CONDOR_JOBS.remove(job)
 
 
 def _cleanup_slurm(controller: RemoteClient) -> None:
+    for job in list(utils.OWNED_SLURM_JOBS):
+        assert job.isdecimal() and int(job) > 0
+        controller.run(f"scancel {job}", hide=True, warn=True, timeout=10)
+        def absent() -> bool:
+            query = controller.run(f"squeue -h -j {job}", hide=True, timeout=10)
+            return query.ok and not query.stdout.strip()
+        utils.wait_phase(f"cleanup Slurm {job}", absent, 30)
+        utils.OWNED_SLURM_JOBS.remove(job)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Confirm leftover jobs only after all per-test and session finalizers."""
+    marker = os.environ.get("JOBLENS_TEST_CLEANUP_STATUS")
+    if not marker:
+        return
+    path = Path(marker)
     try:
-        controller.run(
-            "sudo scancel -u vagrant 2>/dev/null || true; "
-            "sudo scancel -u root 2>/dev/null || true; "
-            "for job_id in $(squeue -h -o '%A' 2>/dev/null | sort -u); "
-            "do sudo scancel ${job_id} 2>/dev/null || true; done; "
-            "sleep 2",
-            hide=True,
-            warn=True,
-        )
-    except Exception:
-        pass
+        if utils.OWNED_CONDOR_JOBS or utils.OWNED_SLURM_JOBS:
+            controller = RemoteClient(CONTROLLER_HOST)
+            try:
+                _cleanup_condor(controller)
+                _cleanup_slurm(controller)
+            finally:
+                controller.close()
+        if utils.PENDING_SUBMISSIONS:
+            raise RuntimeError("scheduler submission outcome unknown")
+        path.write_text("clean\n", encoding="utf-8")
+    except Exception as error:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        print(f"[cleanup] owned jobs remain unconfirmed: {type(error).__name__}", file=sys.stderr)
+
+
+@pytest.fixture
+def gate_workloads(controller: RemoteClient, worker: RemoteClient):
+    """Track and clean only the scheduler jobs created by this test."""
+    def submit(scheduler: str, duration: int = 600, *,
+               workload_script: str = "/vagrant/test_jobs/collection_gate_workload.py",
+               slurm_oversubscribe: bool = False):
+        try:
+            with utils.phase_deadline(f"{scheduler} submit/RUNNING/PID pairing", 120):
+                workload = utils.start_gate_workload(controller, worker, scheduler, duration,
+                                                    workload_script=workload_script,
+                                                    slurm_oversubscribe=slurm_oversubscribe)
+        except utils.PhaseTimeout:
+            if scheduler == "condor":
+                for job in list(utils.OWNED_CONDOR_JOBS):
+                    try:
+                        queue = controller.run(f"condor_q {job} -json", hide=True, timeout=10)
+                        rows = json.loads(queue.stdout)
+                        if not rows:
+                            history = controller.run(f"condor_history {job} -match 1 -json", hide=True, timeout=10)
+                            rows = json.loads(history.stdout)
+                        safe = [{key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "RemoteHost",
+                                 "HoldReason", "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")}
+                                for row in rows]
+                        print(f"[pairing diagnostic] Condor {job}: {safe}", flush=True)
+                    except Exception as error:
+                        print(f"[pairing diagnostic] Condor {job}: {type(error).__name__}", flush=True)
+            raise
+        return workload
+    yield submit
+    _cleanup_condor(controller)
+    _cleanup_slurm(controller)
+    for path in list(utils.OWNED_SUBMISSION_PATHS):
+        controller.sudo(f"rm -f {shlex.quote(path)}", hide=True, timeout=10)
+        utils.OWNED_SUBMISSION_PATHS.remove(path)
+    for path in list(utils.OWNED_WORKLOAD_PATHS):
+        names = [path, path + ".tmp", path + ".finish", path + ".done", path + ".done.tmp", path[:-5] + ".io"]
+        directory = shlex.quote(str(Path(path).parent))
+        utils.sudo_shell(worker, "rm -f " + " ".join(shlex.quote(name) for name in names) +
+                         f" && (rmdir {directory} || test ! -e {directory})", hide=True, timeout=10)
+        utils.OWNED_WORKLOAD_PATHS.remove(path)
 
 
 def _wait_ebpf_ready(worker: RemoteClient, timeout: float = 15.0) -> None:
-    """等待 eBPF 程序加载完成 (bpftool prog list 包含 joblens)."""
+    """Wait for the actual pinned tracker map, using a read-only privileged probe."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        # 测试环境用 root SSH，无需 sudo；避免 Fabric sudo 的 pty 提示处理。
-        result = worker.run(
-            "if command -v bpftool >/dev/null 2>&1; then "
-            "bpftool prog list; else ls /sys/fs/bpf/joblens 2>/dev/null; fi",
-            hide=True, warn=True,
-        )
-        out = (result.stdout or "").lower()
-        if "joblens" in out or "pid2job" in out:
-            return
-        time.sleep(0.5)
+    try:
+        with utils.phase_deadline("eBPF readiness", timeout):
+            while (remaining := deadline - time.monotonic()) > 0:
+                result = worker.sudo("bpftool map show pinned /sys/fs/bpf/joblens/pid2job",
+                                     hide=True, warn=True, timeout=remaining)
+                if result.ok and (result.stdout or "").strip():
+                    return
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    except utils.PhaseTimeout:
+        pass
     raise RuntimeError(f"eBPF 未在 {timeout}s 内就绪")
 
 
@@ -288,7 +332,7 @@ def _reset_joblens(
         pass
     if extra_paths is not None:
         try:
-            worker.sudo(
+            utils.sudo_shell(worker,
                 build_cleanup_cmds(extra_paths),
                 hide=True,
                 warn=True,
@@ -400,6 +444,8 @@ def vagrant_environment(
 
     yield
 
+    if os.environ.get("JOBLENS_TEST_RUNNER_MANAGED") == "1":
+        return
     if keep:
         return
 

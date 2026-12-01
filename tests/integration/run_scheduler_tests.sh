@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
@@ -9,7 +10,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -29,7 +30,7 @@ ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_e
     "$root/tests/integration/timer_scheduler_test.cpp" \
     "$root/src/common/timer_scheduler.cpp" "$root/src/common/task_executor.cpp" \
     -lspdlog -lfmt -o "$work/timer_test"
-timeout "${JOBLENS_TEST_TIMEOUT:-20}" "$work/timer_test"
+gate_run_test "${JOBLENS_TEST_TIMEOUT:-20}" "$work/timer_test"
 if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
 link=""
 while IFS= read -r command; do
@@ -42,4 +43,4 @@ ${CXX:-c++} -std=c++17 -O0 -g $joblens_test_defines \
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/status_test.o\"}
 command=${command/ -o JobLens / -o \"$work\/status_test\" }
 (cd "$build"; bash -c "$command")
-timeout "${JOBLENS_TEST_TIMEOUT:-20}" "$work/status_test" "$work/status"
+gate_run_test "${JOBLENS_TEST_TIMEOUT:-20}" "$work/status_test" "$work/status"

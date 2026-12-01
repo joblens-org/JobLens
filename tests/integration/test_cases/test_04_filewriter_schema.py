@@ -1,5 +1,6 @@
 import importlib
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ JOBLENS_OUTPUT_LOG = _utils.JOBLENS_OUTPUT_LOG
 JobLensAPI = _utils.JobLensAPI
 RemoteClient = _utils.RemoteClient
 retry_with_backoff = _utils.retry_with_backoff
-submit_slurm_job = _utils.submit_slurm_job
+submit_condor_job = _utils.submit_condor_job
 
 
 def _ensure_text_output(
@@ -24,10 +25,13 @@ def _ensure_text_output(
     min_lines: int = 2,
 ) -> str:
     def _read_text() -> str:
-        exists = worker.run(f"test -f {JOBLENS_OUTPUT_LOG}", hide=True, warn=True)
+        exists = worker.sudo(f"test -f {shlex.quote(JOBLENS_OUTPUT_LOG)}", hide=True, warn=True)
         if not exists.ok:
             raise RuntimeError(f"文本输出文件不存在: {JOBLENS_OUTPUT_LOG}")
-        text = worker.read_text(JOBLENS_OUTPUT_LOG)
+        result = worker.sudo(f"cat {shlex.quote(JOBLENS_OUTPUT_LOG)}", hide=True, warn=True)
+        if not result.ok:
+            raise RuntimeError(f"无法读取文本输出文件: {JOBLENS_OUTPUT_LOG}")
+        text = result.stdout
         lines = [line for line in text.splitlines() if line.strip()]
         if len(lines) >= min_lines:
             return text
@@ -36,9 +40,9 @@ def _ensure_text_output(
     try:
         return _read_text()
     except RuntimeError:
-        job_id = submit_slurm_job(controller, sleep_seconds=180)
+        job_id = submit_condor_job(controller, sleep_seconds=180)
         if job_id == "unknown":
-            raise RuntimeError("无法提交用于生成 FileWriter 文本输出的 Slurm 作业")
+            raise RuntimeError("无法提交用于生成 FileWriter 文本输出的 Condor 作业")
 
     def _wait_job_discovered() -> None:
         resp = joblens_api.jobs()
@@ -46,9 +50,9 @@ def _ensure_text_output(
             raise RuntimeError(f"jobs API 返回 HTTP {resp.status_code}")
         jobs = resp.json().get("jobs", [])
         for job in jobs:
-            if "slurm" in str(job.get("subtype", "")).lower():
+            if "condor" in str(job.get("subtype", "")).lower():
                 return
-        raise RuntimeError("用于生成 FileWriter 文本输出的 Slurm 作业尚未被 JobLens 发现")
+        raise RuntimeError("用于生成 FileWriter 文本输出的 Condor 作业尚未被 JobLens 发现")
 
     retry_with_backoff(
         _wait_job_discovered,
@@ -84,7 +88,7 @@ def test_text_file_exists_and_nonempty(
     joblens_api: JobLensAPI,
 ) -> None:
     text = _ensure_text_output(worker, controller, joblens_api)
-    result = worker.run(f"test -f {JOBLENS_OUTPUT_LOG}", hide=True)
+    result = worker.sudo(f"test -f {shlex.quote(JOBLENS_OUTPUT_LOG)}", hide=True)
     assert result.ok, f"文本输出文件不存在: {JOBLENS_OUTPUT_LOG}"
     assert len(_nonempty_lines(text)) >= 2, "期望 FileWriter 至少输出 2 行纯文本记录"
 
