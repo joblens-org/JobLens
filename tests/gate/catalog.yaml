@@ -31,3 +31,7 @@ checks:
   - {id: vm.kernel-attribution, kind: vm_preset, layer: [vm], target: alm9-kernel-attribution, when: [kernel]}
   - {id: vm.upgrade-037, kind: vm_preset, layer: [vm], target: alm9-upgrade-037, when: [upgrade]}
   - {id: vm.upgrade-038, kind: vm_preset, layer: [vm], target: alm9-upgrade-038, when: [upgrade]}
+  - {id: core.extension, kind: core_runner, layer: [module], target: tests/integration/run_extension_rehearsal.sh, when: [always]}
+  - {id: kernel.extension, kind: kernel_runner, layer: [module], target: tests/integration/run_extension_kernel.sh, capability: bpf, needs_build: false, when: [kernel]}
+  - {id: vm.rules-extension, kind: vm_preset, layer: [vm], target: alm9-rule-extension, when: [rules]}
+  - {id: vm.upgrade-extension, kind: vm_preset, layer: [vm], target: alm9-upgrade-extension, when: [upgrade]}
