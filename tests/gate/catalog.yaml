@@ -27,3 +27,5 @@ checks:
   - {id: kernel.batch-lookup, kind: kernel_runner, layer: [module], target: tests/integration/run_batch_lookup_test.sh, capability: bpf, needs_build: false, when: [kernel]}
   - {id: kernel.netns, kind: kernel_runner, layer: [module], target: tests/integration/run_net_usage_test.sh, capability: user_netns, when: [kernel]}
   - {id: vm.kernel-attribution, kind: vm_preset, layer: [vm], target: alm9-kernel-attribution, when: [kernel]}
+  - {id: vm.upgrade-037, kind: vm_preset, layer: [vm], target: alm9-upgrade-037, when: [upgrade]}
+  - {id: vm.upgrade-038, kind: vm_preset, layer: [vm], target: alm9-upgrade-038, when: [upgrade]}
