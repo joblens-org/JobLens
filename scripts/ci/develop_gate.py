@@ -89,10 +89,13 @@ def classify(root, base, candidate):
                     if any(matches(pattern, path) for pattern in patterns)}
             # A single independently reviewed low-risk path; unmatched paths
             # default to all checks, never to the baseline.
-            if (path.startswith((".github/", "tests/gate/", "scripts/ci/", "tests/integration/harness_tests/"))
+            if (path.startswith((".github/", "tests/gate/", "scripts/ci/", "tests/integration/harness_tests/",
+                                 "tests/integration/provisioning/"))
                     or path in {"tests/integration/run_preset.py", "tests/integration/gate_evidence.py",
                                 "tests/integration/gate_core_test.py", "tests/integration/gate_core_test.sh",
-                                "tests/integration/run_gate_core.sh"}
+                                "tests/integration/run_gate_core.sh", "tests/integration/Vagrantfile",
+                                "tests/integration/Vagrantfile.template", "scripts/install-deps.sh",
+                                "scripts/install-integration-deps.sh"}
                     or (not hits and path != "trigger/api/routes.py")):
                 take_all = True
             risks.update(hits)

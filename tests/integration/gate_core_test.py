@@ -24,7 +24,9 @@ def main():
                       "result": sys.argv[3], "reason": sys.argv[4]})
         return 0
     token = uuid.uuid4().hex
-    record(path, {"event": "start", "token": token, "binary": sys.argv[2] if len(sys.argv) > 2 else ""})
+    mode = os.environ.get("JOBLENS_GATE_TEST_MODE", "default")
+    record(path, {"event": "start", "token": token, "binary": sys.argv[2] if len(sys.argv) > 2 else "",
+                  "mode": mode})
     started = time.monotonic()
     try:
         if len(sys.argv) < 3:
@@ -40,7 +42,12 @@ def main():
                 raise ValueError("declared core test is not a native executable")
         if not os.access(binary, os.X_OK):
             raise ValueError("declared core test is not executable")
-        process = subprocess.run(["timeout", sys.argv[1], *sys.argv[2:]], check=False)
+        if mode not in {"default", "namespace-race"}:
+            raise ValueError("invalid gate test mode")
+        if mode == "namespace-race" and sys.argv[3:] != ["--namespace-race"]:
+            raise ValueError("namespace race requires the exact test argument")
+        prefix = ["unshare", "--user", "--map-root-user"] if mode == "namespace-race" else []
+        process = subprocess.run(["timeout", sys.argv[1], *prefix, *sys.argv[2:]], check=False)
         status = process.returncode
     except (OSError, ValueError) as error:
         print(f"core test helper: {error}", file=sys.stderr)

@@ -1,8 +1,14 @@
 /* Check payload files from an unpacked CPack RPM, not the unified package. */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <ctype.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int elf(const char *path) {
     unsigned char header[4];
@@ -13,15 +19,54 @@ static int elf(const char *path) {
     return n == sizeof header && memcmp(header, "\177ELF", sizeof header) == 0;
 }
 
+static int version_runs(const char *path) {
+    struct stat info;
+    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode) ||
+        !(info.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) || access(path, X_OK) != 0) return 0;
+    pid_t child = fork();
+    if (child < 0) return 0;
+    if (child == 0) {
+        execl(path, path, "--version", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) return 0;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static int service_executes_job(const char *path) {
+    FILE *file = fopen(path, "r");
+    if (!file) return 0;
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    int in_service = 0, commands = 0, correct = 0;
+    while ((length = getline(&line, &capacity, file)) >= 0) {
+        char *p = line;
+        while (isspace((unsigned char)*p)) ++p;
+        char *end = p + strlen(p);
+        while (end > p && isspace((unsigned char)end[-1])) --end;
+        *end = '\0';
+        if (*p == '#') continue;
+        if (*p == '[') { in_service = strcmp(p, "[Service]") == 0; continue; }
+        if (!in_service || strncmp(p, "ExecStart=", 10) != 0) continue;
+        ++commands;
+        p += 10;
+        while (*p == ' ' || *p == '\t') ++p;
+        const char *executable = "/usr/bin/JobLens";
+        size_t size = strlen(executable);
+        if (strncmp(p, executable, size) == 0 && (!p[size] || isspace((unsigned char)p[size]))) correct = 1;
+    }
+    int ok = !ferror(file) && commands == 1 && correct;
+    free(line);
+    fclose(file);
+    return ok;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 5 || !elf(argv[1])) return 1;
-    FILE *service = fopen(argv[2], "rb");
-    if (!service) return 1;
-    char buffer[8192];
-    size_t count = fread(buffer, 1, sizeof buffer - 1, service);
-    fclose(service);
-    buffer[count] = '\0';
-    if (!strstr(buffer, "ExecStart=") || !strstr(buffer, "JobLens")) return 1;
+    if (argc < 5 || !elf(argv[1]) || !version_runs(argv[1]) || !service_executes_job(argv[2])) return 1;
     DIR *directory = opendir(argv[3]);
     if (!directory) return 1;
     int objects = 0;

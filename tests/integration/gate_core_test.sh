@@ -5,6 +5,10 @@
 gate_run_test() {
     if [[ -n ${JOBLENS_GATE_TEST_RESULTS:-} ]]; then
         python3 "$root/tests/integration/gate_core_test.py" "$@"
+    elif [[ ${JOBLENS_GATE_TEST_MODE:-} == namespace-race ]]; then
+        local seconds=$1
+        shift
+        timeout "$seconds" unshare --user --map-root-user "$@"
     else
         timeout "$@"
     fi

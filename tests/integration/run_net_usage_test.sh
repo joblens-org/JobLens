@@ -75,7 +75,7 @@ fi
 if [[ ${JOBLENS_GATE_FAST:-0} == 1 && ${JOBLENS_REQUIRE_NETNS:-0} != 1 ]]; then
     gate_record_optional netns NOT_RUN "delegated to required netns gate"
 elif command -v unshare >/dev/null 2>&1 && unshare --user --map-root-user --net true 2>/dev/null; then
-    timeout 30 unshare --user --map-root-user "$work/test" --namespace-race
+    JOBLENS_GATE_TEST_MODE=namespace-race gate_run_test 30 "$work/test" --namespace-race
 elif [[ ${JOBLENS_REQUIRE_NETNS:-0} == 1 ]]; then
     printf '%s\n' 'FAIL namespace switch regression: user/network namespaces are unavailable' >&2
     exit 1

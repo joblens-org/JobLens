@@ -9,6 +9,7 @@
 #   bash tests/integration/run_event_bpf_test.sh [build-dir]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
@@ -72,4 +73,4 @@ command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/bpf_source_test
 command=${command/ -o JobLens / -o \"$work\/bpf_source_test\" }
 (cd "$build"; bash -c "$command")
 
-timeout 120 "$work/bpf_source_test" "$work/collector_event_probe.bpf.o" "$work/bpf_sources"
+gate_run_test 120 "$work/bpf_source_test" "$work/collector_event_probe.bpf.o" "$work/bpf_sources"

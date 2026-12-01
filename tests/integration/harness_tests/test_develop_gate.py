@@ -152,6 +152,24 @@ def test_gate_catalog_change_is_unconditionally_full_scope(repo):
     assert {"vm.rules", "vm.upgrade", "vm.kernel", "core.cpack", "kernel.event"} <= ids(plan)
 
 
+@pytest.mark.parametrize("path", [
+    "scripts/install-deps.sh", "scripts/install-integration-deps.sh",
+    "tests/integration/Vagrantfile", "tests/integration/Vagrantfile.template",
+    "tests/integration/provisioning/slurm/common.sh",
+    "tests/integration/provisioning/joblens/deploy.sh",
+])
+def test_shared_build_vm_and_provisioning_paths_force_all_checks_even_with_risk_match(repo, path):
+    root, _ = repo
+    catalog = root / "tests/gate/catalog.yaml"
+    data = yaml.safe_load(catalog.read_text())
+    data["risk_paths"]["upgrade"].append(path)
+    catalog.write_text(yaml.safe_dump(data))
+    base = commit(root, "declare narrow risk")
+    sha = candidate((root, base), path)
+    selected = ids(classify((root, base), sha))
+    assert selected == {row["id"] for row in data["checks"]} | {"rpm.el9"}
+
+
 def test_actual_repository_risk_paths_cover_cmake_preset_watcher_and_fsmetadata():
     sys_path = str(ROOT / "scripts/ci")
     import sys

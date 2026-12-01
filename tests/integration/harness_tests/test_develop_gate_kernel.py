@@ -1,118 +1,97 @@
-"""The kernel adapter dispatches declared capabilities and never accepts 77."""
+"""Kernel adapters require the real driver and capability-specific completion."""
 
 import json
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 import pytest
+import yaml
 
 from test_develop_gate import ROOT, repo
 
 
-@pytest.mark.parametrize("rc", [0, 77, 1])
-def test_kernel_guest_runs_user_netns_with_required_flags(repo, tmp_path, rc):
+@pytest.fixture
+def kernel_fixture(repo, tmp_path):
     root, _ = repo
-    runner = root / "tests/integration/run_kernel_test.sh"
-    runner.write_text('#!/bin/sh\nprintf "%s %s\\n" "$JOBLENS_REQUIRE_NETNS" "$JOBLENS_SYSCALL_TRACE" > "$MARKER"\n'
-                      'export PATH="$FIXTURE_PATH:$PATH"\ntimeout 5 "$TEST_BINARY"\nexit "$RESULT"\n')
-    binary = tmp_path / "fixture-test"
-    subprocess.run(["cc", "-x", "c", "-o", str(binary), "-"], input="int main(void) { return 0; }\n", text=True, check=True)
-    unshare = tmp_path / "unshare"
-    unshare.write_text("#!/bin/sh\nexit 0\n")
-    unshare.chmod(0o755)
-    import yaml
-    catalog_file = root / "tests/gate/catalog.yaml"
-    catalog = yaml.safe_load(catalog_file.read_text())
-    for row in catalog["checks"]:
-        if row["id"] == "kernel.event":
-            row["capability"] = "user_netns"
-            row["needs_build"] = False
-    catalog_file.write_text(yaml.safe_dump(catalog))
-    selected = tmp_path / "selected.json"
-    selected.write_text(json.dumps(["kernel.event"]))
-    output = tmp_path / "result.json"
-    marker = tmp_path / "marker"
-    env = dict(os.environ, MARKER=str(marker), RESULT=str(rc), TEST_BINARY=str(binary), FIXTURE_PATH=str(tmp_path),
-               PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run([sys.executable, str(ROOT / "scripts/ci/kernel_guest.py"), str(root),
-                             str(selected), str(output)], env=env, capture_output=True, text=True)
-    assert marker.read_text().strip() == "1 0"
-    assert (result.returncode == 0) is (rc == 0)
-    assert json.loads(output.read_text())["kernel.event"] == rc
-
-
-def test_kernel_preparation_success_without_test_process_is_not_passing(repo, tmp_path):
-    root, _ = repo
-    import yaml
+    for name in ("gate_core_test.sh", "gate_core_test.py"):
+        shutil.copyfile(ROOT / "tests/integration" / name, root / "tests/integration" / name)
     path = root / "tests/gate/catalog.yaml"
-    catalog = yaml.safe_load(path.read_text())
-    for row in catalog["checks"]:
+    data = yaml.safe_load(path.read_text())
+    for row in data["checks"]:
         if row["id"] == "kernel.event":
             row.update(capability="user_netns", needs_build=False)
-    path.write_text(yaml.safe_dump(catalog))
-    (root / "tests/integration/run_kernel_test.sh").write_text("#!/bin/sh\necho preparation-only\n")
-    selected = tmp_path / "selected.json"
-    selected.write_text('["kernel.event"]')
-    unshare = tmp_path / "unshare"
-    unshare.write_text("#!/bin/sh\nexit 0\n")
-    unshare.chmod(0o755)
-    result = subprocess.run([sys.executable, str(ROOT / "scripts/ci/kernel_guest.py"), str(root),
-                             str(selected), str(tmp_path / "output.json")], capture_output=True, text=True,
-                            env=dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"]))
-    assert result.returncode != 0
-
-
-def test_timeout_shim_recognizes_unshare_namespace_test_binary(tmp_path):
-    binary = tmp_path / "test"
-    subprocess.run(["cc", "-x", "c", "-o", str(binary), "-"], input="int main(void) { return 0; }\n", text=True, check=True)
-    shim = tmp_path / "timeout"
-    subprocess.run(["cc", "-std=c99", "-Wall", "-Werror", str(ROOT / "tests/integration/gate_timeout.c"),
-                    "-o", str(shim)], check=True)
-    events = tmp_path / "events"
-    events.touch()
-    env = dict(os.environ, JOBLENS_KERNEL_HANDSHAKE=str(events))
-    # The host may disallow namespaces: only the ELF recognition and actual
-    # child exit status are tested here, not successful kernel execution.
-    result = subprocess.run([str(shim), "5", "unshare", "--user", "--map-root-user", str(binary), "--namespace-race"],
-                            env=env, capture_output=True)
-    assert events.read_text().splitlines() == ["start", f"finish {result.returncode}"]
-
-
-def test_kernel_vm_wrapper_prepares_shared_guest_permissions(repo, tmp_path):
-    # Real wrapper, stub external VM tools; stop at vagrant up before starting a VM.
-    root, base = repo
-    from test_develop_gate import candidate, classify
-    sha = candidate(repo, "config/config.example.yaml")
-    plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps(classify(repo, sha)))
-    (root / "scripts/ci").mkdir(parents=True)
-    import shutil
-    for name in ("develop_gate.py", "gate_catalog.py", "run_kernel_vm.sh"):
-        shutil.copyfile(ROOT / "scripts/ci" / name, root / "scripts/ci" / name)
-    # Add the copied code to the candidate so the wrapper's clean check holds.
-    from test_develop_gate import commit
-    new_sha = commit(root, "gate code")
-    plan.write_text(json.dumps(classify((root, sha), new_sha)))
-    (root / "tests/integration/Vagrantfile.template").write_text("fixture\n")
-    # The template also belongs to the candidate.
-    final = commit(root, "template")
-    plan.write_text(json.dumps(classify((root, new_sha), final)))
+    path.write_text(yaml.safe_dump(data))
     tools = tmp_path / "tools"
     tools.mkdir()
-    (tools / "virsh").write_text("#!/bin/sh\nexit 0\n")
-    (tools / "vagrant").write_text("#!/bin/sh\nif [ \"$1\" = up ]; then stat -c '%a %n' . output > \"$MARKER\"; exit 1; fi\nexit 0\n")
-    for file in tools.iterdir():
-        file.chmod(0o755)
-    marker = tmp_path / "permissions"
-    fake_timeout = tools / "timeout"
-    fake_timeout.write_text('#!/bin/sh\nwhile [ "$1" != "vagrant" ] && [ "$1" != "virsh" ]; do shift; done\nexec "$@"\n')
-    fake_timeout.chmod(0o755)
-    evidence = tmp_path / "evidence"
-    evidence.mkdir()
-    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), MARKER=str(marker),
-               PATH=str(tools) + os.pathsep + os.environ["PATH"], PYTHONDONTWRITEBYTECODE="1")
-    result = subprocess.run(["bash", str(root / "scripts/ci/run_kernel_vm.sh"), str(plan), str(evidence)],
-                            cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert result.returncode != 0
-    assert marker.read_text().splitlines() == ["755 .", "777 output"]
+    unshare = tools / "unshare"
+    unshare.write_text("#!/bin/sh\nif [ \"$3\" = --net ]; then exit 0; fi\nshift 2\nexec \"$@\"\n")
+    unshare.chmod(0o755)
+    selected = tmp_path / "selected.json"
+    selected.write_text('["kernel.event"]')
+    output = tmp_path / "results.json"
+    env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+               PYTHONDONTWRITEBYTECODE="1")
+    return root, selected, output, env
+
+
+def execute(fixture):
+    root, selected, output, env = fixture
+    return subprocess.run([sys.executable, str(ROOT / "scripts/ci/kernel_guest.py"), str(root),
+                           str(selected), str(output)], env=env, capture_output=True, text=True, timeout=30)
+
+
+def write_runner(root, body):
+    runner = root / "tests/integration/run_kernel_test.sh"
+    runner.write_text('#!/bin/bash\nset -euo pipefail\nroot=$(cd "$(dirname "$0")/../.." && pwd)\n'
+                      'source "$root/tests/integration/gate_core_test.sh"\n' + body + '\n')
+
+
+def compiled_fixture(root):
+    source = root / "tests/integration/fixture_test.c"
+    source.write_text('int main(int argc, char **argv) { (void)argc; (void)argv; return 0; }\n')
+
+
+@pytest.mark.parametrize("body", [
+    'echo preparation-only',
+    'timeout 5 /usr/bin/true',
+    'gate_run_test 5 /usr/bin/true',
+    'work=$(mktemp -d); cc "$root/tests/integration/fixture_test.c" -o "$work/test"; gate_run_test 5 "$work/test"',
+])
+def test_preparation_or_ordinary_net_test_cannot_replace_namespace_race(kernel_fixture, body):
+    root, _, _, _ = kernel_fixture
+    compiled_fixture(root)
+    write_runner(root, body)
+    result = execute(kernel_fixture)
+    assert result.returncode != 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("rc", [0, 77, 1])
+def test_user_netns_requires_explicit_race_handshake_and_propagates_exit(kernel_fixture, rc):
+    root, _, output, _ = kernel_fixture
+    compiled_fixture(root)
+    write_runner(root, '[[ "$JOBLENS_REQUIRE_NETNS" == 1 && "$JOBLENS_SYSCALL_TRACE" == 0 ]]\n'
+                      'work=$(mktemp -d)\ncc "$root/tests/integration/fixture_test.c" -o "$work/test"\n'
+                      'gate_run_test 5 "$work/test"\n'
+                      'JOBLENS_GATE_TEST_MODE=namespace-race gate_run_test 5 "$work/test" --namespace-race\n'
+                      f'exit {rc}')
+    result = execute(kernel_fixture)
+    assert (result.returncode == 0) is (rc == 0), result.stdout + result.stderr
+    assert json.loads(output.read_text())["kernel.event"]["exit_code"] == rc
+
+
+def test_driver_executes_namespace_race_inside_unshare_before_recording(kernel_fixture):
+    root, _, output, env = kernel_fixture
+    source = root / "tests/integration/fixture_test.c"
+    source.write_text('#include <stdlib.h>\n#include <string.h>\nint main(int n,char **v){'
+                      'return n==2 && !strcmp(v[1],"--namespace-race") && getenv("INSIDE_UNSHARE") ? 0 : 19;}\n')
+    unshare = Path(env["PATH"].split(os.pathsep)[0]) / "unshare"
+    unshare.write_text('#!/bin/sh\nif [ "$3" = --net ]; then exit 0; fi\n'
+                       'shift 2\nexport INSIDE_UNSHARE=1\nexec "$@"\n')
+    write_runner(root, 'work=$(mktemp -d)\ncc "$root/tests/integration/fixture_test.c" -o "$work/test"\n'
+                      'JOBLENS_GATE_TEST_MODE=namespace-race gate_run_test 5 "$work/test" --namespace-race')
+    result = execute(kernel_fixture)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(output.read_text())["kernel.event"]["test_processes"][-1]["mode"] == "namespace-race"

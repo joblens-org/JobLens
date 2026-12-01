@@ -4,7 +4,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +11,46 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gate_catalog import load_catalog
+
+
+def test_results(path):
+    """Require matched driver start/finish events from temporary test binaries."""
+    if not path.is_file():
+        return []
+    try:
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate result key")
+                result[key] = value
+            return result
+        events = [json.loads(line, object_pairs_hook=unique) for line in path.read_text().splitlines()]
+        starts, finishes = {}, {}
+        for item in events:
+            if not isinstance(item, dict) or not isinstance(item.get("token"), str):
+                return []
+            token = item["token"]
+            if item.get("event") == "start" and token not in starts:
+                binary = item.get("binary")
+                if (not isinstance(binary, str) or not Path(binary).is_absolute() or
+                        not Path(binary).is_relative_to("/tmp") or
+                        item.get("mode") not in {"default", "namespace-race"}):
+                    return []
+                starts[token] = item
+            elif item.get("event") == "finish" and token in starts and token not in finishes:
+                if type(item.get("exit_code")) is not int:
+                    return []
+                finishes[token] = item
+            else:
+                return []
+        if not starts or starts.keys() != finishes.keys():
+            return []
+        return [{"binary": starts[token]["binary"], "mode": starts[token]["mode"],
+                 "exit_code": finishes[token]["exit_code"],
+                 "duration_seconds": finishes[token].get("duration_seconds")} for token in starts]
+    except (ValueError, OSError, TypeError):
+        return []
 
 
 def main(root, selected, output):
@@ -32,45 +71,39 @@ def main(root, selected, output):
             raise ValueError("user_netns must run without root")
         subprocess.run(["unshare", "--user", "--map-root-user", "--net", "true"], check=True)
     results = {}
-    tool_root = Path(tempfile.mkdtemp(prefix="jlg-tools-", dir="/tmp"))
-    source = Path(__file__).resolve().parents[2] / "tests/integration/gate_timeout.c"
-    subprocess.run(["cc", "-std=c99", "-Wall", "-Werror", str(source), "-o", str(tool_root / "timeout")], check=True)
-    # sudo must be able to traverse this directory, but cannot choose a new tool.
-    tool_root.chmod(0o755)
-    for identifier in identifiers:
-        row = rows[identifier]
-        handshake = tool_root / (identifier + ".events")
-        handshake.touch(mode=0o666)
-        handshake.chmod(0o666)
-        env = dict(os.environ, SKIP_BUILD="1", JOBLENS_SYSCALL_TRACE="0",
-                   PATH=str(tool_root) + os.pathsep + os.environ["PATH"], JOBLENS_KERNEL_HANDSHAKE=str(handshake))
-        command = ["bash", str(root / row["target"])]
-        if row.get("needs_build", True):
-            command.append(str(build))
-        if row["capability"] == "bpf":
-            command = ["sudo", "-n", "env", "SKIP_BUILD=1", "JOBLENS_SYSCALL_TRACE=0",
-                       "PATH=" + env["PATH"], "JOBLENS_KERNEL_HANDSHAKE=" + str(handshake), *command]
-        elif row["capability"] == "user_netns":
-            if os.geteuid() == 0:
-                raise ValueError("user_netns must run without root")
-            env["JOBLENS_REQUIRE_NETNS"] = "1"
-        else:
-            raise ValueError("unsupported kernel capability")
-        started = time.monotonic()
-        try:
-            result = subprocess.run(command, cwd=root, env=env, check=False, timeout=1800).returncode
-        except subprocess.TimeoutExpired:
-            result = 124
-        events = handshake.read_text().splitlines()
-        if result == 0 and (not events or len(events) % 2 or
-                            any(events[i:i + 2] != ["start", "finish 0"] for i in range(0, len(events), 2))):
-            result = 125
-        results[identifier] = result
-        print(f"KERNEL {identifier} capability={row['capability']} needs_build={row.get('needs_build', True)} "
-              f"exit={result} test_processes={len(events) // 2} seconds={time.monotonic() - started:.3f}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="jlg-kernel-results-", dir="/tmp") as temporary:
+        for identifier in identifiers:
+            row = rows[identifier]
+            handshake = Path(temporary) / (identifier + ".jsonl")
+            env = dict(os.environ, SKIP_BUILD="1", JOBLENS_SYSCALL_TRACE="0",
+                       JOBLENS_GATE_TEST_RESULTS=str(handshake))
+            command = ["bash", str(root / row["target"])]
+            if row.get("needs_build", True):
+                command.append(str(build))
+            if row["capability"] == "bpf":
+                command = ["sudo", "-n", "env", "SKIP_BUILD=1", "JOBLENS_SYSCALL_TRACE=0",
+                           "JOBLENS_GATE_TEST_RESULTS=" + str(handshake), *command]
+            elif row["capability"] == "user_netns":
+                if os.geteuid() == 0:
+                    raise ValueError("user_netns must run without root")
+                env["JOBLENS_REQUIRE_NETNS"] = "1"
+            else:
+                raise ValueError("unsupported kernel capability")
+            started = time.monotonic()
+            try:
+                result = subprocess.run(command, cwd=root, env=env, check=False, timeout=1800).returncode
+            except subprocess.TimeoutExpired:
+                result = 124
+            processes = test_results(handshake)
+            if result == 0 and (not processes or any(process["exit_code"] != 0 for process in processes) or
+                                (row["capability"] == "user_netns" and
+                                 not any(process["mode"] == "namespace-race" for process in processes))):
+                result = 125
+            results[identifier] = {"exit_code": result, "test_processes": processes}
+            print(f"KERNEL {identifier} capability={row['capability']} needs_build={row.get('needs_build', True)} "
+                  f"exit={result} test_processes={len(processes)} seconds={time.monotonic() - started:.3f}", flush=True)
     output.write_text(json.dumps(results, indent=2) + "\n")
-    shutil.rmtree(tool_root)
-    if any(result != 0 for result in results.values()):
+    if any(result["exit_code"] != 0 for result in results.values()):
         raise ValueError("kernel check failed")
 
 
