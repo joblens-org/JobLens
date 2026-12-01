@@ -1507,10 +1507,10 @@ def refresh_upgrade_redaction(environment: dict[str, str]) -> dict[str, str]:
                    "sudo sed -n 's/^JOBLENS_TRIGGER_TOKEN=//p' /etc/JobLens/secrets.env; fi")
         result = subprocess.run(["vagrant", "ssh", node, "-c", command], cwd=SCRIPT_DIR,
                                 capture_output=True, text=True, timeout=15, check=False)
-        value = result.stdout.strip()
-        if result.returncode or not re.fullmatch(r"(?:[0-9a-fA-F]{48}|[0-9a-fA-F]{64})", value):
+        match = re.fullmatch(r"([0-9a-fA-F]{48}|[0-9a-fA-F]{64})(?:\n)?", result.stdout)
+        if result.returncode or match is None:
             raise ValueError("cannot safely acquire guest credential for redaction")
-        child[f"JOBLENS_GUEST_SECRET_{node.upper()}"] = value
+        child[f"JOBLENS_GUEST_SECRET_{node.upper()}"] = match.group(1)
     return child
 
 
@@ -1901,6 +1901,7 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
         child_env["JOBLENS_TEST_CLEANUP_STATUS"] = str(cleanup_marker)
         child_env["JOBLENS_TEST_SSH_CONFIG"] = str(ssh_path)
         if state.get("mode") == "upgrade":
+            child_env["JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR"] = str(Path(run_dir) / "guest-logs")
             child_env["JOBLENS_UPGRADE_BASELINE"] = state["baseline_config"]["baseline_rpm"]
             child_env["JOBLENS_UPGRADE_BASELINE_TAG"] = state["baseline_config"]["baseline_tag"]
             child_env["JOBLENS_UPGRADE_BASELINE_SHA256"] = state["baseline_config"]["baseline_sha256"]
@@ -1919,6 +1920,8 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
         print("  pytest: running required selection", flush=True)
         state["step"] = "pytest"
         log_root = RUNTIME_DIR / "joblens-output-logs"
+        if state.get("mode") == "upgrade":
+            log_root = Path(child_env["JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR"])
         before = _log_snapshot(log_root)
         try:
             with raw_log.open("w", encoding="utf-8") as log:
@@ -1934,8 +1937,14 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
                     child_env = refresh_upgrade_redaction(child_env)
                     state["redaction_env"] = child_env.copy()
                     _validate_guest_publication_paths(report_path, state, child_env)
-                _publish_gate_output(raw_log, junit, report_path, child_env)
-                _copy_changed_logs(log_root, state["log_destination"], before, child_env)
+                if state.get("mode") == "upgrade":
+                    fixed_digests = {state["rpm_sha256"], state["baseline_config"]["baseline_sha256"]}
+                    _publish_upgrade_output(raw_log, junit, report_path, child_env, fixed_digests)
+                    _copy_changed_logs(log_root, state["log_destination"], before, child_env,
+                                       upgrade_digests=fixed_digests)
+                else:
+                    _publish_gate_output(raw_log, junit, report_path, child_env)
+                    _copy_changed_logs(log_root, state["log_destination"], before, child_env)
                 state["case_outcomes"] = observed_case_outcomes(report_path / "junit.xml", state["required_cases"])
             finally:
                 if not _owned_jobs_cleanup_confirmed(cleanup_marker):
@@ -1977,8 +1986,40 @@ class PresetCancelled(SystemExit):
     """A signal cancellation, distinct from an ordinary preset failure."""
 
 
+def _publish_upgrade_output(raw_log: Path, raw_junit: Path, report_path: Path,
+                            environment: dict[str, str], fixed_digests: set[str]) -> None:
+    """Publish sanitized upgrade pytest output and a structurally stripped JUnit."""
+    if raw_log.exists():
+        trusted = _upgrade_trusted_digests(environment, fixed_digests)
+        text = _upgrade_redaction_text(raw_log.read_text(encoding="utf-8", errors="replace"),
+                                       environment, trusted)
+        # The fixed values come from host preflight, not guest log fields.
+        if trusted:
+            text += "\nverified_input_sha256=" + ",".join(sorted(trusted)) + "\n"
+        (report_path / "pytest.log").write_text(text, encoding="utf-8")
+    # JUnit is structurally stripped by the common publisher; use a nonexistent
+    # log path so it cannot overwrite the upgrade-sanitized pytest output.
+    _publish_gate_output(raw_junit.parent / ".no-raw-upgrade-log", raw_junit, report_path, environment,
+                         upgrade_digests=fixed_digests)
+
+
+def _upgrade_trusted_digests(environment: dict[str, str], fixed_digests: set[str]) -> set[str]:
+    secrets = {value.lower() for key, value in environment.items() if value and
+               re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)}
+    return {digest.lower() for digest in fixed_digests if re.fullmatch(r"[0-9a-f]{64}", digest)
+            and not any(secret in digest.lower() for secret in secrets)}
+
+
+def _upgrade_redaction_text(text: str, environment: dict[str, str], fixed_digests: set[str]) -> str:
+    """Scrub credential-shaped runs, permitting only host-verified package digests."""
+    text = _redacted(text, environment)
+    trusted = _upgrade_trusted_digests(environment, fixed_digests)
+    return re.sub(r"(?i)[0-9a-f]{48,}", lambda m: m.group(0) if len(m.group(0)) == 64 and
+                  m.group(0).lower() in trusted else "[REDACTED]", text)
+
+
 def _publish_gate_output(raw_log: Path, raw_junit: Path, report_path: Path,
-                         environment: dict[str, str]) -> None:
+                         environment: dict[str, str], *, upgrade_digests: set[str] | None = None) -> None:
     """Publish sanitized test output; remove arbitrary XML diagnostic payloads."""
     secrets = sorted({value for key, value in environment.items()
                       if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)},
@@ -2000,8 +2041,11 @@ def _publish_gate_output(raw_log: Path, raw_junit: Path, report_path: Path,
                     if name not in {"classname", "name", "tests", "errors", "failures", "skipped"}:
                         del element.attrib[name]
                 for name, value in element.attrib.items():
-                    for secret in secrets:
-                        value = value.replace(secret, "[REDACTED]")
+                    if upgrade_digests is not None:
+                        value = _upgrade_redaction_text(value, environment, upgrade_digests)
+                    else:
+                        for secret in secrets:
+                            value = value.replace(secret, "[REDACTED]")
                     element.attrib[name] = value
                 element.text = None
                 element.tail = None
@@ -2017,7 +2061,7 @@ def _log_snapshot(root: Path) -> dict[Path, tuple[int, int]]:
 
 
 def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[int, int]],
-                       environment: dict[str, str]) -> None:
+                       environment: dict[str, str], *, upgrade_digests: set[str] | None = None) -> None:
     secrets = [value for key, value in environment.items()
                if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
     fragments = set(secrets)
@@ -2030,7 +2074,8 @@ def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[i
         if not source.resolve().is_relative_to(root.resolve()):
             continue
         relative_text = str(relative)
-        sensitive_path = any(fragment in relative_text for fragment in fragments)
+        sensitive_path = (any(fragment in relative_text for fragment in fragments) or
+                          upgrade_digests is not None and bool(re.search(r"(?i)[0-9a-f]{48,}", relative_text)))
         target = destination
         for part in relative.parts:
             # Use distinct safe names for credentials and GitHub-incompatible
@@ -2052,8 +2097,11 @@ def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[i
             raise ValueError("export path collision")
         target.parent.mkdir(parents=True, exist_ok=True)
         text = source.read_text(encoding="utf-8", errors="replace")
-        for secret in secrets:
-            text = text.replace(secret, "[REDACTED]")
+        if upgrade_digests is not None:
+            text = _upgrade_redaction_text(text, environment, upgrade_digests)
+        else:
+            for secret in secrets:
+                text = text.replace(secret, "[REDACTED]")
         target.write_text(text, encoding="utf-8")
 
 

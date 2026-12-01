@@ -13,6 +13,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -27,6 +28,10 @@ CONFIG = Path("/etc/JobLens/config.yaml")
 OUTPUT = Path("/var/log/joblens/output.log")
 STATE = Path("/var/tmp/joblens-upgrade-gate")
 MANUAL_CONFIG = Path("/vagrant/presets/configs/joblens_core_manual_trigger.yaml")
+
+
+class PackageDigestError(ValueError):
+    """The supplied package bytes did not match the trusted digest."""
 
 
 def run(*args, timeout=180):
@@ -45,7 +50,7 @@ def verified_package(path, expected):
                 sha.update(block)
             digest = sha.hexdigest()
     if digest != expected:
-        raise ValueError("RPM SHA256 mismatch")
+        raise PackageDigestError("RPM SHA256 mismatch")
 
 
 def legacy_package_identity(package, tag):
@@ -326,9 +331,136 @@ def maintenance_disabled(status):
             "pass_count" not in status)
 
 
+def identity_is_live(pid, ticks):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        return fields[0] not in {"Z", "X"} and int(fields[19]) == ticks
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _control_store_status():
+    store = api("/joblens/v2/status")["store"]
+    if (store.get("running") is not True or store.get("migration_complete") is not True or
+            type(store.get("dirty_records")) is not int or type(store.get("sync_commits")) is not int):
+        raise ValueError("maintenance checkpoint store evidence unavailable")
+    return store
+
+
+def _control_job_identity(job, pid, ticks):
+    if type(pid) is not int or pid <= 0 or type(ticks) is not int or ticks <= 0 or not identity_is_live(pid, ticks):
+        raise ValueError("maintenance control process generation not live")
+    row = api(f"/joblens/v2/jobs/{job}")
+    if (not isinstance(row, dict) or str(row.get("JobID")) != str(job) or
+            row.get("state") != "active" or row.get("source") != "manual" or row.get("scheduler_type") != ""):
+        raise ValueError("maintenance control record missing or not active")
+    identities = row.get("pid_identities")
+    if (not isinstance(identities, list) or len(identities) != 1 or
+            not isinstance(identities[0], dict)):
+        raise ValueError("maintenance control process generation absent from record")
+    identity = identities[0]
+    raw_ticks = identity.get("start_ticks")
+    identity_ticks = (raw_ticks if type(raw_ticks) is int else
+                      int(raw_ticks) if isinstance(raw_ticks, str) and re.fullmatch(r"[0-9]+", raw_ticks) else None)
+    boot_id = identity.get("boot_id")
+    if type(identity.get("pid")) is not int or identity["pid"] != pid or identity_ticks is None or not isinstance(boot_id, str):
+        raise ValueError("maintenance control process generation absent from record")
+    if identity_ticks == 0 and boot_id == "":
+        pass  # RPC currently records this PID without binding its generation.
+    elif identity_ticks == ticks and boot_id:
+        guest_boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        if not guest_boot_id or boot_id != guest_boot_id:
+            raise ValueError("maintenance control process generation absent from record")
+    else:
+        raise ValueError("maintenance control process generation absent from record")
+    if not identity_is_live(pid, ticks):
+        raise ValueError("maintenance control process generation not live after record read")
+
+
+def verify_maintenance_checkpoint_control(switch_to_disabled, valid_timeout=20, observe_seconds=35,
+                                          disabled_status=None):
+    """Pair real dirty-row checkpoint behavior with the disabled 30s window."""
+    if observe_seconds < 30:
+        raise ValueError("maintenance observation must cover the 30 second default")
+    registration_deadline = time.monotonic() + valid_timeout
+    last_pid = None
+    while True:
+        if time.monotonic() >= registration_deadline:
+            raise RuntimeError("valid maintenance registration race budget exhausted")
+        valid, valid_ticks = start_workload()
+        valid_id = None
+        raced = False
+        try:
+            if valid.pid == last_pid:
+                raise ValueError("maintenance retry reused a process PID")
+            initial = _control_store_status()
+            valid_id = current_register(valid.pid)
+            _control_job_identity(valid_id, valid.pid, valid_ticks)
+            store = _control_store_status()
+            if store["sync_commits"] < initial["sync_commits"]:
+                raise ValueError("maintenance sync counter decreased")
+            raced = store["sync_commits"] > initial["sync_commits"]
+            if not raced:
+                if store["dirty_records"] <= initial["dirty_records"]:
+                    raise ValueError("manual registration did not produce a dirty record")
+                def clean():
+                    _control_job_identity(valid_id, valid.pid, valid_ticks)
+                    now = _control_store_status()
+                    return now if now["sync_commits"] > initial["sync_commits"] else None
+                final = wait("valid maintenance checkpoint", clean, valid_timeout)
+                print(f"maintenance_positive_counters=verified sync_before={initial['sync_commits']} "
+                      f"sync_after={final['sync_commits']} dirty_before={initial['dirty_records']} "
+                      f"dirty_after_register={store['dirty_records']} dirty_after={final['dirty_records']}", flush=True)
+                print(f"maintenance_positive_checkpoint=true job={valid_id} pid={valid.pid} "
+                      f"start_ticks={valid_ticks}", flush=True)
+        finally:
+            stop_workload(valid)
+        if not raced:
+            break
+        print("maintenance_control_registration_raced_checkpoint=true", flush=True)
+        last_pid = valid.pid
+        wait("retire raced maintenance control", lambda: absent_current(valid_id), valid_timeout)
+
+    switch_to_disabled()
+    disabled, disabled_ticks = start_workload()
+    try:
+        initial = _control_store_status()
+        if initial["dirty_records"] != 0:
+            raise ValueError("disabled maintenance baseline is not clean")
+        disabled_id = current_register(disabled.pid)
+        started = time.monotonic()
+        deadline = started + observe_seconds
+        while True:
+            if disabled_status is not None and not disabled_status():
+                raise ValueError("disabled maintenance service instance changed")
+            _control_job_identity(disabled_id, disabled.pid, disabled_ticks)
+            store = _control_store_status()
+            if store["dirty_records"] <= 0 or store["sync_commits"] != initial["sync_commits"]:
+                raise ValueError("disabled maintenance checkpoint unexpectedly ran")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(1, remaining))
+        print(f"maintenance_disabled_no_checkpoint=true job={disabled_id} pid={disabled.pid} "
+              f"start_ticks={disabled_ticks} disabled_sync={initial['sync_commits']} "
+              f"dirty_final={store['dirty_records']} observed_seconds={time.monotonic() - started:.3f}", flush=True)
+    finally:
+        stop_workload(disabled)
+
+
 def _upgrade_permission_paths():
     return (CONFIG, Path("/etc/JobLens/trigger/config.yaml"),
             Path("/etc/JobLens/trigger/gunicorn.conf.py"), Path("/etc/JobLens/secrets.env"))
+
+
+def prepare_legacy_fixture_secret():
+    """Exercise RPM hardening on this disposable worker's synthetic token."""
+    path = _upgrade_permission_paths()[-1]
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError("unsafe legacy fixture credential ownership")
+    os.chmod(path, 0o640, follow_symlinks=False)
+    print("legacy_fixture_secret_mode=640", flush=True)
 
 
 def check_package_permissions(stage):
@@ -365,6 +497,7 @@ def inspect_default_raw(package):
     verify_trigger_ready()
     verify_running_elf(package)
     if not OUTPUT.parent.is_dir():
+        print("default_filewriter_parent_missing=true", flush=True)
         raise ValueError("raw default FileWriter parent missing after RPM install")
     if not wait("default FileWriter registration", lambda: any(
             row.get("name") == "file_writer" for row in writer_status()["writers"]), 30):
@@ -412,9 +545,9 @@ def run_independent_flows(first, second):
         try:
             operation()
             print(f"{name}_result=PASS", flush=True)
-        except Exception as exc:
+        except Exception:
             errors.append(name)
-            print(f"{name}_result=FAIL: {type(exc).__name__}: {exc}", flush=True)
+            print(f"{name}_result=FAIL", flush=True)
     return errors
 
 
@@ -453,6 +586,7 @@ def upgrade_flow(old_package, old_digest, candidate, candidate_digest):
         verified_package(candidate, candidate_digest)
         # Block scriptlet starts so no candidate writes before the supported
         # non-secret test configuration is installed.
+        prepare_legacy_fixture_secret()
         install_transition("upgrade", candidate)
         service("stop", "joblens-trigger.service", "joblens.service")
         check_package_permissions("upgrade")
@@ -479,6 +613,8 @@ def upgrade_flow(old_package, old_digest, candidate, candidate_digest):
         candidate_ids = set(candidate_db["ids"]["j:"]) | set(candidate_db["ids"]["h:"])
         if legacy_ids & candidate_ids:
             raise ValueError("legacy IDs unexpectedly present in candidate j:/h: rows")
+        if candidate_db["ids"]["j:"] != [new_id] or candidate_db["ids"]["h:"]:
+            raise ValueError("unexpected rows in candidate j:/h: before maintenance control")
         print(f"candidate_old_rows_absent=true legacy_active_id={active_id} legacy_history_id={history_id} "
               f"candidate_id={new_id}", flush=True)
         if not candidate_db["counter"] or candidate_db["counter"] <= new_id:
@@ -486,26 +622,39 @@ def upgrade_flow(old_package, old_digest, candidate, candidate_digest):
         print("legacy_after_quarantine=" + json.dumps(legacy, sort_keys=True), flush=True)
         print("candidate_before_rollback=" + json.dumps(candidate_db, sort_keys=True), flush=True)
 
-        # Explicit negative control: obsolete key disables maintenance. The
-        # journal cursor confines the assertion to this service start.
-        journal = run("journalctl", "-u", "joblens", "-n", "0", "--show-cursor", "--no-pager").stdout.decode()
-        cursor = next((line.split(": ", 1)[1] for line in journal.splitlines()
-                       if line.startswith("-- cursor: ")), None)
-        if not cursor:
-            raise ValueError("cannot establish journal cursor")
         original = CONFIG.read_bytes()
         text = original.decode()
         if "job_registry_config:\n" not in text:
             raise ValueError("candidate test config missing registry section")
-        CONFIG.write_text(text.replace("job_registry_config:\n", "job_registry_config:\n  types: [condor]\n", 1))
         ready_service()
-        def rejected_types():
-            log = run("journalctl", "-u", "joblens", "--after-cursor", cursor, "--no-pager").stdout.decode()
-            status = api("/joblens/v2/status")
-            return ("job_registry_config.types was renamed" in log and
-                    maintenance_disabled(status))
-        wait("obsolete types rejected with disabled discovery", rejected_types, 60)
-        print("obsolete_types_rejected=true maintenance_disabled=true", flush=True)
+        wait_current_ready()
+        disabled_generation = {}
+        def disabled_status():
+            pid = run("systemctl", "show", "--property=MainPID", "--value", "joblens.service").stdout.decode().strip()
+            return pid == disabled_generation.get("pid") and identity_is_live(int(pid), disabled_generation["ticks"])
+        def switch_to_disabled():
+            service("stop", "joblens-trigger.service", "joblens.service")
+            journal = run("journalctl", "-u", "joblens", "-n", "0", "--show-cursor", "--no-pager").stdout.decode()
+            cursor = next((line.split(": ", 1)[1] for line in journal.splitlines()
+                           if line.startswith("-- cursor: ")), None)
+            if not cursor:
+                raise ValueError("cannot establish journal cursor")
+            CONFIG.write_text(text.replace("job_registry_config:\n", "job_registry_config:\n  types: [condor]\n", 1))
+            ready_service()
+            def rejected_types():
+                log = run("journalctl", "-u", "joblens", "--after-cursor", cursor, "--no-pager").stdout.decode()
+                status = api("/joblens/v2/status")
+                return ("job_registry_config.types was renamed" in log and maintenance_disabled(status))
+            wait("obsolete types rejected with disabled discovery", rejected_types, 60)
+            pid = run("systemctl", "show", "--property=MainPID", "--value", "joblens.service").stdout.decode().strip()
+            if not re.fullmatch(r"[1-9][0-9]*", pid):
+                raise ValueError("disabled Core MainPID unavailable")
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            disabled_generation.update(pid=pid, ticks=int(fields[19]))
+            if not disabled_status():
+                raise ValueError("disabled Core generation not stable")
+            print("obsolete_types_rejected=true maintenance_disabled_status=true", flush=True)
+        verify_maintenance_checkpoint_control(switch_to_disabled, disabled_status=disabled_status)
         service("stop", "joblens-trigger.service", "joblens.service")
         CONFIG.write_bytes(original)
         os.chmod(CONFIG, 0o600)
@@ -587,6 +736,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception as exc:
-        print(f"upgrade guest failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    except PackageDigestError:
+        print("upgrade guest failed: RPM SHA256 mismatch", file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        print("upgrade guest failed", file=sys.stderr)
         sys.exit(1)

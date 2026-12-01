@@ -88,12 +88,14 @@ def upgrade_scenario(tmp_path, monkeypatch, database):
     monkeypatch.setattr(upgrade_guest, "wait_samples", lambda *args: None)
     def transition(action, package):
         assert action == "upgrade"
+        paths[-1].chmod(0o600)  # Candidate RPM's postinstall hardening.
         db.rename(Path(str(db) + ".legacy"))
         candidate.rename(db)
     monkeypatch.setattr(upgrade_guest, "install_transition", transition)
     def checkpoint(*args, **kwargs):
         raise RuntimeError("candidate snapshot and permission checks completed")
     monkeypatch.setattr(upgrade_guest, "run", checkpoint)
+    monkeypatch.setattr(upgrade_guest, "verify_maintenance_checkpoint_control", checkpoint, raising=False)
     # A real process object supports poll() in the cleanup path.
     class Process:
         def __init__(self, pid):
@@ -128,6 +130,13 @@ def test_upgrade_checks_rpm_file_modes_before_overwriting_fixture_config(upgrade
         paths[bad_index].unlink()
     original = (tmp_path / "candidate.yaml").read_text()
     monkeypatch.setattr(upgrade_guest, "_upgrade_permission_paths", lambda: paths, raising=False)
+    if fault == "mode" and bad_index == 3:
+        db = tmp_path / "job.db"
+        def deficient_rpm(action, package):
+            assert action == "upgrade"
+            db.rename(Path(str(db) + ".legacy"))
+            upgrade_scenario.rename(db)
+        monkeypatch.setattr(upgrade_guest, "install_transition", deficient_rpm)
     with pytest.raises((ValueError, OSError)):
         upgrade_guest.upgrade_flow("old.rpm", "unused", "candidate.rpm", "unused")
     if bad_index != 0 or fault != "missing":
@@ -303,7 +312,7 @@ def test_upgrade_redacts_distinct_guest_tokens_in_all_published_logs(gate_setup,
     previous_group = run_preset._run_bounded_group
     def create_raw_export(args, **kwargs):
         if "pytest" in args:
-            path = preset.parent / ".runtime/joblens-output-logs/case/output.log"
+            path = Path(kwargs["env"]["JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR"]) / "case/output.log"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(" ".join(tokens.values()))
         return previous_group(args, **kwargs)
