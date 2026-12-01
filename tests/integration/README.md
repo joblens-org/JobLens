@@ -152,8 +152,14 @@ bash tests/integration/run_rule_engine_sandbox_test.sh
 ```
 
 脚本链接实际 `RuleEngine` / `RulesManager`，覆盖：`io`/`package`/`require`/`load`
-不可达、加载期与执行期死循环被指令/内存预算中断、超大规则被拒、规则目录
-之外的路径与 `../` 穿越被拒。不加载 BPF，不需要 root。
+不可达、加载期与执行期死循环被指令/内存预算中断、超大规则被拒、语法无效的
+规则在加载期被拒绝且不影响同目录有效规则、前缀隔离不让其他类型的规则串入、
+规则目录之外的路径与 `../` 穿越被拒。不加载 BPF，不需要 root。
+
+规则契约（`condition` 返回 `bool[, string]`）、启动加载与无效规则的配对回归
+同时由 `run_registry_tests.sh --suite lifecycle` 覆盖：启动加载只统计实际
+存活的规则，目录里混有语法错误文件时有效规则仍加载并参与判定，只有坏规则
+的目录不静默接受任何作业。
 
 ### NewIOUsage 按作业缓存索引回归
 

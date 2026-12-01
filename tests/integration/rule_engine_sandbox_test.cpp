@@ -97,6 +97,10 @@ int main() {
         big.append(300 * 1024, ' ');
         write_file(root / "too_big.lua", big);
     }
+    // 8) 语法无效的规则必须在加载期被拒绝（对照：同目录的 good.lua 仍加载）
+    write_file(root / "bad_syntax.lua",
+        "return { name = \"bad_syntax\", condition = function(job)\n"
+        "  return true\n");
 
     RuleEngine engine;
     const auto t0 = std::chrono::steady_clock::now();
@@ -105,9 +109,12 @@ int main() {
         std::chrono::steady_clock::now() - t0).count();
 
     // 只应加载 good / io_write / require_os / load_code / loop_condition
-    // （loop_condition 的循环在 condition 内，加载期不执行）
+    // （loop_condition 的循环在 condition 内，加载期不执行；bad_syntax 在
+    // 加载期就被拒绝）
     CHECK(loaded == 5);
     CHECK(load_ms < 5000);
+    CHECK(engine.rule_count() == 5);
+    CHECK(engine.evaluate("bad_syntax.lua", job).error.find("not found") != std::string::npos);
 
     {
         const auto outcome = engine.evaluate("good.lua", job);
@@ -134,14 +141,37 @@ int main() {
         CHECK(elapsed < 5000);
     }
 
-    // 8) 规则目录之外的文件不得被加载
+    // 9) 有效/无效配对 + 前缀隔离：共享目录里只有本类型的有效规则被加载，
+    // 语法无效的文件被拒绝，其他类型的规则不会串入。
+    const fs::path pair = root / "pair";
+    fs::create_directories(pair);
+    write_file(pair / "condor_job_valid.lua", rule_with_condition(
+        "condor_valid", "return job.JobID == 42, \"cpumem_collector\""));
+    write_file(pair / "condor_job_invalid.lua",
+        "return { name = \"condor_invalid\", condition = function(job)\n"
+        "  return true\n");
+    write_file(pair / "slurm_job_valid.lua", rule_with_condition(
+        "slurm_valid", "return true, \"cpumem_collector\""));
+    const int paired = engine.load_rules_from_directory(pair.string(), "condor_job_");
+    CHECK(paired == 1);
+    {
+        const auto valid = engine.evaluate("condor_job_valid.lua", job);
+        CHECK(valid.accepted && valid.error.empty());
+        CHECK(valid.collectors.size() == 1 && valid.collectors[0] == "cpumem_collector");
+        const auto rejected = engine.evaluate("condor_job_invalid.lua", job);
+        CHECK(rejected.error.find("not found") != std::string::npos);
+        const auto foreign = engine.evaluate("slurm_job_valid.lua", job);
+        CHECK(foreign.error.find("not found") != std::string::npos);
+    }
+
+    // 10) 规则目录之外的文件不得被加载
     const fs::path outside = fs::temp_directory_path() /
         ("joblens-rule-outside-" + std::to_string(::getpid()) + ".lua");
     write_file(outside, rule_with_condition(
         "outside", "return true"));
     CHECK(!engine.load_rule(outside.string()));
 
-    // 9) 规则名/路径校验（与 RulesManager 内部使用的是同一组函数）
+    // 11) 规则名/路径校验（与 RulesManager 内部使用的是同一组函数）
     {
         using namespace joblens::rules;
         CHECK(filename_ok("condor_rule-1.lua"));

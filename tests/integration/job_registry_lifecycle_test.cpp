@@ -848,6 +848,49 @@ void run(const std::string& base)
         const auto empty_selected = empty.select(job, revision, error);
         check(error.empty() && !empty_selected.accepted,
               "auto policy: zero rules means no rule accepts (no error)");
+
+        // Paired regression for a broken rule file: a syntax error is rejected
+        // per file at startup, the valid sibling in the same directory still
+        // loads and decides, and startup itself is not turned into an engine
+        // failure. A directory with only the broken file loads zero rules and
+        // simply accepts nothing — it never falls back to a silent accept.
+        std::filesystem::create_directories(rules_root / "broken_pair");
+        {
+            std::ofstream good(rules_root / "broken_pair" / "condor_job_good.lua");
+            good << "local rule = {}\n"
+                    "rule.name = \"accept_cpumem\"\n"
+                    "rule.priority = 10\n"
+                    "function rule.condition(job)\n"
+                    "    return true, \"cpumem_collector\"\n"
+                    "end\n"
+                    "return rule\n";
+            std::ofstream bad(rules_root / "broken_pair" / "condor_job_bad.lua");
+            bad << "return { name = \"broken\", condition = function(job)\n"
+                   "    return true\n";
+        }
+        auto broken_pair = AutoCollectorPolicy::rules(
+            (rules_root / "broken_pair").string(), "condor");
+        check(broken_pair.load(load_error) == 1 && load_error.empty(),
+              "auto policy: a broken rule file must be rejected without failing startup");
+        const auto broken_pair_selected = broken_pair.select(job, revision, error);
+        check(error.empty() && broken_pair_selected.accepted &&
+                  broken_pair_selected.collectors.size() == 1 &&
+                  broken_pair_selected.collectors.front() == "cpumem_collector",
+              "auto policy: the valid sibling must still load and decide");
+
+        std::filesystem::create_directories(rules_root / "broken_only");
+        {
+            std::ofstream bad(rules_root / "broken_only" / "condor_job_bad.lua");
+            bad << "return { name = \"broken\", condition = function(job)\n"
+                   "    return true\n";
+        }
+        auto broken_only = AutoCollectorPolicy::rules(
+            (rules_root / "broken_only").string(), "condor");
+        check(broken_only.load(load_error) == 0 && load_error.empty(),
+              "auto policy: a directory with only a broken rule loads zero rules");
+        const auto broken_only_selected = broken_only.select(job, revision, error);
+        check(error.empty() && !broken_only_selected.accepted,
+              "auto policy: a rejected rule must not silently accept");
     }
 
     // /facts durable but the initial intent write failed. The result

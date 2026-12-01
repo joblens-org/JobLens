@@ -6,21 +6,28 @@ lens_config:
 
 job_registry_config:
   job_db_path: /var/JobLens/job.db
-  auto_add_condorjob: true
-  auto_add_slurmjob: true
-  rules_dir: /var/JobLens/integration-rules
+  # The admission gate must follow auto_add: with capture_all on, every
+  # observation is admitted and a rejecting rule can only attach an empty
+  # selection, so the accept/reject assertions below would test nothing.
+  auto_discovery_types: [condor, slurm]
+  capture_all: false
+  reconcile_interval_sec: 5
 
+# Both types share the rules dir; the file prefix (the adapter name) keeps one
+# type's rules out of the other engine. Rule files load at startup with
+# auto_add: rule, so a broken file is a startup-log fact instead of a
+# first-registration surprise.
 condor_job_watcher:
+  auto_add: rule
+  rules_dir: /var/JobLens/integration-rules
   auto_add_collectors:
     - cpumem_collector
-  use_rules: true
-  rules_prefix: condor_job_
 
 slurm_job_watcher:
+  auto_add: rule
+  rules_dir: /var/JobLens/integration-rules
   auto_add_collectors:
     - cpumem_collector
-  use_rules: true
-  rules_prefix: slurm_job_
 
 collectors_config:
   enable_collector_perf: true
