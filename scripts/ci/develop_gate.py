@@ -212,8 +212,15 @@ def verify(root, plan_file, needs, evidence_dir):
     if not isinstance(needs, dict) or needs.get("scope", {}).get("result") != "success":
         raise ValueError("scope did not pass")
     for slot in SLOT_NAMES:
-        if needs.get(slot, {}).get("result") != ("success" if slot in required_slots else "skipped"):
-            raise ValueError(f"unexpected slot result: {slot}")
+        expected_result = "success" if slot in required_slots else "skipped"
+        actual_result = needs.get(slot, {}).get("result", "missing")
+        if actual_result == expected_result:
+            continue
+        if slot in required_slots:
+            raise ValueError(
+                f"required slot {slot} did not pass (result: {actual_result})")
+        raise ValueError(
+            f"not-required slot {slot} did not skip cleanly (result: {actual_result})")
     if not evidence_dir.is_dir() or evidence_dir.is_symlink():
         raise ValueError("evidence directory missing")
     candidate_dir = evidence_dir / "candidate"
