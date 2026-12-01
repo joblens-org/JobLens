@@ -63,7 +63,9 @@
 #include "collection_runtime_fixture.hpp"
 
 #include <spdlog/spdlog.h>
+#include <spdlog/sinks/ostream_sink.h>
 
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -76,9 +78,20 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+// Reuse the registry's existing test friend; do not add production seams.
+struct JobRegistryNamespaceTestAccess {
+    static bool workerStarted(JobRegistry& registry)
+    {
+        std::lock_guard<std::mutex> lock(registry.hb_mtx_);
+        return registry.hb_running_ || registry.hb_worker_id_ != std::thread::id() ||
+               (registry.heartbeat_thread_ && registry.heartbeat_thread_->joinable());
+    }
+};
 
 namespace {
 
@@ -264,6 +277,29 @@ private:
     int stops_ = 0;
     int passes_ = 0;
     int observes_ = 0;
+};
+
+// Registered through the production adapter factory in an isolated child.
+// Its source exposes starts and scans without invoking a real scheduler.
+class MaintenanceProbeAdapter final : public ISchedulerAdapter {
+public:
+    explicit MaintenanceProbeAdapter(FakeSource& source) : source_(source) {}
+    const std::string& name() const override
+    {
+        static const std::string value = "m1probe";
+        return value;
+    }
+    std::string configSection() const override { return "m1probe_job_watcher"; }
+    IDiscoverySource& source() override { return source_; }
+    DiscoveryOptions discoveryOptions(const SchedulerAdapterSettings&) const override { return {}; }
+    Job decodeFacts(const nlohmann::json&) const override { return {}; }
+    NativeSelector legacySelector(const Job&) const override { return {}; }
+    RefreshResult refreshFacts(Job&, const ProcessLivenessProbe&,
+                               const CgroupMembershipProbe&) const override { return {}; }
+    AdapterTraits traits() const override { return {}; }
+
+private:
+    FakeSource& source_;
 };
 
 // ---------------------------------------------------------------------------
@@ -510,6 +546,17 @@ void case_config()
     {
         const auto config = resolve_maintenance_config(nlohmann::json{
             {"job_registry_config", nlohmann::json{
+                {"auto_discovery_types", nlohmann::json::array()},
+            }},
+        });
+        check(config.auto_discovery_types.empty() &&
+                  !config.settings.at("condor").auto_discovery_enabled &&
+                  !config.settings.at("slurm").auto_discovery_enabled,
+              "config: an explicit empty list leaves both discovery sources off");
+    }
+    {
+        const auto config = resolve_maintenance_config(nlohmann::json{
+            {"job_registry_config", nlohmann::json{
                 {"auto_discovery_types", nlohmann::json::array({"condor", "slurm"})},
                 {"reconcile_interval_sec", 5},
             }},
@@ -555,8 +602,29 @@ void case_config()
               "config: legacy folding turns auto collection on");
     }
     {
+        const auto config = resolve_maintenance_config(nlohmann::json{
+            {"job_registry_config", nlohmann::json{{"auto_add_slurmjob", true}}},
+        });
+        check(config.auto_discovery_types.size() == 1 &&
+                  config.auto_discovery_types.front() == "slurm" &&
+                  config.settings.at("slurm").auto_discovery_enabled &&
+                  config.settings.at("slurm").auto_add == AutoAdd::Default,
+              "config: legacy Slurm flag folds into discovery and automatic collection");
+    }
+    {
+        const auto config = resolve_maintenance_config(nlohmann::json{
+            {"job_registry_config", nlohmann::json{{"auto_add_slurmjob", true}}},
+            {"slurm_job_watcher", nlohmann::json{{"auto_collect", false}}},
+        });
+        check(config.auto_discovery_types.empty() &&
+                  !config.settings.at("slurm").auto_discovery_enabled &&
+                  config.settings.at("slurm").auto_add == AutoAdd::Off,
+              "config: explicit auto_collect=false overrides the legacy Slurm flag");
+    }
+    {
         // The old key is gone. Silently ignoring it would turn discovery off
-        // without an error, so a present legacy key is an explicit rejection.
+        // without an error, so the resolver rejects the key. JobRegistry catches
+        // that rejection and disables maintenance instead of exiting.
         bool threw = false;
         try {
             (void)resolve_maintenance_config(nlohmann::json{
@@ -672,7 +740,137 @@ void case_config()
         }
         check(threw, "config: an invalid auto_add value must reject startup");
     }
-    pass_case("CONFIG", "section 8 precedence, defaults and startup rejection");
+    pass_case("CONFIG", "section 8 precedence, defaults and resolver rejection");
+}
+
+// Config is a process-wide singleton. Use a fresh child before starting any
+// heartbeat threads to exercise the production registry with the old key.
+void run_old_config_key_is_nonfatal(const std::string& base)
+{
+    const pid_t child = fork();
+    check(child >= 0, "legacy-config: fork failed");
+    if (child == 0) {
+        try {
+            const auto dir = fresh_dir(base, "legacy-config");
+            const auto path = std::filesystem::path(dir) / "config.yaml";
+            {
+                std::ofstream config(path);
+                check(static_cast<bool>(config), "legacy-config: cannot write config");
+                config << "job_registry_config:\n"
+                          "  types: [condor]\n";
+            }
+            std::ostringstream messages;
+            auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(messages);
+            auto logger = std::make_shared<spdlog::logger>("legacy-config-test", sink);
+            spdlog::set_default_logger(logger);
+            Config::instance(path.string());
+            JobRegistryOptions options;
+            options.db_path = dir + "/job.db";
+            options.enable_pid_tracker = false;
+            options.register_rpc = false;
+            JobRegistry registry(options);
+            check(!get_status_provider(), "legacy-config: status provider must not be published");
+            const auto diagnostic = messages.str();
+            check(diagnostic.find("job_registry_config.types") != std::string::npos &&
+                      diagnostic.find("maintenance is disabled") != std::string::npos,
+                  "legacy-config: missing diagnostic for disabled maintenance");
+            check(registry.deinit(), "legacy-config: registry deinit failed");
+            _exit(0);
+        } catch (const std::exception& error) {
+            std::cerr << "FAIL legacy-config: " << error.what() << '\n' << std::flush;
+            _exit(1);
+        }
+    }
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "legacy-config: registry did not continue with maintenance disabled");
+    pass_case("LEGACY-CONFIG", "old types key is diagnosed and registry construction remains nonfatal");
+}
+
+// Exercise the production config-driven factory in separate children because
+// Config is a singleton. Observe discovery independently, and use a dirty
+// manual record's durable checkpoint to observe the maintenance worker.
+void run_config_activation_control(const std::string& base)
+{
+    for (const bool invalid : {false, true}) {
+        const pid_t child = fork();
+        check(child >= 0, "config-activation: fork failed");
+        if (child == 0) {
+            try {
+                const auto dir = fresh_dir(base, invalid ? "activation-invalid" : "activation-valid");
+                const auto path = std::filesystem::path(dir) / "config.yaml";
+                {
+                    std::ofstream config(path);
+                    check(static_cast<bool>(config), "config-activation: cannot write config");
+                    config << "job_registry_config:\n"
+                              "  auto_discovery_types: [m1probe]\n"
+                              "  reconcile_interval_sec: 1\n";
+                    if (invalid) config << "  types: [condor]\n";
+                }
+                FakeSource source("m1probe");
+                SchedulerAdapterRegistry::instance().registerAdapter(
+                    "m1probe", [&source](const SchedulerAdapterSettings&) {
+                        return std::make_unique<MaintenanceProbeAdapter>(source);
+                    });
+                Config::instance(path.string());
+                JobRegistryOptions options;
+                options.db_path = dir + "/job.db";
+                options.enable_pid_tracker = false;
+                options.register_rpc = false;
+                JobRegistry registry(options);
+                if (invalid) {
+                    check(!JobRegistryNamespaceTestAccess::workerStarted(registry),
+                          "config-activation: invalid config started a maintenance worker");
+                } else {
+                    check(wait_until([&] {
+                              return JobRegistryNamespaceTestAccess::workerStarted(registry);
+                          }, 3000), "config-activation: valid config did not start a worker");
+                }
+                registry.setCollectorValidator(nullptr);
+                Job manual;
+                manual.jobtype = JobType::Job;
+                manual.subtype = JobSubType::Common;
+                manual.sub_attr = CommonJobAttr{.auto_update_child = false};
+                set_pids(manual, {getpid()});
+                manual.CollectorNames = {"cpumem_collector"};
+                const auto sync_before = registry.storeHealth().sync_commits;
+                check(registry.addJob(manual), "config-activation: manual registration failed");
+                if (!invalid) {
+                    check(source.starts() == 1 && source.scans() >= 1,
+                          "config-activation: valid discovery did not start and scan");
+                    check(wait_until([&] {
+                              const auto now = registry.storeHealth();
+                              return now.dirty_records == 0 && now.sync_commits > sync_before;
+                          }, 5000),
+                          "config-activation: valid maintenance worker did not checkpoint");
+                } else {
+                    const auto before = registry.storeHealth();
+                    check(before.dirty_records > 0,
+                          "config-activation: manual registration did not leave a dirty record");
+                    check(source.starts() == 0 && source.scans() == 0,
+                          "config-activation: invalid config started discovery");
+                    check(!wait_until([&] {
+                              const auto now = registry.storeHealth();
+                              return now.dirty_records == 0 || now.sync_commits > before.sync_commits;
+                          }, 2200),
+                          "config-activation: invalid config ran a maintenance checkpoint");
+                    check(source.starts() == 0 && source.scans() == 0,
+                          "config-activation: invalid config later started discovery");
+                    check(!JobRegistryNamespaceTestAccess::workerStarted(registry),
+                          "config-activation: invalid config later started a maintenance worker");
+                }
+                check(registry.deinit(), "config-activation: registry deinit failed");
+                _exit(0);
+            } catch (const std::exception& error) {
+                std::cerr << "FAIL config-activation: " << error.what() << '\n' << std::flush;
+                _exit(1);
+            }
+        }
+        int status = 0;
+        check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "config-activation: production wiring control failed");
+    }
+    pass_case("CONFIG-ACTIVATION", "valid discovery and checkpoint run; old types does not arm either");
 }
 
 // ---------------------------------------------------------------------------
@@ -1945,6 +2143,7 @@ void run_admit(const std::string& base)
         auto options = heartbeat_options(fresh_dir(base, "admit-default"), source, probes);
         options.test_capture_all = false;
         options.test_auto_add_states = {{"condor", AutoAdd::Default}};
+        options.test_auto_policy_adapter = "condor";
         options.test_auto_policy = [] {
             return AutoCollectorPolicy::defaults({"CPUMemCollector"});
         };
@@ -1980,6 +2179,7 @@ void run_admit(const std::string& base)
         auto options = heartbeat_options(fresh_dir(base, "admit-reject"), source, probes);
         options.test_capture_all = false;
         options.test_auto_add_states = {{"condor", AutoAdd::Rule}};
+        options.test_auto_policy_adapter = "condor";
         options.test_auto_policy = [&] {
             return AutoCollectorPolicy::rules((rules_root / "reject").string(),
                                               "condor_job_");
@@ -2005,6 +2205,7 @@ void run_admit(const std::string& base)
         auto options = heartbeat_options(fresh_dir(base, "admit-accept"), source, probes);
         options.test_capture_all = false;
         options.test_auto_add_states = {{"condor", AutoAdd::Rule}};
+        options.test_auto_policy_adapter = "condor";
         options.test_auto_policy = [&] {
             return AutoCollectorPolicy::rules((rules_root / "accept").string(),
                                               "condor_job_");
@@ -2037,6 +2238,7 @@ void run_admit(const std::string& base)
         auto options = heartbeat_options(fresh_dir(base, "admit-bare-defaults"), source, probes);
         options.test_capture_all = false;
         options.test_auto_add_states = {{"condor", AutoAdd::Rule}};
+        options.test_auto_policy_adapter = "condor";
         options.test_auto_policy = [&] {
             return AutoCollectorPolicy::rules((rules_root / "accept_bare").string(),
                                               "condor_job_", {"CPUMemCollector"});
@@ -2073,6 +2275,7 @@ void run_admit(const std::string& base)
         auto options = heartbeat_options(fresh_dir(base, "admit-bare-nodefaults"), source, probes);
         options.test_capture_all = false;
         options.test_auto_add_states = {{"condor", AutoAdd::Rule}};
+        options.test_auto_policy_adapter = "condor";
         options.test_auto_policy = [&] {
             return AutoCollectorPolicy::rules((rules_root / "accept_bare").string(),
                                               "condor_job_");
@@ -2126,6 +2329,7 @@ void run_stop_pin(const std::string& base)
     probes.set_process(5900, LivenessState::Alive, 555);
     source.set_scan([&]() { return scan_with({job}); });
     auto options = heartbeat_options(fresh_dir(base, "stop-pin"), source, probes);
+    options.test_auto_policy_adapter = "condor";
     options.test_auto_policy = [] {
         return AutoCollectorPolicy::defaults({"CPUMemCollector"});
     };
@@ -2646,6 +2850,8 @@ int main(int argc, char** argv)
         argc > 1 ? std::string(argv[1]) : std::string("/tmp/joblens-heartbeat-test");
     std::filesystem::create_directories(base);
     try {
+        run_old_config_key_is_nonfatal(base);
+        run_config_activation_control(base);
         case_config();
         run_a08(base);
         run_a09(base);

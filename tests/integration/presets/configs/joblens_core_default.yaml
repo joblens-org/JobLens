@@ -19,14 +19,15 @@ lens_config:
 # 作业注册表 (必填)
 # ============================================================
 job_registry_config:
+  reconcile_interval_sec: 5                     # VM gate: multiple scans within the bounded drain window
   job_db_path: /var/JobLens/job.db              # LevelDB 数据库目录 (作业持久化)
-  auto_add_condorjob: true                       # 自动发现 HTCondor 作业
-  auto_add_slurmjob: true                        # 自动发现 Slurm 作业
+  auto_discovery_types: [condor, slurm]          # 本集成预设显式启用自动发现/采集
 
 # ============================================================
 # HTCondor 作业监视器 (C3 陷阱: auto_add_condorjob=true 时必填)
 # ============================================================
 condor_job_watcher:
+  auto_add: default
   auto_add_collectors:                           # 自动附加的采集器列表
     - cpumem_collector
   use_rules: false
@@ -35,6 +36,7 @@ condor_job_watcher:
 # Slurm 作业监视器 (C4 陷阱: auto_add_slurmjob=true 时必填)
 # ============================================================
 slurm_job_watcher:
+  auto_add: default
   auto_add_collectors:                           # 自动附加的采集器列表
     - cpumem_collector
   use_rules: false

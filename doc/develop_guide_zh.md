@@ -237,3 +237,8 @@ git push origin feature/xxx --force-with-lease
 ---
 
 **注意**: 本规范为团队协作基础，特殊情况下可灵活调整，但需团队讨论同意。如有疑问，请及时咨询技术负责人。
+# develop PR 测试门禁
+
+每个功能 PR 请列明新增行为、不得回归的既有保证、覆盖它们的业务函数/模块/VM 测试，以及命中的专项和对应实际合并候选 SHA 的证据。唯一清单与扩展方法见 `tests/gate/catalog.yaml` 和 `tests/integration/README.md`；删除或削弱断言时说明替代保证并接受评审。
+
+PR 页面按 workflow / job 显示为 `JobLens / develop-gate`；GitHub check-run 名称和保护规则 context 为 `develop-gate`，来源是 `github-actions` app。GitHub check-run 的 `head_sha` 是 PR head，计划和证据绑定的则是实际 merge candidate SHA。当前尚未设为必需检查；启用前须先对隔离环境中的真实合并候选完成验收，再获管理员批准。离线 fixture、仅构建成功或 skipped/neutral 均不能代替验收。

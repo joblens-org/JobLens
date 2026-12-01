@@ -67,8 +67,10 @@ bash tests/integration/run_collection_rpc_test.sh build
 bash tests/integration/run_watcher_scan_test.sh build
 ```
 
-- `job_identity_test.cpp`：Condor/Slurm 规范身份、uint64 内部 ID、Slurm step 归一化
-  （`batch` = `SLURM_BATCH_SCRIPT` 0xfffffffe、`extern` = `SLURM_EXTERN_CONT` 0xfffffffd）、
+- `run_adapter_isolation_test.sh`：单独编译 core 身份模块，不链接任何调度器 adapter，
+  验证身份规则由注册的 adapter 提供。`identity` 套件会先执行这项检查。
+- `job_identity_test.cpp`：Condor/Slurm 规范身份、uint64 内部 ID、Slurm adapter 的 step 归一化
+  （`batch` = `SLURM_BATCH_SCRIPT` 0xfffffffb、`extern` = `SLURM_EXTERN_CONT` 0xfffffffc）、
   PID 复用、实例句柄与序列化。
 - `job_store_test.cpp`：零绑定 upsert 幂等、旧 schema 迁移与恢复、冲突隔离、
   持久写失败与 ID 不复用。
@@ -446,3 +448,12 @@ vagrant box add almalinux/9 --provider=libvirt
 | `vagrant up` 在 CI 中超时 | Box 下载慢或 libvirt 资源不足 | CI runner 预下载 box, 确保足够的 CPU/内存/磁盘 |
 | `pip install` 网络错误 | CI runner 无外网 | 离线安装或配置 proxy |
 | `pytest` 全部 skip | VM 连接不上 | 检查 `~/.ssh/config` 中 Vagrant 条目, `vagrant ssh-config` 输出 |
+# Develop merge gate and extending checks
+
+`tests/gate/catalog.yaml` is the single inventory of checks, layers, targets and risk conditions. A change to a test suite adds its assertions in that suite; a new core or privileged runner or VM deployment mode adds one validated catalog row. VM mandatory node IDs belong to the preset's `tests.required_cases`, not a second list in CI. Runner kinds are dispatched to fixed execution slots: the catalog cannot select a host, command, secrets or privilege. Kernel `user_netns` rows execute test processes in a user namespace; only rows explicitly declaring `required_test_mode: namespace-race` additionally require that exact driver mode. The field is accepted solely for `kernel_runner` with `user_netns`; other or unknown modes are rejected.
+
+For external inputs add function-level fixtures; for module APIs and state flows use the core/Trigger suites; for a deployment or actual collection flow extend the appropriate VM preset. When replacing an assertion, explain the guarantee and its stronger replacement in the PR. Changes to shared gate machinery, unknown paths and the catalog conservatively select all applicable checks. A selected check must execute and produce passing candidate-bound evidence; missing, skipped, cancelled, stale or failed evidence blocks aggregation.
+
+The candidate is the PR merge SHA with the recorded base as first parent. One unified EL9 RPM is produced once and its SHA-256 and NEVRA are checked again by each VM and by the aggregator. `core.cpack`, when selected, checks the separate core-only package; it is not satisfied by the unified RPM. The fixed aggregate is displayed under workflow `JobLens` as `JobLens / develop-gate`; the check-run API name and protection context is `develop-gate`, with source app `github-actions`. The check-run `head_sha` reported by GitHub is the PR head, whereas the distributed plan and evidence bind the actual merge-candidate SHA. The aggregate is designed to fail closed, including on upstream failure. A partial rerun lacks same-attempt artifacts and requires a full rerun.
+
+**Not yet enforced:** do not configure required checks or claim real acceptance based on offline harness tests. First validate the actual merge candidate, hosted KVM, real BPF/netns, VM reports, RPM and upgrade/rollback on an isolated PR. Protection and actual merging require separate approval.
