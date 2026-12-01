@@ -1446,11 +1446,7 @@ def guest_installed_identity(rpm_name: str) -> tuple[str, str]:
 
 
 def guest_upgrade_identity(rpm_name: str) -> tuple[str, str]:
-    """Read the default-install controller identity for the shared verdict.
-
-    In upgrade mode the protocol's historical `worker_kernel` field contains
-    this controller kernel; the worker prints its own kernel in pytest.log.
-    """
+    """Verify candidate on controller and report the actual upgrade worker kernel."""
     package = shlex.quote(f"/vagrant/rpms/{rpm_name}")
     fmt = shlex.quote("%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n")
     result = subprocess.run(["vagrant", "ssh", "controller", "-c",
@@ -1461,7 +1457,13 @@ def guest_upgrade_identity(rpm_name: str) -> tuple[str, str]:
             not re.fullmatch(r"joblens-[A-Za-z0-9_.:+~-]+", lines[1]) or
             not re.fullmatch(r"[A-Za-z0-9_.+~-]+", lines[2])):
         raise ValueError("cannot verify independent candidate RPM NEVRA and kernel")
-    return lines[1], lines[2]
+    worker = subprocess.run(["vagrant", "ssh", "worker", "-c", "uname -r"],
+                            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=20, check=False)
+    worker_lines = worker.stdout.splitlines()
+    if (worker.returncode or len(worker_lines) != 1 or
+            not re.fullmatch(r"[A-Za-z0-9_.+~-]+", worker_lines[0])):
+        raise ValueError("cannot verify upgrade worker kernel")
+    return lines[1], worker_lines[0]
 
 
 def verify_upgrade_candidate(rpm: Path) -> None:
@@ -1482,7 +1484,7 @@ def provision_upgrade_guests(state: dict[str, Any], rpm: Path) -> None:
     baseline = state["baseline_config"]
     commands = [
         ("controller", "verify-package", f"/vagrant/rpms/{rpm.name}", state["rpm_sha256"]),
-        ("worker", "verify-package", f"/vagrant/rpms/{baseline['baseline_rpm']}", baseline["baseline_sha256"]),
+        ("worker", "verify-package", f"/vagrant/rpms/baseline/{baseline['baseline_rpm']}", baseline["baseline_sha256"]),
         ("worker", "verify-package", f"/vagrant/rpms/{rpm.name}", state["rpm_sha256"]),
     ]
     for node, action, package, digest in commands:
@@ -1499,16 +1501,16 @@ def refresh_upgrade_redaction(environment: dict[str, str]) -> dict[str, str]:
     """Acquire only this run's guest tokens before publishing any guest output."""
     child = environment.copy()
     for node in ("controller", "worker"):
+        # Emit every assignment value, not only valid-looking lines: otherwise
+        # one valid line can hide an additional malformed token assignment.
         command = ("set +x; if sudo test -f /etc/JobLens/secrets.env; then "
-                   "sudo sed -n 's/^JOBLENS_TRIGGER_TOKEN=\\([[:xdigit:]]\\{48\\}\\|[[:xdigit:]]\\{64\\}\\)$/\\1/p' "
-                   "/etc/JobLens/secrets.env; fi")
+                   "sudo sed -n 's/^JOBLENS_TRIGGER_TOKEN=//p' /etc/JobLens/secrets.env; fi")
         result = subprocess.run(["vagrant", "ssh", node, "-c", command], cwd=SCRIPT_DIR,
                                 capture_output=True, text=True, timeout=15, check=False)
         value = result.stdout.strip()
-        if result.returncode or (value and not re.fullmatch(r"(?:[0-9a-fA-F]{48}|[0-9a-fA-F]{64})", value)):
+        if result.returncode or not re.fullmatch(r"(?:[0-9a-fA-F]{48}|[0-9a-fA-F]{64})", value):
             raise ValueError("cannot safely acquire guest credential for redaction")
-        if value:
-            child[f"JOBLENS_GUEST_SECRET_{node.upper()}"] = value
+        child[f"JOBLENS_GUEST_SECRET_{node.upper()}"] = value
     return child
 
 

@@ -1,7 +1,9 @@
 """Offline regressions for the upgrade gate's input and VM isolation boundaries."""
 
 import json
+import hashlib
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +22,61 @@ BASELINE_SHA = "2dd5fa823153ea9b4fffd995de3cdc421cad3357645ca6adbf3a7db6169857a4
 def upgrade_config():
     return {"mode": "upgrade", "baseline_tag": "ver-0.3.7",
             "baseline_rpm": BASELINE_NAME, "baseline_sha256": BASELINE_SHA}
+
+
+@pytest.mark.parametrize("version", ["037", "038"])
+def test_real_provisioning_verifies_each_package_at_the_guest_path(monkeypatch, version):
+    root = Path(__file__).resolve().parents[1]
+    data = yaml.safe_load((root / f"presets/alm9-upgrade-{version}.yaml").read_text())
+    state = {"baseline_config": data["joblens"], "rpm_sha256": "a" * 64}
+    rpm = root / "rpms/joblens-0.4.0-el9.x86_64.rpm"
+    calls = []
+    def ssh(args, **kwargs):
+        assert args[:2] == ["vagrant", "ssh"] and args[3] == "-c"
+        calls.append((args[2], shlex.split(args[4])))
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+    monkeypatch.setattr(run_preset.subprocess, "run", ssh)
+    run_preset.provision_upgrade_guests(state, rpm)
+    old = data["joblens"]["baseline_rpm"]
+    assert calls == [
+        ("controller", ["sudo", "python3", "/vagrant/upgrade_guest.py", "verify-package",
+                        "/vagrant/rpms/" + rpm.name, "a" * 64]),
+        ("worker", ["sudo", "python3", "/vagrant/upgrade_guest.py", "verify-package",
+                    "/vagrant/rpms/baseline/" + old, data["joblens"]["baseline_sha256"]]),
+        ("worker", ["sudo", "python3", "/vagrant/upgrade_guest.py", "verify-package",
+                    "/vagrant/rpms/" + rpm.name, "a" * 64]),
+    ]
+
+
+@pytest.mark.parametrize("version", ["037", "038"])
+def test_provisioning_and_guest_byte_validation_share_baseline_location(tmp_path, monkeypatch, version):
+    """Run host provisioning and the actual verify-package CLI across a filesystem boundary."""
+    root = Path(__file__).resolve().parents[1]
+    data = yaml.safe_load((root / f"presets/alm9-upgrade-{version}.yaml").read_text())
+    old = tmp_path / "rpms/baseline" / data["joblens"]["baseline_rpm"]
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old release fixture")
+    candidate = tmp_path / "rpms/joblens-candidate.rpm"
+    candidate.write_bytes(b"candidate fixture")
+    config = dict(data["joblens"], baseline_sha256=hashlib.sha256(old.read_bytes()).hexdigest())
+    state = {"baseline_config": config, "rpm_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest()}
+    original = subprocess.run
+    calls = []
+    def guest_boundary(args, **kwargs):
+        assert args[:2] == ["vagrant", "ssh"]
+        node, command = args[2], shlex.split(args[4])
+        assert command[:4] == ["sudo", "python3", "/vagrant/upgrade_guest.py", "verify-package"]
+        guest_package = command[4]
+        calls.append((node, guest_package))
+        local = tmp_path / Path(guest_package).relative_to("/vagrant")
+        return original([sys.executable, str(root / "upgrade_guest.py"), "verify-package",
+                         str(local), command[5]], capture_output=True, text=True, timeout=10)
+    monkeypatch.setattr(run_preset.subprocess, "run", guest_boundary)
+    run_preset.provision_upgrade_guests(state, candidate)
+    assert calls[1] == ("worker", f"/vagrant/rpms/baseline/{old.name}")
+    old.write_bytes(b"modified in transfer")
+    with pytest.raises(subprocess.CalledProcessError):
+        run_preset.provision_upgrade_guests(state, candidate)
 
 
 @pytest.mark.parametrize("change", [
@@ -227,7 +284,7 @@ def test_deprecated_types_negative_rejects_missing_status_evidence(unavailable):
 
 def test_deprecated_types_negative_accepts_explicit_empty_sources():
     import upgrade_guest
-    assert upgrade_guest.maintenance_disabled({"configured_adapters": [], "auto_discovery_types": [], "sources": []})
+    assert not upgrade_guest.maintenance_disabled({"configured_adapters": [], "auto_discovery_types": [], "sources": []})
     assert upgrade_guest.maintenance_disabled({"configured_adapters": [], "auto_discovery_types": [],
                                                "sources": {"state": "not_configured"}})
     # Disabled wiring does not publish a status provider at all.

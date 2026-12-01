@@ -316,9 +316,26 @@ def maintenance_disabled(status):
         return False
     sources = status.get("sources")
     if isinstance(sources, list):
-        return ("configured_adapters" in status and "auto_discovery_types" in status and
+        return (status.get("state") == "stopped" and type(status.get("pass_count")) is int and
+                status["pass_count"] == 0 and
+                "configured_adapters" in status and "auto_discovery_types" in status and
                 all(isinstance(source, dict) and source.get("started") is False for source in sources))
-    return isinstance(sources, dict) and sources.get("state") == "not_configured"
+    # Disabled wiring never publishes heartbeatStatusJson; rpc_common emits
+    # this exact placeholder. A live provider supplies top-level state/pass_count.
+    return (sources == {"state": "not_configured"} and "state" not in status and
+            "pass_count" not in status)
+
+
+def _upgrade_permission_paths():
+    return (CONFIG, Path("/etc/JobLens/trigger/config.yaml"),
+            Path("/etc/JobLens/trigger/gunicorn.conf.py"), Path("/etc/JobLens/secrets.env"))
+
+
+def check_package_permissions(stage):
+    modes = {str(path): f"{path.stat().st_mode & 0o777:03o}" for path in _upgrade_permission_paths()}
+    print(f"{stage}_file_modes=" + json.dumps(modes, sort_keys=True), flush=True)
+    if any(mode != "600" for mode in modes.values()):
+        raise ValueError(f"wrong {stage} configuration or secret permissions")
 
 
 def install(action, package, digest, tag=None):
@@ -332,13 +349,7 @@ def install(action, package, digest, tag=None):
         verify_nevra(package)
         if CONFIG.read_bytes() != rpm_content(package, str(CONFIG)):
             raise ValueError("default Core config differs from RPM")
-        modes = {}
-        for path in (CONFIG, Path("/etc/JobLens/trigger/config.yaml"),
-                     Path("/etc/JobLens/trigger/gunicorn.conf.py"), Path("/etc/JobLens/secrets.env")):
-            modes[str(path)] = f"{path.stat().st_mode & 0o777:03o}"
-        print("default_file_modes=" + json.dumps(modes, sort_keys=True), flush=True)
-        if any(mode != "600" for mode in modes.values()):
-            raise ValueError("wrong default configuration or secret permissions")
+        check_package_permissions("default")
     else:
         if tag is None:
             raise ValueError("historical tag is required")
@@ -444,6 +455,7 @@ def upgrade_flow(old_package, old_digest, candidate, candidate_digest):
         # non-secret test configuration is installed.
         install_transition("upgrade", candidate)
         service("stop", "joblens-trigger.service", "joblens.service")
+        check_package_permissions("upgrade")
         shutil.copy2(MANUAL_CONFIG, CONFIG)
         os.chmod(CONFIG, 0o600)
         ready_service()
@@ -463,6 +475,10 @@ def upgrade_flow(old_package, old_digest, candidate, candidate_digest):
         candidate_db = offline(DB)
         if not same_rows(before, legacy):
             raise ValueError("legacy logical rows changed during quarantine")
+        legacy_ids = set(before["ids"]["j:"]) | set(before["ids"]["h:"])
+        candidate_ids = set(candidate_db["ids"]["j:"]) | set(candidate_db["ids"]["h:"])
+        if legacy_ids & candidate_ids:
+            raise ValueError("legacy IDs unexpectedly present in candidate j:/h: rows")
         print(f"candidate_old_rows_absent=true legacy_active_id={active_id} legacy_history_id={history_id} "
               f"candidate_id={new_id}", flush=True)
         if not candidate_db["counter"] or candidate_db["counter"] <= new_id:
