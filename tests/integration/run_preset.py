@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -536,6 +537,23 @@ def find_presets(name: str | None = None, pattern: str | None = None) -> list[Pa
     return sorted(PRESETS_DIR.glob("*.yaml"))
 
 
+def selected_presets(pattern: str, gate: bool) -> list[Path]:
+    """Do not append gate-only upgrade flows to an ordinary install glob."""
+    matches = find_presets(pattern=pattern)
+    if gate:
+        return matches
+    selected = []
+    for path in matches:
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            config = data.get("joblens", {}) if isinstance(data, dict) else {}
+            if not isinstance(config, dict) or config.get("mode", "install") != "upgrade":
+                selected.append(path)
+        except (OSError, yaml.YAMLError) as exc:
+            raise ValueError("cannot select matched preset") from exc
+    return selected
+
+
 def list_presets():
     """列出所有可用预设文件路径。"""
     presets = find_presets()
@@ -658,6 +676,10 @@ def validate_preset(yaml_path: Path) -> bool:
                 errors.append(f"joblens.{cfg_key}: missing required field")
             elif not isinstance(jl[cfg_key], str) or not jl[cfg_key].strip():
                 errors.append(f"joblens.{cfg_key}: must be a non-empty string file path")
+        try:
+            validate_upgrade_config(jl)
+        except ValueError as exc:
+            errors.append(f"joblens: {exc}")
 
     # ── 6. tests.pytest_files ──
     if "tests" not in data:
@@ -1327,6 +1349,66 @@ def _run_demo_preflight(owned: _PreflightSubmissions) -> bool:
 # RPM 文件解析
 # ══════════════════════════════════════════════════════════════════════════
 
+def validate_upgrade_config(config: dict[str, Any]) -> str:
+    """Reject mutable, unapproved or malformed historical inputs."""
+    mode = config.get("mode", "install")
+    if mode not in ("install", "upgrade"):
+        raise ValueError("mode must be install or upgrade")
+    fields = ("baseline_tag", "baseline_rpm", "baseline_sha256")
+    if mode == "install":
+        if any(field in config for field in fields):
+            raise ValueError("baseline fields require upgrade mode")
+        return mode
+    tag = config.get("baseline_tag")
+    match = re.fullmatch(r"ver-([0-9]+\.[0-9]+\.[0-9]+)", tag) if isinstance(tag, str) else None
+    if not match:
+        raise ValueError("baseline tag must be ver-X.Y.Z")
+    name = f"joblens-{match.group(1)}-el9.x86_64.rpm"
+    digest = config.get("baseline_sha256")
+    if config.get("baseline_rpm") != name or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("baseline asset must match tag and use a 64-digit lowercase SHA256")
+    return mode
+
+
+def prepare_baseline(config: dict[str, Any]) -> Path:
+    """Verify the local fixed asset, downloading only when no cached file exists."""
+    if validate_upgrade_config(config) != "upgrade":
+        raise ValueError("not an upgrade preset")
+    name, expected = config["baseline_rpm"], config["baseline_sha256"]
+    directory = SCRIPT_DIR / "rpms" / "baseline"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / name
+    if target.is_symlink():
+        raise ValueError("baseline RPM cannot be a symlink")
+    if not target.exists():
+        url = ("https://github.com/joblens-org/JobLens/releases/download/"
+               f"{config['baseline_tag']}/{name}")
+        fd, temp_name = tempfile.mkstemp(prefix=".baseline-", dir=directory)
+        temporary = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as output, urllib.request.urlopen(url, timeout=120) as response:
+                shutil.copyfileobj(response, output)
+            if _file_sha256(temporary) != expected:
+                raise ValueError("downloaded baseline RPM SHA256 mismatch")
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                pass  # A concurrent writer must still pass the same verification below.
+        finally:
+            temporary.unlink(missing_ok=True)
+    if target.is_symlink() or not target.is_file() or _file_sha256(target) != expected:
+        raise ValueError("baseline RPM SHA256 mismatch")
+    return target
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def resolve_rpm_glob(pattern: str) -> Path:
     """解析 RPM glob pattern → 第一个匹配的绝对路径。"""
     matches = sorted(SCRIPT_DIR.glob(pattern))
@@ -1343,11 +1425,7 @@ def gate_candidate_rpm(pattern: str, expected_sha256: str) -> Path:
     if (len(candidates) != 1 or len(selected) != 1 or selected[0] != candidates[0] or
             candidates[0].is_symlink() or not candidates[0].is_file()):
         raise ValueError("gate requires exactly one candidate RPM directly in rpms/")
-    digest = hashlib.sha256()
-    with candidates[0].open("rb") as package:
-        for chunk in iter(lambda: package.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != expected_sha256:
+    if _file_sha256(candidates[0]) != expected_sha256:
         raise ValueError("candidate RPM SHA256 mismatch")
     return candidates[0].resolve()
 
@@ -1365,6 +1443,76 @@ def guest_installed_identity(rpm_name: str) -> tuple[str, str]:
             not re.fullmatch(r"[A-Za-z0-9_.+~-]+", lines[2])):
         raise ValueError("cannot verify guest RPM NEVRA and kernel")
     return lines[1], lines[2]
+
+
+def guest_upgrade_identity(rpm_name: str) -> tuple[str, str]:
+    """Verify candidate on controller and report the actual upgrade worker kernel."""
+    package = shlex.quote(f"/vagrant/rpms/{rpm_name}")
+    fmt = shlex.quote("%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n")
+    result = subprocess.run(["vagrant", "ssh", "controller", "-c",
+                             f"rpm -qp --qf {fmt} {package} && rpm -q --qf {fmt} joblens && uname -r"],
+                            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=20, check=False)
+    lines = result.stdout.splitlines()
+    if (result.returncode or len(lines) != 3 or lines[0] != lines[1] or
+            not re.fullmatch(r"joblens-[A-Za-z0-9_.:+~-]+", lines[1]) or
+            not re.fullmatch(r"[A-Za-z0-9_.+~-]+", lines[2])):
+        raise ValueError("cannot verify independent candidate RPM NEVRA and kernel")
+    worker = subprocess.run(["vagrant", "ssh", "worker", "-c", "uname -r"],
+                            cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=20, check=False)
+    worker_lines = worker.stdout.splitlines()
+    if (worker.returncode or len(worker_lines) != 1 or
+            not re.fullmatch(r"[A-Za-z0-9_.+~-]+", worker_lines[0])):
+        raise ValueError("cannot verify upgrade worker kernel")
+    return lines[1], worker_lines[0]
+
+
+def verify_upgrade_candidate(rpm: Path) -> None:
+    """Run the existing package check and compare the complete BPF object set."""
+    root = SCRIPT_DIR.parents[1]
+    subprocess.run(["bash", str(root / "scripts/verify-unified-rpm.sh"), str(rpm)], check=True)
+    # CMake NAME_WE removes the longest extension starting at the first dot.
+    expected = [p.name.split(".", 1)[0] + ".bpf.o" for p in (root / "src/ebpf").glob("*.bpf.c")]
+    listing = subprocess.run(["rpm", "-qpl", str(rpm)], capture_output=True, text=True, check=True)
+    actual = [Path(line).name for line in listing.stdout.splitlines() if "/bpf_obj/" in line and line.endswith(".bpf.o")]
+    if (not expected or len(set(expected)) != len(expected) or len(set(actual)) != len(actual) or
+            set(actual) != set(expected)):
+        raise ValueError("candidate BPF object set does not match source")
+
+
+def provision_upgrade_guests(state: dict[str, Any], rpm: Path) -> None:
+    """Only validate the guest's synchronized candidates; the test owns installs."""
+    script = "/vagrant/upgrade_guest.py"
+    baseline = state["baseline_config"]
+    commands = [
+        ("controller", "verify-package", f"/vagrant/rpms/{rpm.name}", state["rpm_sha256"]),
+        ("worker", "verify-package", f"/vagrant/rpms/baseline/{baseline['baseline_rpm']}", baseline["baseline_sha256"]),
+        ("worker", "verify-package", f"/vagrant/rpms/{rpm.name}", state["rpm_sha256"]),
+    ]
+    for node, action, package, digest in commands:
+        result = subprocess.run(["vagrant", "ssh", node, "-c", "sudo python3 " +
+                                 " ".join(map(shlex.quote, (script, action, package, digest)))],
+                                cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=900)
+        if result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, f"{node} {action}")
+        print(f"  {node} {action}: complete", flush=True)
+    state["redaction_env"] = dict(os.environ)
+
+
+def refresh_upgrade_redaction(environment: dict[str, str]) -> dict[str, str]:
+    """Acquire only this run's guest tokens before publishing any guest output."""
+    child = environment.copy()
+    for node in ("controller", "worker"):
+        # Emit every assignment value, not only valid-looking lines: otherwise
+        # one valid line can hide an additional malformed token assignment.
+        command = ("set +x; if sudo test -f /etc/JobLens/secrets.env; then "
+                   "sudo sed -n 's/^JOBLENS_TRIGGER_TOKEN=//p' /etc/JobLens/secrets.env; fi")
+        result = subprocess.run(["vagrant", "ssh", node, "-c", command], cwd=SCRIPT_DIR,
+                                capture_output=True, text=True, timeout=15, check=False)
+        match = re.fullmatch(r"([0-9a-fA-F]{48}|[0-9a-fA-F]{64})(?:\n)?", result.stdout)
+        if result.returncode or match is None:
+            raise ValueError("cannot safely acquire guest credential for redaction")
+        child[f"JOBLENS_GUEST_SECRET_{node.upper()}"] = match.group(1)
+    return child
 
 
 def pytest_child_environment() -> dict[str, str]:
@@ -1599,9 +1747,10 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
         fatal(f"Core 配置文件不存在 — {core_cfg}")
     if not trigger_cfg.is_file():
         fatal(f"Trigger 配置文件不存在 — {trigger_cfg}")
-    subprocess.run(["cp", str(core_cfg), str(RUNTIME_DIR / "joblens_core.yaml")], check=True)
-    subprocess.run(["cp", str(trigger_cfg), str(RUNTIME_DIR / "joblens_trigger.yaml")], check=True)
-    print("✓ 配置文件就绪: .runtime/joblens_core.yaml, .runtime/joblens_trigger.yaml")
+    if state.get("mode") != "upgrade":
+        subprocess.run(["cp", str(core_cfg), str(RUNTIME_DIR / "joblens_core.yaml")], check=True)
+        subprocess.run(["cp", str(trigger_cfg), str(RUNTIME_DIR / "joblens_trigger.yaml")], check=True)
+        print("✓ 配置文件就绪: .runtime/joblens_core.yaml, .runtime/joblens_trigger.yaml")
 
     # Phase 5e 在 vagrant up (Phase 4) 之后才创建配置文件,
     # vagrant-libvirt 默认使用 rsync synced_folder, 仅在 vagrant up 时同步一次。
@@ -1614,19 +1763,24 @@ def _run_preset_body(preset_name: str, skip_vagrant_up: bool,
 
     # ── 5f: JobLens 部署 ──
     print("--- 5f: JobLens 部署 ---")
-    try:
-        gate_args = f" --expected-sha256={state['rpm_sha256']}" if state["gate"] else ""
-        _deploy_with_guest_redaction(
-                     f"sudo bash /vagrant/provisioning/joblens/deploy.sh"
-                     f" --rpm-path=/vagrant/rpms/{unified_rpm.name}"
-                     f" --core-config=/vagrant/.runtime/joblens_core.yaml"
-                     f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml{gate_args}", state)
-    except subprocess.CalledProcessError:
-        fatal("joblens/deploy.sh 失败")
+    if state.get("mode") == "upgrade":
+        state["redaction_env"] = dict(os.environ)
+        provision_upgrade_guests(state, unified_rpm)
+    else:
+        try:
+            gate_args = f" --expected-sha256={state['rpm_sha256']}" if state["gate"] else ""
+            _deploy_with_guest_redaction(
+                         f"sudo bash /vagrant/provisioning/joblens/deploy.sh"
+                         f" --rpm-path=/vagrant/rpms/{unified_rpm.name}"
+                         f" --core-config=/vagrant/.runtime/joblens_core.yaml"
+                         f" --trigger-config=/vagrant/.runtime/joblens_trigger.yaml{gate_args}", state)
+        except subprocess.CalledProcessError:
+            fatal("joblens/deploy.sh 失败")
     print("✓ JobLens 部署完成")
     if state["gate"]:
-        state["installed_nevra"], state["worker_kernel"] = guest_installed_identity(unified_rpm.name)
-        print(f"  guest RPM: {state['installed_nevra']}; kernel: {state['worker_kernel']}", flush=True)
+        if state.get("mode") != "upgrade":
+            state["installed_nevra"], state["worker_kernel"] = guest_installed_identity(unified_rpm.name)
+            print(f"  guest RPM: {state['installed_nevra']}; kernel: {state['worker_kernel']}", flush=True)
     _validate_guest_publication_paths(report_path, state, state["redaction_env"])
     _tick("Phase 5 Provisioning 编排")
 
@@ -1747,6 +1901,14 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
         cleanup_marker = Path(run_dir) / "owned-jobs-clean"
         child_env["JOBLENS_TEST_CLEANUP_STATUS"] = str(cleanup_marker)
         child_env["JOBLENS_TEST_SSH_CONFIG"] = str(ssh_path)
+        if state.get("mode") == "upgrade":
+            child_env["JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR"] = str(Path(run_dir) / "guest-logs")
+            child_env["JOBLENS_UPGRADE_BASELINE"] = state["baseline_config"]["baseline_rpm"]
+            child_env["JOBLENS_UPGRADE_BASELINE_TAG"] = state["baseline_config"]["baseline_tag"]
+            child_env["JOBLENS_UPGRADE_BASELINE_SHA256"] = state["baseline_config"]["baseline_sha256"]
+            child_env["JOBLENS_UPGRADE_CANDIDATE"] = gate_candidate_rpm(
+                os.environ["UNIFIED_RPM_PATTERN"], state["rpm_sha256"]).name
+            child_env["JOBLENS_UPGRADE_CANDIDATE_SHA256"] = state["rpm_sha256"]
         # Ignore external pytest configuration capable of deselecting or changing tests.
         child_env.pop("PYTEST_ADDOPTS", None)
         child_env.pop("PYTEST_PLUGINS", None)
@@ -1759,6 +1921,8 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
         print("  pytest: running required selection", flush=True)
         state["step"] = "pytest"
         log_root = RUNTIME_DIR / "joblens-output-logs"
+        if state.get("mode") == "upgrade":
+            log_root = Path(child_env["JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR"])
         before = _log_snapshot(log_root)
         try:
             with raw_log.open("w", encoding="utf-8") as log:
@@ -1770,13 +1934,26 @@ def _run_gate_pytest(state: dict[str, Any], report_path: Path | None) -> None:
             case_outcomes(junit, state["required_cases"])
         finally:
             try:
-                _publish_gate_output(raw_log, junit, report_path, child_env)
-                _copy_changed_logs(log_root, state["log_destination"], before, child_env)
+                if state.get("mode") == "upgrade":
+                    child_env = refresh_upgrade_redaction(child_env)
+                    state["redaction_env"] = child_env.copy()
+                    _validate_guest_publication_paths(report_path, state, child_env)
+                if state.get("mode") == "upgrade":
+                    fixed_digests = {state["rpm_sha256"], state["baseline_config"]["baseline_sha256"]}
+                    _publish_upgrade_output(raw_log, junit, report_path, child_env, fixed_digests)
+                    _copy_changed_logs(log_root, state["log_destination"], before, child_env,
+                                       upgrade_digests=fixed_digests)
+                else:
+                    _publish_gate_output(raw_log, junit, report_path, child_env)
+                    _copy_changed_logs(log_root, state["log_destination"], before, child_env)
                 state["case_outcomes"] = observed_case_outcomes(report_path / "junit.xml", state["required_cases"])
             finally:
                 if not _owned_jobs_cleanup_confirmed(cleanup_marker):
                     state["cleanup_failed"] = True
                     raise OwnedJobsCleanupUncertain("pytest job cleanup unconfirmed")
+        if state.get("mode") == "upgrade":
+            state["installed_nevra"], state["worker_kernel"] = guest_upgrade_identity(
+                child_env["JOBLENS_UPGRADE_CANDIDATE"])
         state["case_outcomes"] = case_outcomes(report_path / "junit.xml", state["required_cases"])
         state["evidence_verified"] = True
 
@@ -1810,8 +1987,40 @@ class PresetCancelled(SystemExit):
     """A signal cancellation, distinct from an ordinary preset failure."""
 
 
+def _publish_upgrade_output(raw_log: Path, raw_junit: Path, report_path: Path,
+                            environment: dict[str, str], fixed_digests: set[str]) -> None:
+    """Publish sanitized upgrade pytest output and a structurally stripped JUnit."""
+    if raw_log.exists():
+        trusted = _upgrade_trusted_digests(environment, fixed_digests)
+        text = _upgrade_redaction_text(raw_log.read_text(encoding="utf-8", errors="replace"),
+                                       environment, trusted)
+        # The fixed values come from host preflight, not guest log fields.
+        if trusted:
+            text += "\nverified_input_sha256=" + ",".join(sorted(trusted)) + "\n"
+        (report_path / "pytest.log").write_text(text, encoding="utf-8")
+    # JUnit is structurally stripped by the common publisher; use a nonexistent
+    # log path so it cannot overwrite the upgrade-sanitized pytest output.
+    _publish_gate_output(raw_junit.parent / ".no-raw-upgrade-log", raw_junit, report_path, environment,
+                         upgrade_digests=fixed_digests)
+
+
+def _upgrade_trusted_digests(environment: dict[str, str], fixed_digests: set[str]) -> set[str]:
+    secrets = {value.lower() for key, value in environment.items() if value and
+               re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)}
+    return {digest.lower() for digest in fixed_digests if re.fullmatch(r"[0-9a-f]{64}", digest)
+            and not any(secret in digest.lower() for secret in secrets)}
+
+
+def _upgrade_redaction_text(text: str, environment: dict[str, str], fixed_digests: set[str]) -> str:
+    """Scrub credential-shaped runs, permitting only host-verified package digests."""
+    text = _redacted(text, environment)
+    trusted = _upgrade_trusted_digests(environment, fixed_digests)
+    return re.sub(r"(?i)[0-9a-f]{48,}", lambda m: m.group(0) if len(m.group(0)) == 64 and
+                  m.group(0).lower() in trusted else "[REDACTED]", text)
+
+
 def _publish_gate_output(raw_log: Path, raw_junit: Path, report_path: Path,
-                         environment: dict[str, str]) -> None:
+                         environment: dict[str, str], *, upgrade_digests: set[str] | None = None) -> None:
     """Publish sanitized test output; remove arbitrary XML diagnostic payloads."""
     secrets = sorted({value for key, value in environment.items()
                       if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)},
@@ -1833,8 +2042,11 @@ def _publish_gate_output(raw_log: Path, raw_junit: Path, report_path: Path,
                     if name not in {"classname", "name", "tests", "errors", "failures", "skipped"}:
                         del element.attrib[name]
                 for name, value in element.attrib.items():
-                    for secret in secrets:
-                        value = value.replace(secret, "[REDACTED]")
+                    if upgrade_digests is not None:
+                        value = _upgrade_redaction_text(value, environment, upgrade_digests)
+                    else:
+                        for secret in secrets:
+                            value = value.replace(secret, "[REDACTED]")
                     element.attrib[name] = value
                 element.text = None
                 element.tail = None
@@ -1850,7 +2062,7 @@ def _log_snapshot(root: Path) -> dict[Path, tuple[int, int]]:
 
 
 def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[int, int]],
-                       environment: dict[str, str]) -> None:
+                       environment: dict[str, str], *, upgrade_digests: set[str] | None = None) -> None:
     secrets = [value for key, value in environment.items()
                if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
     fragments = set(secrets)
@@ -1863,7 +2075,8 @@ def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[i
         if not source.resolve().is_relative_to(root.resolve()):
             continue
         relative_text = str(relative)
-        sensitive_path = any(fragment in relative_text for fragment in fragments)
+        sensitive_path = (any(fragment in relative_text for fragment in fragments) or
+                          upgrade_digests is not None and bool(re.search(r"(?i)[0-9a-f]{48,}", relative_text)))
         target = destination
         for part in relative.parts:
             # Use distinct safe names for credentials and GitHub-incompatible
@@ -1885,8 +2098,11 @@ def _copy_changed_logs(root: Path, destination: Path, before: dict[Path, tuple[i
             raise ValueError("export path collision")
         target.parent.mkdir(parents=True, exist_ok=True)
         text = source.read_text(encoding="utf-8", errors="replace")
-        for secret in secrets:
-            text = text.replace(secret, "[REDACTED]")
+        if upgrade_digests is not None:
+            text = _upgrade_redaction_text(text, environment, upgrade_digests)
+        else:
+            for secret in secrets:
+                text = text.replace(secret, "[REDACTED]")
         target.write_text(text, encoding="utf-8")
 
 
@@ -1978,7 +2194,7 @@ def retry_private_cleanup(state_path: Path) -> None:
 def verify_selected_reports(selector: str, report_root: Path, gate: bool) -> None:
     """Check exactly the runner-selected presets, without a second glob implementation."""
     from gate_evidence import require_executed_case
-    matches = find_presets(pattern=selector) if any(char in selector for char in "*?[") else find_presets(name=selector)
+    matches = selected_presets(selector, gate) if any(char in selector for char in "*?[") else find_presets(name=selector)
     if not matches:
         fatal("no selected preset reports")
     for preset in matches:
@@ -2086,6 +2302,21 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
             for filename in ("junit.xml", "pytest.log", "verdict.json", "diagnostics.log"):
                 (report_path / filename).unlink(missing_ok=True)
             state["log_destination"] = _new_log_destination(report_path)
+        presets = find_presets(name=preset_name)
+        if not presets:
+            raise ValueError("preset not found")
+        if gate or presets[0].is_file():
+            with presets[0].open(encoding="utf-8") as source:
+                data = yaml.safe_load(source)
+        else:
+            data = {}  # Validation in the ordinary path remains authoritative.
+        if not isinstance(data, dict):
+            raise ValueError("preset must be a mapping")
+        joblens = data.get("joblens", {})
+        mode = validate_upgrade_config(joblens)
+        state["mode"] = mode
+        if mode == "upgrade" and not gate:
+            raise ValueError("upgrade requires --gate and disposable VMs")
         if gate:
             (report_path / "pytest.log").write_text("pytest not started\n", encoding="utf-8")
             for env_name, field, length in (("JOBLENS_GATE_CANDIDATE_SHA", "candidate_sha", 40),
@@ -2099,11 +2330,6 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                 raise ValueError("DRY_RUN cannot produce gate evidence")
             if skip_vagrant_up or skip_vagrant_destroy or os.environ.get("KEEP_VMS", "0") == "1":
                 raise ValueError("gate requires isolated, disposable VMs")
-            presets = find_presets(name=preset_name)
-            if not presets:
-                raise ValueError("preset not found")
-            with presets[0].open(encoding="utf-8") as source:
-                data = yaml.safe_load(source)
             required = data.get("tests", {}).get("required_cases")
             validate_required_cases(required)
             state["required_cases"] = required
@@ -2115,7 +2341,11 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                 path = SCRIPT_DIR / node.split("::", 1)[0]
                 if not path.is_file() or not path.resolve().is_relative_to((SCRIPT_DIR / "test_cases").resolve()):
                     raise ValueError(f"required test file missing or outside test_cases: {node}")
-            gate_candidate_rpm(data.get("joblens", {}).get("rpm_path", ""), state["rpm_sha256"])
+            candidate = gate_candidate_rpm(data.get("joblens", {}).get("rpm_path", ""), state["rpm_sha256"])
+            if mode == "upgrade":
+                state["baseline_config"] = joblens
+                state["baseline_rpm"] = prepare_baseline(joblens)
+                verify_upgrade_candidate(candidate)
         managed_disposable = (bool(os.environ.get("JOBLENS_GATE_CLEANUP_HANDOFF")) and
                               not skip_vagrant_up and not skip_vagrant_destroy and
                               os.environ.get("KEEP_VMS", "0") != "1")
@@ -2155,13 +2385,19 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                     error, state["stage"], state["reason"] = exc, "evidence", "log collection failed"
         if error is not None and state["vm_possible"] and report_path is not None:
             try:
-                if state.get("redaction_env") is None:
+                if state.get("redaction_env") is None or state.get("mode") == "upgrade":
                     (report_path / "diagnostics.log").write_text(
                         "Guest diagnostics withheld: guest credential unavailable.\n", encoding="utf-8")
                 else:
                     _record_failure_diagnostics(report_path, state.get("redaction_env"))
             except BaseException as exc:
                 print(f"⚠ diagnostics failed: {type(exc).__name__}", file=sys.stderr)
+        if error is not None and state.get("mode") == "upgrade" and state["vm_possible"]:
+            try:
+                candidate = gate_candidate_rpm(os.environ["UNIFIED_RPM_PATTERN"], state["rpm_sha256"])
+                state["installed_nevra"], state["worker_kernel"] = guest_upgrade_identity(candidate.name)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                pass  # The candidate may not have installed; never alter the failed verdict.
         if startup_uncertain:
             destroy_failed = True
             print("⚠ startup group cleanup uncertain; VM state retained, automatic destroy deferred", file=sys.stderr)
@@ -2283,7 +2519,7 @@ def main():
                    if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]
         if args.report_dir is not None and any(secret in args.match for secret in secrets):
             fatal("unsafe report path")
-        matches = find_presets(pattern=args.match)
+        matches = selected_presets(args.match, args.gate)
         if not matches:
             sys.exit(1)
         root = args.report_dir.resolve() if args.report_dir is not None else None

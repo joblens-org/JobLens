@@ -26,7 +26,7 @@ if [ -n "${JOBLENS_TEST_SANITIZER:-}" ]; then
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
+${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_defines $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
     "$root/tests/integration/timer_scheduler_test.cpp" \
     "$root/src/common/timer_scheduler.cpp" "$root/src/common/task_executor.cpp" \
     -lspdlog -lfmt -o "$work/timer_test"

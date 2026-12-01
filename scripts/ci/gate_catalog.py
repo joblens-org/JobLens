@@ -99,7 +99,7 @@ def load_catalog(path: Path, root: Path) -> dict:
         if not isinstance(check, dict):
             raise ValueError("check must be a mapping")
         required = {"id", "kind", "layer", "target", "when"}
-        if not required <= check.keys() or check.keys() - required - {"suite", "needs_build", "capability"}:
+        if not required <= check.keys() or check.keys() - required - {"suite", "needs_build", "capability", "required_test_mode"}:
             raise ValueError("invalid check fields")
         identifier, kind = check["id"], check["kind"]
         if not isinstance(identifier, str) or not ID.fullmatch(identifier) or identifier == "rpm.el9" or identifier in seen:
@@ -122,7 +122,10 @@ def load_catalog(path: Path, root: Path) -> dict:
         if kind == "kernel_runner":
             if check.get("capability") not in ("bpf", "user_netns") or type(check.get("needs_build", True)) is not bool:
                 raise ValueError("invalid kernel capability or needs_build")
-        elif "capability" in check or "needs_build" in check:
+            if "required_test_mode" in check and (check["required_test_mode"] != "namespace-race" or
+                                                   check["capability"] != "user_netns"):
+                raise ValueError("invalid required kernel test mode")
+        elif "capability" in check or "needs_build" in check or "required_test_mode" in check:
             raise ValueError("kernel-only fields")
         _target(root, check["target"], kind)
     return data

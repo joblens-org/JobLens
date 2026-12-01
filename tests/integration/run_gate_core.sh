@@ -110,6 +110,8 @@ def test_results(path):
             token = event["token"]
             if event.get("event") == "start" and token not in started:
                 started[token] = event
+            elif event.get("event") == "resolved" and token in started and token not in finished:
+                started[token] = {**started[token], "binary": event.get("binary")}
             elif event.get("event") == "finish" and token in started and token not in finished:
                 finished[token] = event
             else:

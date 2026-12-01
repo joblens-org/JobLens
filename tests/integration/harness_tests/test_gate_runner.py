@@ -22,6 +22,10 @@ CASE = "test_cases/test_sample.py::test_work[condor]"
 @pytest.fixture
 def gate_setup(tmp_path, monkeypatch):
     import shutil
+    # Ordinary fixture children run locally even when pytest itself runs in CI.
+    # Hosted-contract tests explicitly opt in with monkeypatch.setenv.
+    for key in ("CI", "GITHUB_ACTIONS"):
+        monkeypatch.delenv(key, raising=False)
     created_states = []
     original_mkdtemp = run_preset.tempfile.mkdtemp
     def make_temp(suffix=None, prefix=None, dir=None):
@@ -114,6 +118,12 @@ def gate_setup(tmp_path, monkeypatch):
 
 def verdict(reports):
     return json.loads((reports / "fixture/verdict.json").read_text())
+
+
+@pytest.mark.parametrize("name", ["CI", "GITHUB_ACTIONS"])
+def test_gate_setup_does_not_inherit_external_hosted_environment(gate_setup, name):
+    """A local fixture must not select hosted-report behavior via its parent."""
+    assert name not in os.environ
 
 
 def test_real_pytest_gate_passes_parameter_case_with_no_preset_options(gate_setup):
