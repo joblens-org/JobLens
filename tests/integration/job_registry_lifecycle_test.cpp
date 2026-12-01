@@ -27,6 +27,7 @@
 #include "core/scheduler_adapter.hpp"
 #include "job_watcher/condor_adapter.hpp"
 #include "job_watcher/condor_job_watcher.hpp"
+#include "job_watcher/slurm_adapter.hpp"
 #include "job_fixture.h"
 #include "collection_runtime_fixture.hpp"
 #include "job_fixture.h"
@@ -369,6 +370,68 @@ void explicit_job_id_is_never_reissued(const std::string& base)
     check(registry.deinit(), "explicit id: the registry must shut down cleanly");
     pass_case("EXPLICIT-ID",
               "an explicit JobID keeps its row and is never reissued by the allocator");
+}
+
+// Two schedulers allocate their native job numbers independently, so a Condor
+// cluster 2 and a Slurm job 2 are different jobs. The legacy v1 trigger passes
+// the native number as the internal JobID; the internal id is a primary key, so
+// that collision used to answer duplicate_job_id / HTTP 500. A fresh internal
+// id is the only answer that keeps both scheduler jobs addressable.
+void explicit_job_id_collision_across_schedulers_allocates(const std::string& base)
+{
+    JobRegistryOptions options;
+    options.db_path = fresh_dir(base, "cross-scheduler-id-collision");
+    options.test_static_registry = true;
+    options.enable_pid_tracker = false;
+    options.register_rpc = false;
+    JobRegistry registry(options);
+    registry.setCollectorValidator(nullptr);
+
+    Job condor = make_common_job();
+    condor.subtype = JobSubType::Condor;
+    condor.subtype_name = "condor";
+    condor.JobNativeID = "2.0";
+    condor.JobID = 2;
+    CondorJobAttr condor_attr;
+    condor_attr.cluster_id = 2;
+    condor_attr.proc_id = 0;
+    condor_attr.collector_host = "collector.example";
+    condor_attr.scheduler_name = "schedd.example";
+    condor.sub_attr = condor_attr;
+    check(registry.addJob(condor), "the first scheduler's explicit JobID 2 must be accepted");
+
+    Job slurm = make_common_job();
+    slurm.subtype = JobSubType::Slurm;
+    slurm.subtype_name = "slurm";
+    slurm.JobNativeID = "2";
+    slurm.JobID = 2;  // the same native number, a different scheduler namespace
+    SlurmJobAttr slurm_attr;
+    slurm_attr.job_id = 2;
+    slurm_attr.step_id = 1;
+    slurm_attr.clusterName = "slurm-cluster";
+    slurm.sub_attr = slurm_attr;
+    check(registry.addJob(slurm), "a second scheduler job with the same native number must be accepted");
+
+    const auto records = registry.jobRecords();
+    check(records.size() == 2, "both scheduler jobs must coexist, got " +
+                                   std::to_string(records.size()));
+    uint64_t slurm_id = 0;
+    for (const auto& record : records) {
+        if (record.job.subtype != JobSubType::Slurm) continue;
+        slurm_id = record.job.JobID;
+        const auto& attr = std::get<SlurmJobAttr>(record.job.sub_attr);
+        check(attr.job_id == 2, "the Slurm row must keep its native job number");
+        check(attr.step_id == 1, "the Slurm row must keep its step identity");
+    }
+    check(slurm_id != 0, "the Slurm job must have been registered");
+    check(slurm_id != 2, "the colliding explicit id must not overwrite the other scheduler row");
+    const auto condor_record = registry.jobRecord(2);
+    check(condor_record && condor_record->job.subtype == JobSubType::Condor,
+          "JobID 2 must still belong to the first scheduler job");
+
+    check(registry.deinit(), "cross-scheduler id collision: the registry must shut down cleanly");
+    pass_case("CROSS-SCHEDULER-ID",
+              "a native-number collision across schedulers allocates a fresh internal id");
 }
 
 void common_duplicate_put_reports_structured_conflict(const std::string& base)
@@ -1927,6 +1990,7 @@ int main(int argc, char** argv)
         manual_readd_preserves_creation_metadata(base + "/data");
         manual_condor_create_derives_execution_facts(base + "/data");
         explicit_job_id_is_never_reissued(base + "/data");
+        explicit_job_id_collision_across_schedulers_allocates(base + "/data");
         common_duplicate_put_reports_structured_conflict(base + "/data");
         run(base + "/data");
         return 0;
