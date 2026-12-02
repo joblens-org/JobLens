@@ -282,8 +282,13 @@ def gate_workloads(controller: RemoteClient, worker: RemoteClient):
     for path in list(utils.OWNED_WORKLOAD_PATHS):
         names = [path, path + ".tmp", path + ".finish", path + ".done", path + ".done.tmp", path[:-5] + ".io"]
         directory = shlex.quote(str(Path(path).parent))
-        utils.sudo_shell(worker, "rm -f " + " ".join(shlex.quote(name) for name in names) +
+        remove = "rm -f " + " ".join(shlex.quote(name) for name in names)
+        if path in utils.OWNED_FLAMEGRAPH_PATHS:
+            flamegraph_dir = shlex.quote(str(Path(path).with_suffix(".flamegraph")))
+            remove += f" && rm -rf -- {flamegraph_dir}"
+        utils.sudo_shell(worker, remove +
                          f" && (rmdir {directory} || test ! -e {directory})", hide=True, timeout=10)
+        utils.OWNED_FLAMEGRAPH_PATHS.discard(path)
         utils.OWNED_WORKLOAD_PATHS.remove(path)
 
 

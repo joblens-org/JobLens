@@ -555,6 +555,7 @@ def submit_slurm_job(
 OWNED_CONDOR_JOBS: set[str] = set()
 OWNED_SLURM_JOBS: set[str] = set()
 OWNED_WORKLOAD_PATHS: set[str] = set()
+OWNED_FLAMEGRAPH_PATHS: set[str] = set()
 OWNED_SUBMISSION_PATHS: set[str] = set()
 PENDING_SUBMISSIONS: set[tuple[str, str]] = set()
 
@@ -708,7 +709,9 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
                         workload_script: str = "/vagrant/test_jobs/collection_gate_workload.py",
                         slurm_oversubscribe: bool = False) -> GateWorkload:
     """Submit a uniquely named workload, then pair live worker PIDs to scheduler state."""
-    allowed = {"/vagrant/test_jobs/collection_gate_workload.py", "/vagrant/test_jobs/kernel_io_gate_workload.py"}
+    flamegraph_script = "/vagrant/test_jobs/job_flamegraph_gate_workload.py"
+    allowed = {"/vagrant/test_jobs/collection_gate_workload.py", "/vagrant/test_jobs/kernel_io_gate_workload.py",
+               flamegraph_script}
     if workload_script not in allowed:
         raise ValueError("unsupported gate workload script")
     if slurm_oversubscribe and scheduler != "slurm":
@@ -720,6 +723,8 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
     sudo_shell(worker, f"mkdir -p -m 0755 /var/lib/joblens-gate && "
                f"install -d -m 1777 {shlex.quote(directory)}", hide=True, timeout=10)
     OWNED_WORKLOAD_PATHS.add(evidence)
+    if workload_script == flamegraph_script:
+        OWNED_FLAMEGRAPH_PATHS.add(evidence)
     script = workload_script
     if scheduler == "condor":
         submit = (f"executable = /usr/bin/python3\narguments = {script} {evidence} {duration}\n"
@@ -910,6 +915,23 @@ def wait_gate_attached(api: JobLensAPI, job_id: int) -> Dict[str, Any]:
 def sample_offset(worker: RemoteClient) -> int:
     result = worker.sudo(f"stat -c %s {shlex.quote(JOBLENS_OUTPUT_LOG)}", hide=True, timeout=10)
     return int(result.stdout.strip())
+
+
+def read_filewriter_increment(worker: RemoteClient, offset: int) -> tuple[int, list[str]]:
+    """Read only complete lines from mixed text/NDJSON without advancing past a partial record."""
+    program = (
+        "import json,sys; f=open(sys.argv[1], 'rb'); offset=int(sys.argv[2]); "
+        "size=f.seek(0,2); f.seek(max(0,offset-1)); before=f.read(1) if offset else b'\\n'; "
+        "data=f.read(max(0,size-offset)); "
+        "assert len(data)==size-offset, 'incomplete or truncated FileWriter output'; "
+        "complete=data[:data.rfind(b'\\n')+1]; "
+        "lines=complete.split(b'\\n')[int(before!=b'\\n'):-1]; "
+        "print(json.dumps([offset+len(complete), [line.decode('utf-8') for line in lines]]))"
+    )
+    result = worker.sudo(f"python3 -c {shlex.quote(program)} {shlex.quote(JOBLENS_OUTPUT_LOG)} {offset}",
+                         hide=True, timeout=10)
+    end, lines = json.loads(result.stdout)
+    return end, lines
 
 
 def wait_gate_samples(worker: RemoteClient, offset: int, job_id: int,

@@ -19,9 +19,24 @@ collectors_config:
   default_use_writers: [file_writer]
   collectors:
     - {name: new_io_usage, type: NewIOUsageCollector, config: new_io_usage_config}
+    - {name: oncpu_flamegraph, type: JobFlamegraphCollector, config: oncpu_flamegraph_config}
+    - {name: offcpu_flamegraph, type: JobFlamegraphCollector, config: offcpu_flamegraph_config}
 new_io_usage_config:
   freq: 1
   include_process_details: true
+  outputs: {text: [file_writer]}
+oncpu_flamegraph_config:
+  mode: oncpu
+  freq: 1
+  sample_hz: 49
+  outputs: {text: [file_writer]}
+offcpu_flamegraph_config:
+  mode: offcpu
+  freq: 1
+  min_block_us: 1000
+  max_offcpu_per_cpu: 200
+  # Test-only: fill the payload map with a small, fixed set of FIFO sleepers.
+  pending_limit: 8
   outputs: {text: [file_writer]}
 writers_config:
   enable_writer_perf: false

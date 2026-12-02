@@ -177,11 +177,12 @@ foreach(bpf_c ${BPF_C_LIST})
     get_filename_component(name ${bpf_c} NAME_WE)
     set(bpf_o "${BPF_OBJECT_DIR}/${name}.bpf.o")
     add_custom_command(OUTPUT ${bpf_o}
-        COMMAND ${CLANG} -g -O2 -target bpf
+        COMMAND ${CLANG} -g -O2 -target bpf -MMD -MF ${bpf_o}.d
                 -I${CMAKE_BINARY_DIR}/include
                 -I${CMAKE_SOURCE_DIR}/include
                 -c ${bpf_c} -o ${bpf_o}
         DEPENDS ${bpf_c} ${VMLINUX_H_OUT}
+        DEPFILE ${bpf_o}.d
         COMMENT "[eBPF] Building ${bpf_o}")
     list(APPEND BPF_O_LIST ${bpf_o})
 endforeach()
