@@ -17,6 +17,7 @@ MODES = {ON: ('oncpu', 'samples'), OFF: ('offcpu', 'nanoseconds')}
 BUILD_ID = r'[0-9a-f]{40}'
 USER_FRAME = re.compile(fr'u:({BUILD_ID})\+0x[0-9a-f]+')
 PRESSURE_THREADS = 16  # The preset sets pending_limit to 8.
+PROBE_BUILD = '/vagrant/test_jobs/job_flamegraph_gate_build.py'
 
 
 def _worker_json(worker, program, *args):
@@ -24,10 +25,26 @@ def _worker_json(worker, program, *args):
     return json.loads(worker.sudo(command, hide=True, timeout=10).stdout)
 
 
+@pytest.fixture(scope='session')
+def flamegraph_elf(worker):
+    assert utils.PRESET_NAME == 'alm9-kernel-attribution'
+    packages = 'gcc binutils glibc-devel'  # Guest test tools, not RPM dependencies.
+    if not worker.run(f'rpm -q {packages}', hide=True, warn=True, timeout=10).ok:
+        worker.sudo(f'dnf -y install {packages}', hide=True, timeout=240)
+    artifact = json.loads(worker.sudo(f'python3 {PROBE_BUILD} build', hide=True, timeout=60).stdout)
+    try:
+        assert re.fullmatch(BUILD_ID, artifact['build_id'])
+        print(f'flamegraph shared guest ELF: {artifact}', flush=True)
+        yield artifact
+    finally:
+        cleanup = shlex.join(['python3', PROBE_BUILD, 'remove', str(artifact['device']), str(artifact['inode'])])
+        worker.sudo(cleanup, hide=True, timeout=10)
+
+
 class Probe:
     """Commands run inside one persistent ELF, not inside the SSH observer."""
 
-    def __init__(self, worker, workload, job):
+    def __init__(self, worker, workload, job, artifact):
         self.worker = worker
         self.workload = workload
         self.job = job
@@ -42,7 +59,10 @@ class Probe:
 import json, os, re, subprocess, sys
 from pathlib import Path
 p = Path('/proc') / sys.argv[1]
-assert os.readlink(p / 'exe') == str(Path(sys.argv[2]) / 'flamegraph-probe')
+artifact = json.loads(sys.argv[2])
+assert os.readlink(p / 'exe') == artifact['path']
+exe = (p / 'exe').stat()
+assert (exe.st_dev, exe.st_ino) == (artifact['device'], artifact['inode'])
 stat = (p / 'stat').read_text().rsplit(') ', 1)[1].split()
 assert int(stat[1]) == int(sys.argv[3]) and int(stat[19]) == int(sys.argv[4])
 libs = {line.split(maxsplit=5)[5] for line in (p / 'maps').read_text().splitlines()
@@ -55,8 +75,8 @@ def build_id(path):
     return value
 
 print(json.dumps([build_id(p / 'exe'), build_id(p / 'root' / libs.pop().lstrip('/'))]))
-''', self.pid, self.directory, workload.parent['pid'], workload.worker['start_ticks'])
-        assert self.exe_id != self.libc_id
+''', self.pid, json.dumps(artifact), workload.parent['pid'], workload.worker['start_ticks'])
+        assert self.exe_id == artifact['build_id'] and self.exe_id != self.libc_id
         print(f'flamegraph job={self.job_id} worker={workload.worker} ELF={self.exe_id} libc={self.libc_id}', flush=True)
 
     def marker(self, phase):
@@ -297,17 +317,12 @@ def _writer_health(worker):
 
 
 @pytest.mark.parametrize('scheduler', ['condor', 'slurm'])
-def test_job_cpu_flamegraphs(scheduler, gate_workloads, controller, worker, joblens_api):
-    # Only this hosted test needs compilation tools; the candidate RPM does not.
-    assert utils.PRESET_NAME == 'alm9-kernel-attribution'
-    packages = 'gcc binutils glibc-devel'
-    if not worker.run(f'rpm -q {packages}', hide=True, warn=True, timeout=10).ok:
-        worker.sudo(f'dnf -y install {packages}', hide=True, timeout=240)
+def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controller, worker, joblens_api):
     script = '/vagrant/test_jobs/job_flamegraph_gate_workload.py'
     workloads = [gate_workloads(scheduler, duration=600, workload_script=script,
                                 slurm_oversubscribe=scheduler == 'slurm') for _ in range(2)]
     api = joblens_api
-    a, b = [Probe(worker, workload, utils.wait_gate_job(api, workload)) for workload in workloads]
+    a, b = [Probe(worker, workload, utils.wait_gate_job(api, workload), flamegraph_elf) for workload in workloads]
     assert a.job_id != b.job_id and a.prefix != b.prefix
     assert len({p['pid'] for w in workloads for p in (w.parent, w.worker)}) == 4
     boot_id = worker.run('cat /proc/sys/kernel/random/boot_id', hide=True, timeout=10).stdout.strip()

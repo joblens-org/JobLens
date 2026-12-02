@@ -10,6 +10,9 @@ import sys
 import time
 
 
+PROBE = '/usr/local/libexec/joblens-flamegraph-gate-probe'
+
+
 def publish(path: Path, data: dict) -> None:
     temporary = path.with_suffix(path.suffix + '.tmp')
     temporary.write_text(json.dumps(data), encoding='utf-8')
@@ -21,21 +24,18 @@ def identity(pid: int) -> dict:
     return {'pid': pid, 'start_ticks': int(fields[19])}
 
 
-def main() -> None:
-    evidence = Path(sys.argv[1])
-    deadline = time.monotonic() + int(sys.argv[2])
+def run(evidence: Path, duration: int) -> None:
+    if os.geteuid() == 0:
+        raise PermissionError('the scheduler must launch the flamegraph probe as an unprivileged user')
+    deadline = time.monotonic() + duration
     directory = evidence.with_suffix('.flamegraph')
     directory.mkdir(mode=0o700)
-    binary = directory / 'flamegraph-probe'
-    source = Path(__file__).with_suffix('.c')
-    subprocess.run(['/usr/bin/gcc', '-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror',
-                    '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls', '-Wl,--build-id=sha1',
-                    '-pthread', str(source), '-o', str(binary)], check=True, timeout=30)
     request = directory / 'request.fifo'
     os.mkfifo(request, mode=0o600)
-    child = subprocess.Popen([str(binary)], cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             text=True)
+    child = subprocess.Popen([PROBE], cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
+        if not select.select([child.stdout], [], [], 5)[0] or child.stdout.readline() != 'ready\n':
+            raise RuntimeError(f'ELF startup handshake missing; returncode={child.poll()}')
         parent = identity(os.getpid())
         payload = {'parent': parent, 'worker': identity(child.pid),
                    'slurm_job': os.environ.get('SLURM_JOB_ID'), 'slurm_step': os.environ.get('SLURM_STEP_ID'),
@@ -78,6 +78,22 @@ def main() -> None:
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
+
+
+def main() -> None:
+    evidence = Path(sys.argv[1])
+    try:
+        run(evidence, int(sys.argv[2]))
+    except Exception as error:
+        if not evidence.exists():
+            detail = {'type': type(error).__name__, 'errno': getattr(error, 'errno', None),
+                      'message': str(error)[:1000]}
+            try:
+                publish(evidence.with_name(evidence.name + '.startup-error'), detail)
+            except OSError as note_error:
+                print(f'could not publish startup failure: {note_error}', file=sys.stderr, flush=True)
+            print(f'flamegraph startup failure: {detail}', file=sys.stderr, flush=True)
+        raise
 
 
 if __name__ == '__main__':

@@ -416,7 +416,8 @@ def test_writer_status_uses_real_core_socket_protocol(utils, tmp_path):
     assert received == [{"method": "WriterManager/output_status", "params": {}}]
 
 
-def test_condor_missing_identity_reports_history_after_job_left_queue(utils, monkeypatch):
+@pytest.mark.parametrize('queue_output', ['', ' \n', '[]'])
+def test_condor_missing_identity_reports_history_after_job_left_queue(utils, monkeypatch, queue_output):
     from types import SimpleNamespace
     class Controller:
         def run(self, command, **kwargs):
@@ -425,7 +426,7 @@ def test_condor_missing_identity_reports_history_after_job_left_queue(utils, mon
             if "condor_submit" in command:
                 return SimpleNamespace(stdout="42.0 - 42.0\n", ok=True)
             if "condor_q 42.0 -json" in command:
-                return SimpleNamespace(stdout="[]", ok=True)
+                return SimpleNamespace(stdout=queue_output, ok=True)
             if "condor_history 42.0" in command:
                 return SimpleNamespace(stdout=json.dumps([{"ClusterId": 42, "ProcId": 0, "JobStatus": 4,
                                                             "ExitCode": 17, "ExitBySignal": False}]), ok=True)
@@ -436,6 +437,46 @@ def test_condor_missing_identity_reports_history_after_job_left_queue(utils, mon
     monkeypatch.setattr(utils, "wait_phase", lambda phase, check, timeout: check())
     with pytest.raises(AssertionError, match="42.0.*17"):
         utils.start_gate_workload(Controller(), Worker(), "condor")
+
+
+@pytest.mark.parametrize('startup_note', [None, '{"type": "PermissionError", "errno": 13}'])
+def test_flamegraph_startup_failure_reports_only_owned_scheduler_tails(utils, monkeypatch, startup_note):
+    from types import SimpleNamespace
+
+    class Controller:
+        def run(self, command, **kwargs):
+            if command.startswith('cat >'):
+                return SimpleNamespace(stdout='', ok=True)
+            if 'condor_submit' in command:
+                return SimpleNamespace(stdout='42.0 - 42.0\n', ok=True)
+            if command == 'condor_q 42.0 -json':
+                assert startup_note is None
+                return SimpleNamespace(stdout='', ok=True)
+            if command == 'condor_history 42.0 -match 1 -json':
+                return SimpleNamespace(stdout='[{"ClusterId":42,"ProcId":0,"JobStatus":4,"ExitCode":17}]', ok=True)
+            raise AssertionError(command)
+
+    class Worker:
+        def sudo(self, command, **kwargs):
+            return SimpleNamespace(stdout='', ok=False)
+
+    worker, controller = Worker(), Controller()
+    captured = []
+
+    def tail(remote, path):
+        if remote is worker:
+            assert path.removesuffix('.startup-error') in utils.OWNED_FLAMEGRAPH_PATHS
+            return startup_note
+        assert remote is controller and path in utils.OWNED_SUBMISSION_PATHS
+        captured.append(Path(path).suffix)
+        return 'owned scheduler stderr' if path.endswith('.err') else None
+
+    monkeypatch.setattr(utils, '_diagnostic_tail', tail)
+    with pytest.raises(utils.GateWorkloadStartupError) as failure:
+        utils.start_gate_workload(controller, worker, 'condor',
+                                  workload_script='/vagrant/test_jobs/job_flamegraph_gate_workload.py')
+    assert captured == ['.err', '.out'] and 'owned scheduler stderr' in str(failure.value)
+    assert (startup_note or "'ExitCode': 17") in str(failure.value)
 
 
 def test_condor_submit_uses_file_transfer_and_private_non_tmp_evidence(utils, monkeypatch):

@@ -143,6 +143,7 @@ int main(void)
     char line[80], action[16], marker[16];
     int arg;
     set_marker("fgidle");
+    require(puts("ready") >= 0 && fflush(stdout) == 0, "cannot announce probe readiness");
     while (fgets(line, sizeof line, stdin)) {
         int fields = sscanf(line, "%15s %15s %d", action, marker, &arg);
         require(fields >= 2, "invalid command");
