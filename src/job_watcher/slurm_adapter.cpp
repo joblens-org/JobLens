@@ -21,11 +21,12 @@
 #include <stdexcept>
 
 #include <fmt/format.h>
+#include <spdlog/spdlog.h>
 
 #include "core/collector_type.h"
 #include "job_watcher/slurm_job_watcher.hpp"
 #include "common/procfs.hpp"
-#include "common/slurm_job.hpp"
+#include "job_watcher/slurm_job.hpp"
 
 struct SlurmSchedulerAdapter::Impl {
     explicit Impl(DiscoveryOptions options) : watcher(std::move(options)) {}
@@ -102,7 +103,7 @@ NativeSelector SlurmSchedulerAdapter::legacySelector(const Job& job) const
         // their render (kept as a fallback for facts built before one existed).
         selector.clusterName = attr->clusterName;
         if (attr->step_id != 0) {
-            if (const auto name = slurm_step_name(attr->step_id)) {
+            if (const auto name = SlurmJob::special_step_name(attr->step_id)) {
                 selector.step_id = *name;
             } else {
                 selector.step_id = std::to_string(attr->step_id);
@@ -168,13 +169,32 @@ void SlurmSchedulerAdapter::applyRequestFacts(Job& job,
     projectFacts(job);
 }
 
+JobGroupView scheduler_groups(const SlurmJobAttr& facts)
+{
+    return {facts.acct_group, facts.unix_group, facts.unix_gid};
+}
+
+bool backfill_scheduler_groups(SlurmJobAttr& target, const SlurmJobAttr& source)
+{
+    bool changed = fill_missing_group_text(target.acct_group, source.acct_group);
+    if (target.unix_gid < 0 && source.unix_gid >= 0) {
+        target.unix_gid = source.unix_gid;
+        changed = true;
+    }
+    if (target.unix_gid == source.unix_gid &&
+        fill_missing_group_text(target.unix_group, source.unix_group)) {
+        changed = true;
+    }
+    return changed;
+}
+
 SubAttrMatcher SlurmSchedulerAdapter::duplicateMatcher(const Job& job) const
 {
     SubAttrMatcher matcher;
     matcher.subtype = JobSubType::Slurm;
     if (const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr)) {
-        matcher.slurm_job_id = attr->job_id;
-        matcher.slurm_step_id = attr->step_id;
+        matcher.require(&SlurmJobAttr::job_id, attr->job_id);
+        matcher.require(&SlurmJobAttr::step_id, attr->step_id);
     }
     return matcher;
 }
@@ -211,6 +231,7 @@ RefreshResult SlurmSchedulerAdapter::refreshFacts(
     execution.read_order = next_discovery_read_order();
 
     const pid_t member_hint = firstPid(job);
+    const ProcessIdentity recorded_manager = execution.manager;
     if (!execution.manager.complete() && member_hint > 0) {
         if (const auto manager = managerOfPid(member_hint)) execution.manager = *manager;
     }
@@ -222,41 +243,61 @@ RefreshResult SlurmSchedulerAdapter::refreshFacts(
         if (auto observed =
                 impl_->watcher.observeForHint(member_hint, execution.manager.pid,
                     !job.group_probed && job.group_probe_attempts < ClassAdValue::kMaxGroupProbeAttempts)) {
-            // Do not backfill from a different scheduler identity, even on the
-            // same PID hint. Other scheduler metadata stays frozen.
-            if (const auto key = keyOf(*observed); key && key == keyOf(job)) {
+            // Only the record's own execution may replace its evidence. The
+            // hint can live in a different step of the same native job (a
+            // manual record's first pid is often the batch-step srun client),
+            // and adopting that step's narrower scope would drop this step's
+            // members. A different identity leaves the recorded set intact.
+            const auto observed_key = keyOf(*observed);
+            const auto job_key = keyOf(job);
+            if (observed_key && job_key && *observed_key == *job_key) {
                 if (!observed->group_probed && observed->group_probe_attempts != 0 && !job.group_probed)
                     observed->group_probe_attempts += job.group_probe_attempts;
                 fill_missing_groups(job, *observed);
+                execution.manager = observed->execution.manager;
+                execution.pid_identities = observed->execution.pid_identities;
+                execution.pid_identities_authoritative =
+                    observed->execution.pid_identities_authoritative;
+                execution.read_order = observed->execution.read_order;
+                if (job.group_probed) SlurmJob::probe_groups(job);   // NSS only
+                return probeExecutionEvidence(job, process_probe, cgroup_probe);
             }
-            execution.manager = observed->execution.manager;
-            execution.pid_identities = observed->execution.pid_identities;
-            execution.pid_identities_authoritative =
-                observed->execution.pid_identities_authoritative;
-            execution.read_order = observed->execution.read_order;
-            if (job.group_probed) SlurmJob::probe_groups(job);   // NSS only
-            return probeExecutionEvidence(job, process_probe, cgroup_probe);
+            spdlog::debug("SlurmSchedulerAdapter: hint {} resolved to another step of '{}'; "
+                          "keeping the recorded execution evidence", member_hint,
+                          job.JobNativeID);
+            execution.manager = recorded_manager;
         }
     }
 
     // No targeted read: the stepd is gone or the record has no member pid to
     // anchor on. Without a manager there is no execution scope to read, so the
     // recorded member identities are the only evidence; with one, keep the
-    // membership current from the step cgroup or the stepd's own children —
-    // never a process-table scan.
+    // membership current from the job-scoped step cgroup or the stepd's whole
+    // subtree — never a process-table scan.
     if (!execution.manager.complete())
         return probeExecutionEvidence(job, process_probe, cgroup_probe);
-    const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr);
-    return refreshPidIdentities(
-        job, env.proc_root, env.cgroup_root,
-        attr != nullptr ? attr->cgroup_path : std::string{},
-        process_probe, cgroup_probe);
+    const std::string scoped_cgroup = cgroupPathOf(job);
+    if (!scoped_cgroup.empty())
+        return refreshPidIdentities(
+            job, env.proc_root, env.cgroup_root, scoped_cgroup,
+            process_probe, cgroup_probe);
+    applyPidIdentityEvidence(job, env.proc_root,
+                             read_proc_descendants(env.proc_root, execution.manager.pid),
+                             /*authoritative=*/false);
+    return probeExecutionEvidence(job, process_probe, cgroup_probe);
 }
 
 std::string SlurmSchedulerAdapter::cgroupPathOf(const Job& job) const
 {
     const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr);
-    return attr ? attr->cgroup_path : std::string{};
+    if (attr == nullptr || attr->cgroup_path.empty()) return {};
+    // Only a job-scoped step cgroup names this execution. A row written by an
+    // older build could still carry a shared daemon tree (slurmd.service);
+    // that path answers for every job on the node, so it is never this job's
+    // scope — not for membership, and not for kernel attribution.
+    const auto step = SlurmJob::parse_cgroup_job_step(attr->cgroup_path);
+    if (!step || step->job_id != attr->job_id) return {};
+    return attr->cgroup_path;
 }
 
 NamespaceFacts SlurmSchedulerAdapter::namespaceFacts(const Job& job) const
@@ -302,7 +343,7 @@ REGISTER_NATIVE_ID_RULE("slurm", [](const NativeSelector& selector)
     if (!job_number) return std::nullopt;
     CanonicalParts parts;
     if (!selector.step_id.empty()) {
-        auto step = normalize_slurm_step_id(selector.step_id);
+        auto step = SlurmJob::normalize_step_id(selector.step_id);
         if (!step) return std::nullopt;
         parts.step_id = *step;
     }
@@ -311,4 +352,5 @@ REGISTER_NATIVE_ID_RULE("slurm", [](const NativeSelector& selector)
     return parts;
 })
 
-REGISTER_SCHEDULER_ADAPTER("slurm", SlurmSchedulerAdapter)
+REGISTER_SCHEDULER_ADAPTER_WITH_LEGACY_FLAG("slurm", SlurmSchedulerAdapter,
+                                          "auto_add_slurmjob")

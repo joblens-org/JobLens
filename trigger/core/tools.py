@@ -778,10 +778,13 @@ def get_job_processes(job_id: str) -> List[Tuple[str, str, str]]:
     # 方法2: 使用 scontrol listpids (如果 Slurm 配置支持)
     output = run_command(["scontrol", "listpids", str(job_id)])
     if output and "PID" in output:
-        for line in output.split('\n')[1:]:  # 跳过表头
+        lines = output.split('\n')
+        header = lines[0].split()
+        step_column = header.index("STEPID") if "STEPID" in header else 1
+        for line in lines[1:]:  # 跳过表头
             cols = line.split()
-            if len(cols) >= 2 and cols[0].isdigit():
-                pid, step_id = cols[0], cols[1]
+            if len(cols) > step_column and cols[0].isdigit():
+                pid, step_id = cols[0], cols[step_column]
                 pids.append(("scontrol-query", pid, f"step:{step_id}"))
         if pids:
             return pids
@@ -790,7 +793,8 @@ def get_job_processes(job_id: str) -> List[Tuple[str, str, str]]:
     nodes = get_job_nodes(job_id)
     if not nodes:
         return []
-    
+
+    job_step_pattern = re.compile(rf'slurmstepd:\s+\[{re.escape(str(job_id))}\.[^\]]+\](?:\s|$)')
     for node in nodes:
         # 查找 slurmstepd 进程 (它是所有作业进程的父进程/管理进程)
         # 然后通过 /proc/<pid>/status 的 PPid 找到其子进程
@@ -802,13 +806,13 @@ def get_job_processes(job_id: str) -> List[Tuple[str, str, str]]:
         # 解析 slurmstepd 行，找到对应 job_id 的进程
         slurm_pids = []
         for line in output.split('\n'):
-            if 'slurmstepd' in line and str(job_id) in line:
-                parts = line.split()
-                if len(parts) >= 4:
-                    pid, ppid, comm = parts[0], parts[1], parts[2]
-                    # slurmstepd 命令行通常包含 job_id 和 step_id
-                    slurm_pids.append(pid)
-                    pids.append((node, pid, "slurmstepd"))
+            parts = line.split(None, 3)
+            if (len(parts) == 4 and parts[0].isdigit() and
+                    parts[2] == 'slurmstepd' and job_step_pattern.match(parts[3])):
+                pid = parts[0]
+                # slurmstepd 命令行通常包含 job_id 和 step_id
+                slurm_pids.append(pid)
+                pids.append((node, pid, "slurmstepd"))
         
         # 查找这些 slurmstepd 的子进程 (实际的作业进程)
         for slurm_pid in slurm_pids:

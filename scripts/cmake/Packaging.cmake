@@ -88,6 +88,11 @@ install(DIRECTORY DESTINATION /var/JobLens
         DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 install(DIRECTORY DESTINATION /var/JobLens/node_pids
         DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+# FileWriter 默认输出目录：默认配置写 /var/log/joblens/output.log，裸装后
+# 该目录必须已存在，否则 writer 因父目录缺失而注册失败。
+install(DIRECTORY DESTINATION /var/log/joblens
+        DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                              GROUP_READ GROUP_EXECUTE)
 
 # 清理 date 库的冗余安装产物
 install(CODE "

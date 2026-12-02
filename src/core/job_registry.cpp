@@ -44,7 +44,7 @@
 #include "common/utils.hpp"
 #include "common/common_job.hpp"
 #include "common/local_rpc.hpp"
-#include "core/group_probe_stats.hpp"
+#include "job_watcher/group_probe_stats.hpp"
 #include <algorithm>
 
 #include <set>
@@ -2254,6 +2254,29 @@ UpsertResult JobRegistry::createManualJob(Job& job) {
     // whole scope instead of the named pids.
     if (ISchedulerAdapter* const adapter = namespaceAdapterOf(job))
         adapter->deriveExecutionFacts(job);
+    // A caller may supply an explicit internal id; the legacy v1 trigger
+    // adapters pass the scheduler's native number, and scheduler ids are
+    // allocated independently per namespace. Two schedulers can therefore
+    // name different jobs with the same number. The internal id is a primary
+    // key, so an id owned by another identity cannot be reused: allocate a
+    // fresh one instead of refusing a legitimate second scheduler job. Asking
+    // for the id of the same identity keeps its duplicate refusal.
+    if (job.JobID != 0) {
+        std::shared_lock lg(records_mtx_);
+        const auto existing = records_.find(job.JobID);
+        if (existing != records_.end()) {
+            const auto requested_key = keyOf(job);
+            const auto owner_key = keyOf(existing->second.job);
+            // Only two known, different namespace identities justify a fresh
+            // internal id. An unidentifiable row (Common) keeps the explicit-id
+            // conflict, where the id is the only handle the caller owns.
+            if (requested_key && owner_key && *requested_key != *owner_key) {
+                spdlog::warn("JobRegistry: explicit JobID {} is owned by another identity; "
+                             "allocating a fresh internal id", job.JobID);
+                job.JobID = 0;
+            }
+        }
+    }
     const auto id = reserveJobId(job.JobID, error);
     if (!id) {
         spdlog::error("JobRegistry: durable JobID allocation failed, refusing to register the "

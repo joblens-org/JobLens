@@ -5,9 +5,9 @@ lens_config:
   log_level: debug
 
 job_registry_config:
+  reconcile_interval_sec: 5
   job_db_path: /var/JobLens/job.db
-  auto_add_condorjob: false
-  auto_add_slurmjob: false
+  auto_discovery_types: []
 
 condor_job_watcher:
   auto_add_collectors:

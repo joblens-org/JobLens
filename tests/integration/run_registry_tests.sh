@@ -9,6 +9,7 @@
 # implementation tasks add binding and policy suites here.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 suite="all"
 build=""
@@ -46,7 +47,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -84,10 +85,11 @@ link_test() {
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$name.o\"}
     command=${command/ -o JobLens / -o \"$work\/$name\" }
     (cd "$build"; bash -c "$command")
-    timeout 120 "$work/$name" "$work/$name-data"
+    gate_run_test 120 "$work/$name" "$work/$name-data"
 }
 
 run_identity() {
+    bash "$root/tests/integration/run_adapter_isolation_test.sh"
     link_test "$root/tests/integration/job_identity_test.cpp" job_identity_test
 }
 

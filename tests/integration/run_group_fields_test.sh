@@ -4,8 +4,12 @@
 # SKIP_BUILD=1 跳过本 runner 自身的 cmake --build（头文件改动后仍需重建对象）。
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
+joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
+    | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -21,10 +25,10 @@ if [[ -z "$link" ]]; then
 fi
 
 test=group_fields_test
-c++ -std=c++17 -O0 -g -DSPDLOG_COMPILED_LIB -DYAML_CPP_STATIC_DEFINE -DHAS_STRING_VIEW=1 \
+${CXX:-c++} -std=c++17 -O0 -g $joblens_test_defines \
     -I"$build/include" -I"$root/include" -I/usr/include/libnl3 \
     -c "$root/tests/integration/$test.cpp" -o "$work/$test.o"
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$test.o\"}
 command=${command/ -o JobLens / -o \"$work\/$test\" }
 (cd "$build"; bash -c "$command")
-timeout 60 "$work/$test" "$work"
+gate_run_test 60 "$work/$test" "$work"

@@ -8,6 +8,7 @@
 # fail. Later implementation tasks add timers and finalization here.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 suite="all"
 build=""
@@ -45,7 +46,7 @@ build=$(cd "$build" && pwd)
 # here too. Derive them from the Ninja command for main.cpp.o instead of
 # hardcoding a set that only matches one distribution.
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 # Optional sanitizer run (plan P5): the test TU must be instrumented with the
@@ -68,20 +69,20 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 run_executor() {
-    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
+    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_defines $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
         "$root/tests/integration/task_executor_test.cpp" \
         "$root/src/common/task_executor.cpp" \
         -lspdlog -lfmt -o "$work/task_executor_test"
-    timeout 120 "$work/task_executor_test"
+    gate_run_test 120 "$work/task_executor_test"
 }
 
 run_poller() {
-    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
+    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_defines $joblens_test_werror $joblens_test_extra_flags -I"$root/include" -pthread \
         "$root/tests/integration/event_poller_test.cpp" \
         "$root/src/common/event_poller.cpp" \
         "$root/src/common/task_executor.cpp" \
         -lspdlog -lfmt -o "$work/event_poller_test"
-    timeout 120 "$work/event_poller_test"
+    gate_run_test 120 "$work/event_poller_test"
 }
 
 run_lifecycle() {
@@ -96,7 +97,7 @@ run_lifecycle() {
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/lifecycle_test.o\"}
     command=${command/ -o JobLens / -o \"$work\/lifecycle_test\" }
     (cd "$build"; bash -c "$command")
-    timeout 120 "$work/lifecycle_test" "$work/lifecycle"
+    gate_run_test 120 "$work/lifecycle_test" "$work/lifecycle"
 }
 
 run_matrix() {
@@ -111,7 +112,7 @@ run_matrix() {
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/matrix_test.o\"}
     command=${command/ -o JobLens / -o \"$work\/matrix_test\" }
     (cd "$build"; bash -c "$command")
-    timeout 60 "$work/matrix_test" "$work/matrix"
+    gate_run_test 60 "$work/matrix_test" "$work/matrix"
 }
 
 run_sources() {
@@ -126,7 +127,7 @@ run_sources() {
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/source_test.o\"}
     command=${command/ -o JobLens / -o \"$work\/source_test\" }
     (cd "$build"; bash -c "$command")
-    timeout 120 "$work/source_test" "$work/sources"
+    gate_run_test 120 "$work/source_test" "$work/sources"
 }
 
 case "$suite" in

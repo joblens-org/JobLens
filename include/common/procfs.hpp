@@ -251,6 +251,31 @@ inline std::vector<pid_t> read_proc_children(const std::string& proc_root, pid_t
     return children;
 }
 
+// Every descendant of one process, ascending, root excluded. A job without a
+// job-scoped cgroup is still exactly the manager's subtree: the step daemon and
+// its children/grandchildren. This stays O(job) — only the subtree's own task
+// files are read, never the process table.
+inline std::vector<pid_t> read_proc_descendants(const std::string& proc_root, pid_t root)
+{
+    std::vector<pid_t> descendants;
+    if (root <= 0) return descendants;
+    std::vector<pid_t> pending{root};
+    while (!pending.empty()) {
+        const pid_t pid = pending.back();
+        pending.pop_back();
+        for (const pid_t child : read_proc_children(proc_root, pid)) {
+            if (child <= 0 || child == root) continue;
+            if (std::find(descendants.begin(), descendants.end(), child) !=
+                descendants.end())
+                continue;
+            descendants.push_back(child);
+            pending.push_back(child);
+        }
+    }
+    std::sort(descendants.begin(), descendants.end());
+    return descendants;
+}
+
 inline std::optional<std::uint64_t> read_proc_start_ticks(const std::string& proc_root,
                                                           pid_t pid)
 {

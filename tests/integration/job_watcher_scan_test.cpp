@@ -245,10 +245,6 @@ DiscoveryOptions fixture_options(const Fixture& fixture,
     options.discovery.proc_root = fixture.proc.string();
     options.discovery.cgroup_root = fixture.cgroup.string();
     options.discovery.clusterName = clusterName;
-    // The fixture's slot cgroups live at <cgroup>/htcondor/slotN: the
-    // cgroup-subtree enumeration tier must engage for the condor cases
-    // (slurm ignores the field).
-    options.starter_cgroup_subtree = "htcondor";
     options.clock = [] { return kFakeNowMs; };
     return options;
 }
@@ -345,7 +341,7 @@ DiscoverySink discovery_sink(JobSink on_job)
 
 void condor_pass_finds_fixture_job(const Fixture& fixture)
 {
-    CondorJobWatcher watcher(fixture_options(fixture));
+    CondorJobWatcher watcher(fixture_options(fixture), "htcondor");
     check(watcher.health().state == SourceState::Initializing,
           "a fresh adapter starts in SourceState::Initializing");
     check(!watcher.polling(), "constructing a discovery adapter must not start polling");
@@ -417,7 +413,7 @@ void condor_pass_finds_fixture_job(const Fixture& fixture)
 
 void condor_incomplete_observations_are_not_published(const Fixture& fixture)
 {
-    CondorJobWatcher watcher(fixture_options(fixture));
+    CondorJobWatcher watcher(fixture_options(fixture), "htcondor");
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(), "condor pass must succeed: " + pass.set.error);
 
@@ -446,8 +442,7 @@ void condor_incomplete_observations_are_not_published(const Fixture& fixture)
 void slurm_pass_finds_fixture_job(const Fixture& fixture)
 {
     auto options = fixture_options(fixture, "");
-    options.discovery.slurm_spool_dir = fixture.slurmd.string();
-    SlurmJobWatcher watcher(options);
+    SlurmJobWatcher watcher(options, fixture.slurmd.string());
 
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(), "slurm pass must succeed on the fixture: " + pass.set.error);
@@ -467,7 +462,7 @@ void slurm_pass_finds_fixture_job(const Fixture& fixture)
     check(slurm_step_attr.step_id == 3,
           "step id must be the normalized member step");
     auto slurm_selector = selector_of(*job);
-    if (const auto step_name = slurm_step_name(slurm_step_attr.step_id))
+    if (const auto step_name = SlurmJob::special_step_name(slurm_step_attr.step_id))
         slurm_selector.step_id = *step_name;
     else
         slurm_selector.step_id = std::to_string(slurm_step_attr.step_id);
@@ -510,8 +505,8 @@ void slurm_pass_finds_fixture_job(const Fixture& fixture)
 void slurm_spool_root_is_pass_coverage(const Fixture& fixture)
 {
     auto options = fixture_options(fixture, "");
-    options.discovery.slurm_spool_dir = (fixture.root / "missing-spool").string();
-    SlurmJobWatcher watcher(options);
+    const auto spool = fixture.root / "missing-spool";
+    SlurmJobWatcher watcher(options, spool.string());
 
     const auto failed = watcher.enumerateManagers();
     check(!failed.complete,
@@ -526,8 +521,7 @@ void slurm_spool_root_is_pass_coverage(const Fixture& fixture)
           "an incomplete pass degrades the source");
     check(health.consecutive_failures == 1, "the failure count must advance");
 
-    options.discovery.slurm_spool_dir = fixture.slurmd.string();
-    watcher.set_discovery_environment(options.discovery);
+    fs::create_directories(spool);
     const auto recovered = watcher.enumerateManagers();
     check(recovered.error.empty() && recovered.complete,
           "the pass recovers once the spool root is readable: " + recovered.error);
@@ -544,7 +538,7 @@ void health_degrades_and_recovers(const Fixture& fixture)
 {
     auto options = fixture_options(fixture);
     options.discovery.proc_root = (fixture.root / "missing-proc").string();
-    CondorJobWatcher watcher(options);
+    CondorJobWatcher watcher(options, "htcondor");
     check(watcher.health().state == SourceState::Initializing, "starts initializing");
 
     const auto failed = watcher.enumerateManagers();
@@ -572,7 +566,7 @@ void health_degrades_and_recovers(const Fixture& fixture)
 
 void rescan_request_is_consumed(const Fixture& fixture)
 {
-    CondorJobWatcher watcher(fixture_options(fixture));
+    CondorJobWatcher watcher(fixture_options(fixture), "htcondor");
     watcher.request_rescan();
     check(watcher.health().rescan_requested, "a rescan request must be visible in health");
     watcher.enumerateManagers();
@@ -582,7 +576,7 @@ void rescan_request_is_consumed(const Fixture& fixture)
 void construction_does_nothing_until_start(const Fixture& fixture)
 {
     // The only construction path: no Config read, no eBPF load, no thread.
-    CondorJobWatcher watcher(fixture_options(fixture));
+    CondorJobWatcher watcher(fixture_options(fixture), "htcondor");
     check(!watcher.polling(), "a fresh adapter must not poll");
     check(!watcher.thread_joinable(), "a fresh adapter must not own a thread");
     check(!watcher.health().polling, "health must not report polling before start()");
@@ -599,7 +593,7 @@ void construction_does_nothing_until_start(const Fixture& fixture)
 
 void observe_hint_targets_one_execution(const Fixture& fixture)
 {
-    CondorJobWatcher condor(fixture_options(fixture));
+    CondorJobWatcher condor(fixture_options(fixture), "htcondor");
     // 4110 is a member process whose parent is the starter 4101.
     const auto targeted = condor.observeForHint(4110);
     check(targeted.has_value(), "a hint under a starter must resolve");
@@ -616,8 +610,7 @@ void observe_hint_targets_one_execution(const Fixture& fixture)
           "a pid whose parent is not a starter must not resolve");
 
     auto slurm_options = fixture_options(fixture, "");
-    slurm_options.discovery.slurm_spool_dir = (fixture.slurmd).string();
-    SlurmJobWatcher slurm(slurm_options);
+    SlurmJobWatcher slurm(slurm_options, fixture.slurmd.string());
     // 5110's parent is the stepd 5101 of job 9002 step 3.
     const auto step = slurm.observeForHint(5110);
     check(step.has_value(), "a hint under a stepd must resolve");
@@ -630,7 +623,7 @@ void observe_hint_targets_one_execution(const Fixture& fixture)
 
 void polymorphic_source_interface(const Fixture& fixture)
 {
-    CondorJobWatcher condor(fixture_options(fixture));
+    CondorJobWatcher condor(fixture_options(fixture), "htcondor");
     SlurmJobWatcher slurm(fixture_options(fixture, ""));
 
     IDiscoverySource* sources[] = {&condor, &slurm};
@@ -659,7 +652,7 @@ void polymorphic_source_interface(const Fixture& fixture)
 
 void lifecycle_is_safe(const Fixture& fixture)
 {
-    CondorJobWatcher watcher(fixture_options(fixture));
+    CondorJobWatcher watcher(fixture_options(fixture), "htcondor");
 
     std::atomic<int> delivered{0};
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -847,6 +840,17 @@ void slurm_adapter_refresh_evidence(const Fixture& fixture)
     attr.cgroup_path = (fixture.cgroup / "slurm" / "job_9002" / "step_3").string();
     job.sub_attr = attr;
     job.execution.pid_identities = {ProcessIdentity{5110, 8010, "boot-fixture-0001"}};
+
+    // A persisted shared daemon tree (an older row) must not become this job's
+    // scope for probing or kernel attribution.
+    Job shared_path = job;
+    SlurmJobAttr shared_attr = attr;
+    shared_attr.cgroup_path = (fixture.cgroup / "system.slice" / "slurmd.service").string();
+    shared_path.sub_attr = shared_attr;
+    check(adapter.cgroupPathOf(shared_path).empty(),
+          "a shared slurmd cgroup must never be reported as the job scope");
+    check(adapter.cgroupPathOf(job) == attr.cgroup_path,
+          "a job-scoped step cgroup must stay this job's scope");
 
     std::vector<pid_t> asked;
     const ProcessLivenessProbe process_probe = recording_probe(asked, 5101);
@@ -1225,7 +1229,7 @@ void condor_ad_on_member_process_is_found(const Fixture& fixture)
                  {{"_CONDOR_JOB_AD", ad.string()}}, "/htcondor/slot4");
     make_cgroup(fixture.cgroup, "/htcondor/slot4", {4401, 4410});
 
-    CondorJobWatcher watcher(fixture_options(fixture));
+    CondorJobWatcher watcher(fixture_options(fixture), "htcondor");
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
     const auto* job = find_complete(pass.jobs, "76226340.0");
@@ -1235,7 +1239,7 @@ void condor_ad_on_member_process_is_found(const Fixture& fixture)
           "the ad metadata must come from the member's ad");
 
     // The exec-hint path must prefer the hinted pid's own environment.
-    CondorJobWatcher hints(fixture_options(fixture));
+    CondorJobWatcher hints(fixture_options(fixture), "htcondor");
     const auto targeted = hints.observeForHint(4410);
     check(targeted.has_value(), "a hint for the job process must resolve");
     check(targeted->JobNativeID == "76226340.0",
@@ -1267,8 +1271,7 @@ void condor_without_cgroup_still_resolves_members(const Fixture& fixture)
     make_children(fixture.proc, 4501, {4510, 4511});
 
     auto options = fixture_options(fixture);
-    options.starter_cgroup_subtree.clear();   // this layout predates slot cgroups
-    CondorJobWatcher watcher(options);
+    CondorJobWatcher watcher(options);  // this layout predates slot cgroups
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
     const auto* job = find_complete(pass.jobs, "76226341.0");
@@ -1292,8 +1295,7 @@ void condor_without_cgroup_still_resolves_members(const Fixture& fixture)
 void condor_cgroup_subtree_missing_falls_back(const Fixture& fixture)
 {
     auto options = fixture_options(fixture);
-    options.starter_cgroup_subtree = "no-such-subtree";
-    CondorJobWatcher watcher(options);
+    CondorJobWatcher watcher(options, "no-such-subtree");
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(),
           "the pass must succeed despite the missing subtree: " + pass.set.error);
@@ -1316,8 +1318,7 @@ void condor_cgroup_subtree_without_starters_falls_back(const Fixture& fixture)
     write_file(empty_subtree / "slot1" / "cgroup.procs", "");
 
     auto options = fixture_options(fixture);
-    options.starter_cgroup_subtree = "htcondor-empty";
-    CondorJobWatcher watcher(options);
+    CondorJobWatcher watcher(options, "htcondor-empty");
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty() && pass.set.complete,
           "a starter-less subtree must fall back to a complete pass: " + pass.set.error);
@@ -1344,7 +1345,7 @@ void condor_pass_owns_health(const Fixture& fixture)
     std::int64_t now_ms = kFakeNowMs;
     auto options = fixture_options(fixture);
     options.clock = [&now_ms] { return now_ms; };
-    CondorJobWatcher watcher(options);
+    CondorJobWatcher watcher(options, "htcondor");
 
     const auto first = watcher.enumerateManagers();
     check(first.error.empty() && first.complete,
@@ -1383,9 +1384,8 @@ void slurm_pass_owns_health(const Fixture& fixture)
 {
     std::int64_t now_ms = kFakeNowMs;
     auto options = fixture_options(fixture, "");
-    options.discovery.slurm_spool_dir = fixture.slurmd.string();
     options.clock = [&now_ms] { return now_ms; };
-    SlurmJobWatcher watcher(options);
+    SlurmJobWatcher watcher(options, fixture.slurmd.string());
 
     const auto first = watcher.enumerateManagers();
     check(first.error.empty() && first.complete,
@@ -1428,7 +1428,7 @@ void condor_observe_matches_enumerated_managers(const Fixture& /*shared*/)
                "GlobalJobId = \"scheduler@schedd07.fixture#76226339.0#1775723895\"\n"
                "Owner = \"carol\"\n");
 
-    CondorJobWatcher watcher(fixture_options(fixture));
+    CondorJobWatcher watcher(fixture_options(fixture), "htcondor");
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
     check(pass.jobs.size() == 3,
@@ -1489,8 +1489,7 @@ void slurm_observe_matches_enumerated_managers(const Fixture& /*shared*/)
     make_cgroup(fixture.cgroup, "/slurm/job_9003/step_1", {5201, 5210});
 
     auto options = fixture_options(fixture, "");
-    options.discovery.slurm_spool_dir = fixture.slurmd.string();
-    SlurmJobWatcher watcher(options);
+    SlurmJobWatcher watcher(options, fixture.slurmd.string());
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
     check(pass.jobs.size() == 2,
@@ -1558,8 +1557,7 @@ void condor_daemon_shared_cgroup_falls_back(const Fixture& /*shared*/)
     make_children(fixture.proc, 4701, {4710});
 
     auto options = fixture_options(fixture);
-    options.starter_cgroup_subtree.clear();  // the service cgroup is not a slot dir
-    CondorJobWatcher watcher(options);
+    CondorJobWatcher watcher(options);  // the service cgroup is not a slot dir
     const auto pass = run_pass(watcher);
     check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
     const auto* job = find_complete(pass.jobs, "76226342.0");
@@ -1704,6 +1702,254 @@ void condor_derive_scans_members_for_supervisor(const Fixture& fixture)
               attr.slots_cgroup_path + "'");
 }
 
+// Slurm's batch step does not export SLURM_STEP_ID (the kernel only names it in
+// the step cgroup). The watcher must take the step from "<job_N>/step_<name>"
+// instead of dropping the job, while an environment/cgroup step disagreement is
+// still unresolved (never silently pick one).
+void slurm_batch_step_derived_from_cgroup(const Fixture& /*shared*/)
+{
+    Fixture fixture;
+    make_fixture(fixture, "/tmp/job_watcher_scan_slurm_batch_step");
+
+    // batch step: no SLURM_STEP_ID in the member environment.
+    make_process(fixture.proc, 5301, "slurmstepd", 1, 8200,
+                 {{"SLURM_VERSION", "23.11"}}, "/slurm/job_9101/step_batch");
+    make_process(fixture.proc, 5310, "bash", 5301, 8210,
+                 {{"SLURM_JOB_ID", "9101"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"},
+                  {"SLURM_JOB_USER", "alice"}},
+                 "/slurm/job_9101/step_batch");
+    make_cgroup(fixture.cgroup, "/slurm/job_9101/step_batch", {5301, 5310});
+
+    // srun step 0: environment and cgroup agree.
+    make_process(fixture.proc, 5321, "slurmstepd", 1, 8220,
+                 {{"SLURM_VERSION", "23.11"}}, "/slurm/job_9102/step_0");
+    make_process(fixture.proc, 5330, "sleep", 5321, 8230,
+                 {{"SLURM_JOB_ID", "9102"},
+                  {"SLURM_STEP_ID", "0"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}},
+                 "/slurm/job_9102/step_0");
+    make_cgroup(fixture.cgroup, "/slurm/job_9102/step_0", {5321, 5330});
+
+    // extern step: also named only by the cgroup.
+    make_process(fixture.proc, 5341, "slurmstepd", 1, 8240,
+                 {{"SLURM_VERSION", "23.11"}}, "/slurm/job_9103/step_extern");
+    make_process(fixture.proc, 5350, "sleep", 5341, 8250,
+                 {{"SLURM_JOB_ID", "9103"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}},
+                 "/slurm/job_9103/step_extern");
+    make_cgroup(fixture.cgroup, "/slurm/job_9103/step_extern", {5341, 5350});
+
+    // Conflicting environment and cgroup step: unresolved, never published.
+    make_process(fixture.proc, 5361, "slurmstepd", 1, 8260,
+                 {{"SLURM_VERSION", "23.11"}}, "/slurm/job_9104/step_2");
+    make_process(fixture.proc, 5370, "sleep", 5361, 8270,
+                 {{"SLURM_JOB_ID", "9104"},
+                  {"SLURM_STEP_ID", "1"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}},
+                 "/slurm/job_9104/step_2");
+    make_cgroup(fixture.cgroup, "/slurm/job_9104/step_2", {5361, 5370});
+
+    auto options = fixture_options(fixture, "");
+    SlurmJobWatcher watcher(options, fixture.slurmd.string());
+    const auto pass = run_pass(watcher);
+    check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
+    // The shared base fixture contributes its two stepds (9002 publishes,
+    // 9003 stays unobservable); four more are added here.
+    check(pass.set.managers.size() == 6,
+          "six stepds must name six managers, got " +
+              std::to_string(pass.set.managers.size()));
+    check(pass.jobs.size() == 4 && pass.unobservable == 2,
+          "batch/step0/extern must publish and the conflict must not, got jobs=" +
+              std::to_string(pass.jobs.size()) + " unobservable=" +
+              std::to_string(pass.unobservable));
+
+    const auto* batch = find_complete(pass.jobs, "9101");
+    check(batch != nullptr, "the batch step must be derived from the step cgroup");
+    if (batch) {
+        const auto& attr = std::get<SlurmJobAttr>(batch->sub_attr);
+        check(attr.step_id == SlurmJob::kSlurmBatchStepValue,
+              "the batch step must use SLURM_BATCH_SCRIPT");
+        check(attr.clusterName == "slurm-fixture",
+              "the namespace must survive a missing SLURM_STEP_ID, got '" +
+                  attr.clusterName + "'");
+        auto selector = selector_of(*batch);
+        if (const auto name = SlurmJob::special_step_name(attr.step_id)) selector.step_id = *name;
+        const auto identity = canonicalize(selector);
+        check(identity && identity->key() == "slurm|slurm-fixture|9101|batch",
+              "the batch identity must stay (job, step), got " +
+                  (identity ? identity->key() : std::string("<none>")));
+        check(attr.cgroup_path ==
+                  (fixture.cgroup / "slurm" / "job_9101" / "step_batch").string(),
+              "the batch step cgroup path must be recorded, got " + attr.cgroup_path);
+    }
+
+    const auto* step_zero = find_complete(pass.jobs, "9102");
+    check(step_zero != nullptr, "the srun step 0 must still publish");
+    if (step_zero) {
+        check(std::get<SlurmJobAttr>(step_zero->sub_attr).step_id == 0,
+              "environment and cgroup step 0 must agree");
+    }
+
+    const auto* extern_step = find_complete(pass.jobs, "9103");
+    check(extern_step != nullptr, "the extern step must be derived from the step cgroup");
+    if (extern_step) {
+        check(std::get<SlurmJobAttr>(extern_step->sub_attr).step_id == SlurmJob::kSlurmExternStepValue,
+              "the extern step must use SLURM_EXTERN_CONT");
+    }
+
+    check(find_complete(pass.jobs, "9104") == nullptr,
+          "an environment/cgroup step disagreement must not publish");
+    for (const auto& discovered : pass.jobs) {
+        check(execution_complete(discovered.execution),
+              "a published slurm discovery must carry complete execution evidence");
+    }
+}
+
+// A node without Slurm per-job cgroups keeps every process in the shared
+// daemon tree ("/system.slice/slurmd.service"). That tree answers for the
+// whole node, so it must never become one job's membership or its recorded
+// cgroup: doing so leaked another job's stepd children into accepted samples
+// and kept a finished job alive through slurmd. The batch step still publishes
+// from the stepd's own children and is named by the missing step id.
+void slurm_shared_daemon_cgroup_is_not_job_scope(const Fixture& /*shared*/)
+{
+    Fixture fixture;
+    make_fixture(fixture, "/tmp/job_watcher_scan_slurm_shared_cgroup");
+
+    make_process(fixture.proc, 5400, "slurmd", 1, 9000,
+                 {}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5401, "slurmstepd", 5400, 8200,
+                 {{"SLURM_VERSION", "23.02"}}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5410, "bash", 5401, 8210,
+                 {{"SLURM_JOB_ID", "9201"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"},
+                  {"SLURM_JOB_USER", "alice"}},
+                 "/system.slice/slurmd.service");
+    // A grandchild of the stepd is still this job's process.
+    make_process(fixture.proc, 5411, "python3", 5410, 8211, {},
+                 "/system.slice/slurmd.service");
+    // Another job's stepd and payload in the same shared cgroup.
+    make_process(fixture.proc, 5421, "slurmstepd", 5400, 8220,
+                 {{"SLURM_VERSION", "23.02"}}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5430, "sleep", 5421, 8230,
+                 {{"SLURM_JOB_ID", "9202"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}},
+                 "/system.slice/slurmd.service");
+    make_children(fixture.proc, 5401, {5410});
+    make_children(fixture.proc, 5410, {5411});
+    make_children(fixture.proc, 5421, {5430});
+    make_cgroup(fixture.cgroup, "/system.slice/slurmd.service",
+                {5400, 5401, 5410, 5411, 5421, 5430});
+
+    auto options = fixture_options(fixture, "");
+    SlurmJobWatcher watcher(options);
+    const auto pass = run_pass(watcher);
+    check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
+
+    const auto* job = find_complete(pass.jobs, "9201");
+    check(job != nullptr, "the batch job must publish from its stepd children");
+    if (job) {
+        const auto& attr = std::get<SlurmJobAttr>(job->sub_attr);
+        check(attr.step_id == SlurmJob::kSlurmBatchStepValue,
+              "a step id-less job without a job-scoped cgroup is the batch step");
+        check(attr.cgroup_path.empty(),
+              "a shared daemon cgroup must not be recorded for kernel attribution, got '" +
+                  attr.cgroup_path + "'");
+        const auto members = member_pids(*job);
+        check(members.size() == 2 && members[0] == 5410 && members[1] == 5411,
+              "the batch scope must be the stepd subtree, got " +
+                  std::to_string(members.size()));
+        check(std::find(members.begin(), members.end(), 5430) == members.end(),
+              "another job's payload must not be attributed");
+        check(!job->execution.pid_identities_authoritative,
+              "children-only membership is partial evidence, not the whole scope");
+    }
+
+    const auto* other = find_complete(pass.jobs, "9202");
+    check(other != nullptr, "the other job must publish too");
+    if (other) {
+        const auto members = member_pids(*other);
+        check(members.size() == 1 && members[0] == 5430,
+              "the other job must keep only its own child");
+    }
+}
+
+// A manual record's first pid can belong to the job's batch step while the
+// record names an srun step (the trigger forwards scontrol listpids). The
+// targeted refresh must not adopt that narrower step's membership and drop the
+// requested step's processes; only the record's own step may replace evidence.
+void slurm_refresh_keeps_manual_members_across_steps(const Fixture& /*shared*/)
+{
+    Fixture fixture;
+    make_fixture(fixture, "/tmp/job_watcher_scan_slurm_manual_steps");
+    const std::string shared = "/system.slice/slurmd.service";
+
+    make_process(fixture.proc, 5501, "slurmstepd", 1, 8300,
+                 {{"SLURM_VERSION", "23.02"}}, shared);
+    make_process(fixture.proc, 5510, "srun", 5501, 8310,
+                 {{"SLURM_JOB_ID", "9301"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}}, shared);
+    make_children(fixture.proc, 5501, {5510});
+
+    make_process(fixture.proc, 5521, "slurmstepd", 1, 8320,
+                 {{"SLURM_VERSION", "23.02"}}, shared);
+    make_process(fixture.proc, 5530, "python3", 5521, 8330,
+                 {{"SLURM_JOB_ID", "9301"},
+                  {"SLURM_STEP_ID", "1"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}}, shared);
+    make_process(fixture.proc, 5531, "python3", 5530, 8340, {}, shared);
+    make_children(fixture.proc, 5521, {5530});
+    make_children(fixture.proc, 5530, {5531});
+    make_cgroup(fixture.cgroup, shared, {5501, 5510, 5521, 5530, 5531});
+
+    SlurmSchedulerAdapter adapter(SchedulerAdapterSettings{});
+    auto* watcher = dynamic_cast<SlurmJobWatcher*>(&adapter.source());
+    check(watcher != nullptr, "the slurm adapter must expose its watcher");
+    watcher->set_discovery_environment(fixture_options(fixture, "").discovery);
+
+    const ProcessLivenessProbe process_probe = [](const ProcessIdentity& identity) {
+        LivenessResult result;
+        result.state = identity.pid > 0 ? LivenessState::Alive : LivenessState::Unknown;
+        return result;
+    };
+    const CgroupMembershipProbe cgroup_probe = make_cgroup_membership_probe();
+
+    Job job;
+    job.subtype = JobSubType::Slurm;
+    job.subtype_name = "slurm";
+    job.JobNativeID = "9301";
+    SlurmJobAttr attr;
+    attr.job_id = 9301;
+    attr.step_id = 1;
+    attr.clusterName = "slurm-fixture";
+    job.sub_attr = attr;
+    job.execution.pid_identities = {
+        ProcessIdentity{5510, 8310, "boot-fixture-0001"},
+        ProcessIdentity{5530, 8330, "boot-fixture-0001"},
+        ProcessIdentity{5531, 8340, "boot-fixture-0001"}};
+
+    adapter.refreshFacts(job, process_probe, cgroup_probe);
+    check(!job.execution.manager.complete(),
+          "a hint in another step must not adopt that step's manager");
+    const auto kept = member_pids(job);
+    check(kept == std::vector<pid_t>({5510, 5530, 5531}),
+          "the requested step members must survive a batch-step hint, got " +
+              std::to_string(kept.size()));
+
+    // The matching step may refresh its membership from the stepd subtree,
+    // including a grandchild the direct-children read would miss.
+    Job matched = job;
+    matched.execution.pid_identities = {ProcessIdentity{5530, 8330, "boot-fixture-0001"}};
+    adapter.refreshFacts(matched, process_probe, cgroup_probe);
+    check(matched.execution.manager.pid == 5521,
+          "the step's own hint must resolve its stepd");
+    const auto refreshed = member_pids(matched);
+    check(refreshed == std::vector<pid_t>({5530, 5531}),
+          "the matching step must refresh the whole subtree, got " +
+              std::to_string(refreshed.size()));
+}
+
 int main(int argc, char** argv)
 {
     const std::string base =
@@ -1753,6 +1999,11 @@ int main(int argc, char** argv)
             {"condor_daemon_shared_cgroup_falls_back",
              condor_daemon_shared_cgroup_falls_back},
             {"slurm_empty_cgroup_stays_authoritative", slurm_empty_cgroup_stays_authoritative},
+            {"slurm_batch_step_derived_from_cgroup", slurm_batch_step_derived_from_cgroup},
+            {"slurm_shared_daemon_cgroup_is_not_job_scope",
+             slurm_shared_daemon_cgroup_is_not_job_scope},
+            {"slurm_refresh_keeps_manual_members_across_steps",
+             slurm_refresh_keeps_manual_members_across_steps},
             // Fact refresh without a readable cgroup, appended last: it adds
             // its own starter/child pair to the shared fixture.
             {"condor_refresh_without_cgroup_reads_children",
