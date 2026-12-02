@@ -73,6 +73,28 @@ struct TimerScheduler::State {
     TimePoint stopped_at{};
     std::map<size_t, std::shared_ptr<Timer>> timers;
     std::map<std::pair<TimePoint, size_t>, std::shared_ptr<Timer>> deadlines;
+    // The one armed deadline per timer. The deadline map is keyed by time, so
+    // an auto re-arm racing a trigger/reschedule could otherwise leave two
+    // entries for the same timer and dispatch it twice. Every insertion and
+    // removal goes through arm()/disarm(), so "one timer, one deadline" is an
+    // invariant, not a property of one interleaving.
+    std::map<size_t, TimePoint> armed_at;
+
+    void disarm(size_t id)
+    {
+        const auto it = armed_at.find(id);
+        if (it == armed_at.end()) return;
+        deadlines.erase({it->second, id});
+        armed_at.erase(it);
+    }
+
+    void arm(size_t id, const std::shared_ptr<Timer>& timer, TimePoint when)
+    {
+        disarm(id);
+        timer->next = when;
+        deadlines.emplace(std::make_pair(when, id), timer);
+        armed_at[id] = when;
+    }
 
     nlohmann::json snapshot();
 };
@@ -323,7 +345,7 @@ size_t TimerScheduler::addTimer(Duration delay, bool repeat, Task task,
                 if (!timer->repeat || timer->canceled) {
                     retire = true;
                     state->timers.erase(timer->id);
-                    state->deadlines.erase({timer->next, timer->id});
+                    state->disarm(timer->id);
                     timer->phase = "cancelled";
                 }
                 --state->inflight;
@@ -346,7 +368,7 @@ size_t TimerScheduler::addTimer(Duration delay, bool repeat, Task task,
         if (!state_->stopped) {
             timer->id = state_->next_id++;
             state_->timers.emplace(timer->id, timer);
-            state_->deadlines.emplace(std::make_pair(timer->next, timer->id), timer);
+            state_->arm(timer->id, timer, timer->next);
             ++state_->registered;
             state_->changed.notify_all();
             return timer->id;
@@ -392,10 +414,7 @@ bool TimerScheduler::rescheduleTimer(size_t id, Duration delay)
     std::lock_guard lock(state_->mutex);
     const auto it = state_->timers.find(id);
     if (it == state_->timers.end() || it->second->canceled) return false;
-    auto& timer = it->second;
-    state_->deadlines.erase({timer->next, id});
-    timer->next = Clock::now() + delay;
-    state_->deadlines.emplace(std::make_pair(timer->next, id), timer);
+    state_->arm(id, it->second, Clock::now() + delay);
     state_->changed.notify_all();
     return true;
 }
@@ -411,7 +430,7 @@ bool TimerScheduler::cancelTimer(size_t id)
         if (it == state_->timers.end() || it->second->canceled) return false;
         timer = it->second;
         timer->canceled = true;
-        state_->deadlines.erase({timer->next, id});
+        state_->disarm(id);
         ++state_->canceled;
         running = timer->phase == "running";
         has_slot = timer->callback_timer;
@@ -443,8 +462,8 @@ void TimerScheduler::serviceLoop()
         }
 
         auto timer = state_->deadlines.begin()->second;
-        const auto popped_next = state_->deadlines.begin()->first.first;
         state_->deadlines.erase(state_->deadlines.begin());
+        state_->armed_at.erase(timer->id);
         ++state_->wakeups;
         if (timer->canceled) continue;
 
@@ -463,24 +482,30 @@ void TimerScheduler::serviceLoop()
         if (it == state_->timers.end() || it->second->canceled) continue;
         auto& current = *it->second;
         if (accepted) {
-            current.phase = "queued";
-            current.queued_at = Clock::now();
+            // The worker may already have started (and even finished) this
+            // request while the dispatch was outside the lock; a late
+            // "queued" write would overwrite its "running" state. Only a
+            // timer that has not started is queued.
+            if (current.phase != "running") {
+                current.phase = "queued";
+                current.queued_at = Clock::now();
+            }
             ++state_->dispatched;
         } else {
             ++current.skipped;
             ++state_->skipped;
         }
         // A trigger/reschedule that ran while this dispatch was outside the
-        // lock already installed the timer's one live deadline. Re-arming here
+        // lock already armed the timer's one live deadline. Re-arming here
         // would add a second entry for the same timer (the deadline map is
         // keyed by time, not by timer), so a later trigger could leave several
         // pending deadlines and the same timer could be dispatched twice.
-        const bool rescheduled = current.next != popped_next;
+        const bool rescheduled = state_->armed_at.count(id) != 0;
         if (!rescheduled) {
             if (repeat) {
-                current.next = Clock::now() + interval;
-                state_->deadlines.emplace(std::make_pair(current.next, id), it->second);
+                state_->arm(id, it->second, Clock::now() + interval);
             } else if (!accepted) {
+                state_->disarm(id);
                 state_->timers.erase(it);
             }
         }
@@ -504,6 +529,7 @@ void TimerScheduler::shutdown()
         if (!state_->stopped) {
             state_->stopped = true;
             state_->deadlines.clear();
+            state_->armed_at.clear();
             for (auto& [id, timer] : state_->timers) {
                 (void)id;
                 timer->canceled = true;
@@ -523,6 +549,7 @@ void TimerScheduler::shutdown()
     state_->drained.wait(lock, [this] { return state_->inflight == 0; });
     state_->timers.clear();
     state_->deadlines.clear();
+    state_->armed_at.clear();
     if (state_->stopped_at == TimePoint{}) state_->stopped_at = Clock::now();
 }
 

@@ -324,9 +324,25 @@ static void reschedule_replaces_deadline()
     for (int index = 0; index < 100; ++index)
         check(scheduler.triggerTimer(timer), "T4 trigger timer");
 
-    const auto status = scheduler.getPerformanceStats();
-    check(status.at("currentTimerTasks") == 1, "T4 accumulated stale deadlines");
-    check(status.at("tasks").size() == 1, "T4 duplicated timer entries");
+    // The scheduler removes a due deadline while it dispatches it, so an
+    // instantaneous snapshot may legitimately show no pending deadline. The
+    // invariant this case owns is "never more than one deadline per timer":
+    // before the re-arm fix a trigger racing the dispatch left several
+    // entries. Wait for the armed state to settle and reject accumulation.
+    bool armed = false;
+    const auto settle_by = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < settle_by) {
+        const auto status = scheduler.getPerformanceStats();
+        const auto pending = status.at("currentTimerTasks").get<size_t>();
+        check(pending <= 1, "T4 accumulated stale deadlines");
+        check(status.at("tasks").size() == 1, "T4 duplicated timer entries");
+        if (pending == 1) {
+            armed = true;
+            break;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(armed, "T4 timer lost its one deadline");
 
     release_blocker.open();
     scheduler.shutdown();
