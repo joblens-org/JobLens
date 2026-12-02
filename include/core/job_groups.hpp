@@ -15,7 +15,7 @@ struct JobGroupView {
     }
 };
 
-inline bool fill_missing_group_text(std::string& target, const std::string& source)
+inline bool fill_missing_text(std::string& target, const std::string& source)
 {
     if (!target.empty() || source.empty()) return false;
     target = source;

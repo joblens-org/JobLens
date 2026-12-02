@@ -194,15 +194,16 @@ public:
         (void)job;
     }
 
-    // Fill-empty counterpart of deriveExecutionFacts for the periodic refresh:
-    // completes an adapter-owned execution fact the RECORD never carried (for
-    // example a cgroup derived after registration, when the member pid was not
-    // readable yet) from the refreshed image. Only empty slots are written;
-    // identity, namespace and every existing value stay frozen. Returns true
-    // when a fact was completed, so the caller persists and re-reports it.
-    virtual bool completeRefreshedFacts(Job& target, const Job& refreshed) const
+    // Read local facts using the request's PID hints and the stored execution.
+    // The returned evidence is separate from the caller's asserted fields.
+    virtual Job readManualFacts(const Job& request, const Job& recorded) const;
+
+    // Fill missing attributes from evidence for the same execution. The
+    // adapter defines what is missing and renders the namespace after filling
+    // it. The caller owns execution evidence and persistence.
+    virtual bool mergeMissingFacts(Job& target, const Job& observed) const
     {
-        (void)target; (void)refreshed;
+        (void)target; (void)observed;
         return false;
     }
 
@@ -224,8 +225,8 @@ public:
     // The single execution-evidence reader for one record: refreshes the
     // execution group (manager, pid identity triples, pid_identities_authoritative,
     // read_order) IN PLACE and reports what the caller's probes saw. The
-    // record's scheduler metadata is the creation snapshot and is never
-    // rewritten here. The registry calls this for every active record,
+    // adapter can also fill missing scheduler facts from verified evidence.
+    // The registry calls this for every active record,
     // whatever its FactSource; the probes are passed in because tests inject
     // fakes and production builds the `/proc` ones. No persistence, no registry
     // lock, no registry state. read_order is assigned before the first read (an
@@ -287,6 +288,10 @@ public:
     virtual AdapterTraits traits() const = 0;
 
 protected:
+    // Whether a targeted read names this job/step, with no known namespace
+    // conflict. An incomplete key is not evidence of a different job.
+    bool matchesObservation(const Job& job, const Job& observed) const;
+
     // Liveness evidence for one job from the caller's probes, applying the
     // same rule the removal pass uses: manager liveness from its complete
     // identity, "cgroup empty" only from a readable job cgroup, member

@@ -1463,6 +1463,7 @@ void run(const std::string& base) {
             CondorJobAttr attr{};
             attr.cluster_id = static_cast<size_t>(id);
             attr.proc_id = 0;
+            attr.collector_host = "fixture-pool";
             job.sub_attr = attr;
             return job;
         };

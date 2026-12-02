@@ -1771,6 +1771,9 @@ void run_adapter_set(const std::string& base)
     CondorJobAttr attr;
     attr.cluster_id = 76226370;
     attr.proc_id = 0;
+    // The query contract needs the pool namespace; the point of this case is
+    // that discovery being off must not block the adapter-owned facts path.
+    attr.collector_host = "pool.example.com";
     job.sub_attr = attr;
     set_pids(job, {getpid()});
     job.CollectorNames = {"cpumem_collector"};

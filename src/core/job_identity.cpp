@@ -215,6 +215,23 @@ bool operator!=(const ProcessIdentity& lhs, const ProcessIdentity& rhs)
     return !(lhs == rhs);
 }
 
+bool same_execution(const ExecutionEvidence& recorded, const ExecutionEvidence& observed)
+{
+    if (recorded.manager.complete() && observed.manager.complete())
+        return recorded.manager == observed.manager;
+    return shares_bound_member(recorded, observed);
+}
+
+bool shares_bound_member(const ExecutionEvidence& recorded, const ExecutionEvidence& observed)
+{
+    for (const auto& member : observed.pid_identities) {
+        if (member.complete() &&
+            std::find(recorded.pid_identities.begin(), recorded.pid_identities.end(), member) !=
+                recorded.pid_identities.end()) return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Serialization
 // ---------------------------------------------------------------------------
@@ -245,5 +262,3 @@ void from_json(const nlohmann::json& in, NativeSelector& selector)
     selector.job_native_id = in.at("JobNativeID").get<std::string>();
     selector.step_id = in.value("step_id", "");
 }
-
-
