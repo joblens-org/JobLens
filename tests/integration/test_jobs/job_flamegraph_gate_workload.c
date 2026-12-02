@@ -118,6 +118,9 @@ static void hold(int index, const char *prefix)
             sched_yield();
         printf("%s{\"tid\":%d,\"comm\":\"%s\"}", i ? "," : "", tid, sleeper->marker);
     }
+    // The last TID was announced immediately before read(). Give that
+    // waiter a turn before both this thread and the relay sleep again.
+    pace_block_start();
     puts("]}");
 }
 

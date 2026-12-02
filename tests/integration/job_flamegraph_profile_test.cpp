@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -152,6 +153,28 @@ void config()
           "sparse online CPU set was not preserved");
 }
 
+void failed_admission_releases_capacity()
+{
+    // Two jobs, one remaining kernel member slot. Partial A must not hold
+    // that slot while disarmed; B fits without needing a detach or a restart.
+    f::VerifiedMembers a, b;
+    std::set<uint32_t> slots;
+    bool a_armed = false, b_armed = false, failed = false;
+    const auto reserve = [&](uint32_t pid, uint64_t) {
+        if (!slots.count(pid) && slots.size() == 1) throw std::runtime_error("map full");
+        slots.insert(pid);
+    };
+    const auto release = [&](uint32_t pid) { slots.erase(pid); };
+    try {
+        f::replace_members(a, {{101, 1}, {102, 1}}, reserve, release, [&] { a_armed = true; });
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    check(failed && !a_armed && slots.empty() && a.empty(), "failed attachment retained a kernel member slot");
+    f::replace_members(b, {{201, 1}}, reserve, release, [&] { b_armed = true; });
+    check(b_armed && slots == std::set<uint32_t>{201}, "control job could not use the slot returned by failed A");
+}
+
 void validates_kernel_stack_inputs()
 {
     check(jf_sleep_state(1) && jf_sleep_state(2) && !jf_sleep_state(0) &&
@@ -188,7 +211,7 @@ int main()
     struct { const char* name; void (*run)(); } cases[] = {
         {"folded", format_stack}, {"isolation", window_isolation}, {"caps", clips_and_sanitizes},
         {"validity", rejects_bad_records}, {"config", config}, {"scope", verifies_scope_and_retirement},
-        {"kernel-inputs", validates_kernel_stack_inputs},
+        {"kernel-inputs", validates_kernel_stack_inputs}, {"admission-rollback", failed_admission_releases_capacity},
     };
     bool failed = false;
     for (const auto& test : cases) {

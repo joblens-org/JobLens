@@ -54,9 +54,9 @@ def main() -> None:
                 child.stdin.write(command['command'] + '\n')
                 child.stdin.flush()
                 response_deadline = min(time.monotonic() + 10, deadline)
-                # While A fills the pending map, stay runnable instead of
-                # occupying a slot with the relay's own temporary sleep.
-                busy = command['command'].startswith('hold ') and command['command'].endswith(' 2')
+                # Stay runnable until the FIFO waiters block; the relay's
+                # own sleep could otherwise throttle the old marked wait.
+                busy = command['command'].startswith('hold ')
                 while not select.select([child.stdout], [], [], 0 if busy else
                                         max(0, response_deadline - time.monotonic()))[0]:
                     if time.monotonic() >= response_deadline:

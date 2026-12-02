@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -95,6 +96,44 @@ Options Options::parse(const nlohmann::json& cfg)
         throw std::invalid_argument("mode must be 'oncpu' or 'offcpu'");
     }
     return result;
+}
+
+void replace_members(VerifiedMembers& installed, const VerifiedMembers& wanted,
+                     const std::function<void(uint32_t, uint64_t)>& put,
+                     const std::function<void(uint32_t)>& remove,
+                     const std::function<void()>& activate)
+{
+    try {
+        for (auto it = installed.begin(); it != installed.end();) {
+            if (wanted.count(it->first)) { ++it; continue; }
+            remove(it->first);
+            it = installed.erase(it);
+        }
+        for (const auto& [pid, ticks] : wanted) {
+            auto [it, inserted] = installed.try_emplace(pid, ticks);
+            try { put(pid, ticks); }
+            catch (...) { if (inserted) installed.erase(it); throw; }
+            it->second = ticks;
+        }
+        if (!wanted.empty()) activate();
+    } catch (...) {
+        // No epoch is active. Return all tracked capacity immediately so
+        // another attached job can use it on the very next callback. If an
+        // erase itself fails, retain that key for retry rather than losing
+        // track of it, and keep attempting the remaining bounded set.
+        std::exception_ptr release_error;
+        for (auto it = installed.begin(); it != installed.end();) {
+            try {
+                remove(it->first);
+                it = installed.erase(it);
+            } catch (...) {
+                if (!release_error) release_error = std::current_exception();
+                ++it;
+            }
+        }
+        if (release_error) std::rethrow_exception(release_error);
+        throw;
+    }
 }
 
 std::vector<int> online_cpus(std::string_view text)

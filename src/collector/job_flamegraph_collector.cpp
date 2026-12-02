@@ -39,7 +39,7 @@ namespace {
 constexpr size_t record_budget = 2048;
 constexpr size_t member_retire_budget = 512;
 constexpr auto drain_spacing = milliseconds(250);
-using Members = std::map<uint32_t, uint64_t>;
+using Members = f::VerifiedMembers;
 
 void require_map_result(int result, const char* operation)
 {
@@ -171,30 +171,27 @@ struct JobFlamegraphCollector::State {
         if (wanted.empty() && binding.installed.empty() && !binding.epoch) return omitted;
 
         disarm(job.JobID, binding);
-        for (auto it = binding.installed.begin(); it != binding.installed.end();) {
-            if (wanted.count(it->first)) { ++it; continue; }
-            removed_or_absent(kernel->remove_member({binding.cookie, it->first, 0}),
-                              "revoke old flamegraph process binding");
-            it = binding.installed.erase(it);
-        }
-        if (wanted.empty()) return omitted;
-
         const auto epoch = new_serial();
-        for (const auto& [pid, ticks] : wanted) {
-            // Track every installed key even if a later update fails; the job
-            // stays disarmed until a complete set is successfully installed.
-            auto [it, inserted] = binding.installed.try_emplace(pid, ticks);
-            const int result = kernel->publish_member({binding.cookie, pid, 0}, {epoch, ticks});
-            if (result < 0) {
-                if (inserted) binding.installed.erase(it);
-                require_map_result(result, "install verified flamegraph process binding");
-            }
-            it->second = ticks;
+        try {
+            f::replace_members(binding.installed, wanted,
+                [&](uint32_t pid, uint64_t ticks) {
+                    require_map_result(kernel->publish_member({binding.cookie, pid, 0}, {epoch, ticks}),
+                                       "install verified flamegraph process binding");
+                },
+                [&](uint32_t pid) {
+                    removed_or_absent(kernel->remove_member({binding.cookie, pid, 0}),
+                                      "remove verified flamegraph process binding");
+                },
+                [&] {
+                    windows.bind(job.JobID, binding.cookie, epoch);
+                    require_map_result(kernel->publish_job(job.JobID, {binding.cookie, epoch}),
+                                       "activate verified flamegraph membership");
+                    binding.epoch = epoch;
+                });
+        } catch (...) {
+            windows.erase(job.JobID);
+            throw;
         }
-        windows.bind(job.JobID, binding.cookie, epoch);
-        require_map_result(kernel->publish_job(job.JobID, {binding.cookie, epoch}),
-                           "activate verified flamegraph membership");
-        binding.epoch = epoch;
         return omitted;
     }
 

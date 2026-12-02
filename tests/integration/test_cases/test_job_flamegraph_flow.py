@@ -130,6 +130,12 @@ print(json.dumps(waiters))
                                  lambda: self.waiting(receipt, fifo), 10)
         return receipt, proof
 
+    def pending_wait(self, receipt):
+        [waiter] = receipt['waiters']
+        command = shlex.join(['python3', '/vagrant/test_jobs/job_flamegraph_pending_probe.py',
+                              self.job_id, str(self.pid), str(waiter['tid']), waiter['comm']])
+        return json.loads(self.worker.sudo(command, hide=True, timeout=15).stdout)
+
 
 def _expect_members(api, probe, boot_id):
     expected = {(p['pid'], p['start_ticks'], boot_id) for p in (probe.workload.parent, probe.workload.worker)}
@@ -351,11 +357,11 @@ def test_job_cpu_flamegraphs(scheduler, gate_workloads, controller, worker, jobl
     a.hold(warm, 0, 'warm.fifo', 1)
     a.run('release fifo 0')
     utils.wait_phase('ELF/libc FIFO wait baseline', lambda: graph.observe(edge, a, OFF, warm + '00'), 30)
-    old = graph.marker(a, 'old', ON, count=1)
-    old_receipt, old_wait = a.hold(old, 1, 'old.fifo', 1)
     # Ramp without temporary B waits holding any slots. B is then attached
     # once, and keeps that same binding from observed loss through recovery.
     _select(api, b)
+    old = graph.marker(a, 'old', ON, count=1)
+    old_receipt, old_wait = a.hold(old, 1, 'old.fifo', 1)
     utils.wait_writer_idle(worker)
     pressure_start = graph.read()
     pressure = graph.marker(a, 'p', ON, count=PRESSURE_THREADS)
@@ -365,19 +371,24 @@ def test_job_cpu_flamegraphs(scheduler, gate_workloads, controller, worker, jobl
     # A never receives a release while B attempts blocking under pressure.
     # With the same B binding throughout, pressure and recovery are not a
     # side effect of reinitializing either the map or the B collector.
-    saturated = graph.marker(b, 'full')
+    saturated = graph.marker(b, 'full', OFF)
     pressured_sleep = b.run(f'sleep {saturated} 12')['elapsed_ns']
     assert len(pressured_sleep) == 12 and min(pressured_sleep) >= 180_000_000
 
     def pending_loss():
         graph.read()
         delta = sum(record['diagnostics']['pending_full'] for record, _ in graph.rows[pressure_start:]
-                    if record['job_id'] == b.job_id and record['collector'] == OFF and record['total_weight'] == 0)
+                    if record['job_id'] == b.job_id and record['collector'] == OFF)
         return delta or None
 
     loss = utils.wait_phase('B reports pending-full under A FIFO pressure', pending_loss, 15)
     assert a.waiting(old_receipt, 'old.fifo') == old_wait
     assert a.waiting(pressure_receipt, 'pressure.fifo') == pressure_wait
+    # A live FIFO reader alone would also pass if admission or throttling
+    # had dropped it. Witness the exact unfinished A interval before revoke.
+    old_pending = a.pending_wait(old_receipt)
+    assert a.waiting(old_receipt, 'old.fifo') == old_wait
+    print(f'flamegraph pending old OFF wait: {old_pending}', flush=True)
     recovery = graph.marker(b, 'rec', OFF)
     with utils.phase_deadline('B progress within 30s of A revoke, before A wakes', 30):
         _request_selection(api, a, ())

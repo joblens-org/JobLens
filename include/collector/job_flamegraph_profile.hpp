@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <istream>
 #include <map>
 #include <optional>
@@ -28,6 +29,15 @@ struct Options {
 
     static Options parse(const nlohmann::json& cfg);
 };
+
+using VerifiedMembers = std::map<uint32_t, uint64_t>;
+// The caller has disarmed this job. Publish the complete new set before
+// activating; errors release installed keys (except failed deletes, tracked
+// for retry). Bound the input to the job's verified-member limit.
+void replace_members(VerifiedMembers& installed, const VerifiedMembers& wanted,
+                     const std::function<void(uint32_t, uint64_t)>& put,
+                     const std::function<void(uint32_t)>& remove,
+                     const std::function<void()>& activate);
 
 std::vector<int> online_cpus(std::string_view text);
 bool eligible_member(int pid, uint64_t start_ticks, std::string_view boot,
