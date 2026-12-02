@@ -824,14 +824,15 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
         reasons.push_back("slurm cluster namespace unresolved (SLURM_CLUSTER_NAME unavailable)");
     attributes.clusterName = job.clusterName;
 
-    std::vector<pid_t> effective_pids = pids;
+    // Pids: a job-scoped step cgroup answers for the whole execution. Without
+    // one the manager's subtree is the scope: the step daemon's descendants
+    // (a wrapper process's child is still this job), never the process table
+    // and never a shared daemon cgroup. Only the readable step cgroup makes
+    // the set authoritative; a subtree read is always partial evidence.
+    std::vector<pid_t> effective_pids =
+        cgroup_path.empty() ? read_proc_descendants(env.proc_root, stepd_pid) : pids;
     std::vector<pid_t> cgroup_pids;
     std::string cgroup_error;
-    // Pids start as the stepd's children, which may be incomplete (a child
-    // created after this read, or an unreadable stepd). A readable step cgroup
-    // answers for the whole scope — an empty list included — and is the only
-    // thing that makes the set authoritative; an unreadable cgroup leaves it
-    // partial, and an incomplete pid identity below clears it again.
     if (!cgroup_path.empty()) {
         if (read_cgroup_members(cgroup_path, cgroup_pids, cgroup_error)) {
             execution.pid_identities_authoritative = true;
