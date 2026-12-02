@@ -443,6 +443,7 @@ void TimerScheduler::serviceLoop()
         }
 
         auto timer = state_->deadlines.begin()->second;
+        const auto popped_next = state_->deadlines.begin()->first.first;
         state_->deadlines.erase(state_->deadlines.begin());
         ++state_->wakeups;
         if (timer->canceled) continue;
@@ -469,11 +470,19 @@ void TimerScheduler::serviceLoop()
             ++current.skipped;
             ++state_->skipped;
         }
-        if (repeat) {
-            current.next = Clock::now() + interval;
-            state_->deadlines.emplace(std::make_pair(current.next, id), it->second);
-        } else if (!accepted) {
-            state_->timers.erase(it);
+        // A trigger/reschedule that ran while this dispatch was outside the
+        // lock already installed the timer's one live deadline. Re-arming here
+        // would add a second entry for the same timer (the deadline map is
+        // keyed by time, not by timer), so a later trigger could leave several
+        // pending deadlines and the same timer could be dispatched twice.
+        const bool rescheduled = current.next != popped_next;
+        if (!rescheduled) {
+            if (repeat) {
+                current.next = Clock::now() + interval;
+                state_->deadlines.emplace(std::make_pair(current.next, id), it->second);
+            } else if (!accepted) {
+                state_->timers.erase(it);
+            }
         }
 
         // Under overload every deadline can remain due. Release the timing
