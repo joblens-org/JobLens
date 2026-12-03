@@ -1115,6 +1115,29 @@ def test_v2_job_create_conflict_maps_to_409(install_core) -> None:
     assert response.get_json()["code"] == "already_exists"
 
 
+def test_v2_job_create_incomplete_identity_maps_to_400(install_core) -> None:
+    """A typed registration without its canonical namespace is caller data,
+    not a service outage: the Core's incomplete_identity must surface as 400."""
+    install_core(response={
+        "status": "error",
+        "code": "incomplete_identity",
+        "message": "a manual slurm registration requires a non-empty cluster namespace",
+    })
+
+    response = _app().test_client().post(
+        "/joblens/v2/jobs",
+        json={
+            "type": "job.slurm",
+            "JobPIDs": [1235],
+            "Lens": ["cpumem_collector"],
+            "sub_attr": {"job_id": 42, "step_id": 0},
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.get_json()["code"] == "incomplete_identity"
+
+
 def test_v2_job_erase_and_stop_are_distinct(install_core) -> None:
     fake = install_core(response={"status": "success", "mode": "stop"})
     client = _app().test_client()

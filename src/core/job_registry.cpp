@@ -142,7 +142,12 @@ JobStore::WriteOp identity_op(JobStore::WriteOp::Kind kind, uint64_t job_id,
     return op;
 }
 
-// Screen native fields here; adapters screen structured namespaces below.
+std::vector<std::string> normalized_selection(std::vector<std::string> names)
+{
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
+}
 
 }  // namespace
 
@@ -170,25 +175,37 @@ public:
         return *this;
     }
 
-    // PutRecord plus the record's i: entry, published together. The facts may
-    // not name a job on the manual-registration path, so the entry is written
-    // only when the derived key is complete.
-    RecordTxn& putIndexed(JobRecord record)
+    // A fact update can complete the identity of an existing row. The
+    // row and any change in index ownership are one batch.
+    bool commitUpdate(const JobRecord& previous, JobRecord record)
     {
         const uint64_t job_id = record.job.JobID;
-        std::string index_key;
-        std::optional<SchedulerKey> key = registry_.keyOf(record.job);
-        if (key) {
-            index_key = key->index_key();
-            record.index_key = index_key;
+        const auto key = registry_.keyOf(record.job);
+        const auto index = key ? key->index_key() : std::string{};
+        if (index != previous.index_key) {
+            if (!key) {
+                error_ = "identity_index_mismatch";
+                return false;
+            }
+            if (const auto owner = registry_.ownRecordByKey(*key);
+                owner && owner->job.JobID != job_id) {
+                error_ = "identity_conflict";
+                return false;
+            }
+            if (!previous.index_key.empty()) {
+                const auto old_key = registry_.keyOf(previous.job);
+                if (!old_key || old_key->index_key() != previous.index_key) {
+                    error_ = "identity_index_mismatch";
+                    return false;
+                }
+                indexRelease(*old_key, job_id);
+            }
+            indexPut(*key, job_id);
+            record.index_key = index;
         }
-        put(std::move(record));
-        if (key) {
-            index_put_.emplace_back(std::move(index_key), job_id);
-            ops_.push_back(
-                identity_op(JobStore::WriteOp::PutIdentity, job_id, std::move(*key)));
-        }
-        return *this;
+        touch(job_id);
+        replace(std::move(record));
+        return commit();
     }
 
     // PutRecord whose image replaces an existing map entry only: a row that is
@@ -840,7 +857,8 @@ std::optional<JobRegistry::RefreshedEvidence> JobRegistry::applyRefreshedRecord(
         // The refresh read ran unlocked: the record may have moved on. Re-read
         // the current image and decide from it, never from the snapshot.
         const auto current = ownRecord(snapshot.job.JobID);
-        if (!current || current->state == RecordState::Closing) return std::nullopt;
+        if (!current || current->first_seen_us != snapshot.first_seen_us ||
+            current->state == RecordState::Closing) return std::nullopt;
 
         // A newer observation committed while this pass was reading: its facts
         // win and its evidence is fresher than this pass' verdict.
@@ -850,23 +868,9 @@ std::optional<JobRegistry::RefreshedEvidence> JobRegistry::applyRefreshedRecord(
             return std::nullopt;
         }
 
-        // A refresh never moves identity: the record keeps the facts it was
-        // created with. The derived key is only the merge's comparison anchor,
-        // so it must resolve; a row whose facts and index cache disagree is
-        // left untouched instead of being silently re-indexed.
-        const std::optional<SchedulerKey> stored_key = keyOf(current->job);
-        if (!stored_key && !current->index_key.empty()) {
-            spdlog::warn("JobRegistry: JobID {} carries an index entry its facts no "
-                         "longer resolve; refusing to refresh it",
-                         current->job.JobID);
-            return std::nullopt;
-        }
-        const SchedulerKey merge_key = stored_key ? *stored_key : SchedulerKey{};
-
         JobRecord updated;
-        const auto result = mergeDiscoveredJob(*current, refreshed, merge_key,
-                                               current->job.JobID, now_us(), updated,
-                                               MergeKind::Refresh);
+        const auto result = mergeJobUpdate(*current, refreshed, now_us(), updated,
+                                           MergeKind::Refresh);
         if (!result.ok) {
             {
                 std::lock_guard<std::mutex> lock(hb_mtx_);
@@ -890,9 +894,7 @@ std::optional<JobRegistry::RefreshedEvidence> JobRegistry::applyRefreshedRecord(
         }
 
         RecordTxn txn(*this, "refresh job evidence", /*durable=*/false);
-        txn.touch(current->job.JobID);
-        txn.replace(std::move(updated));
-        if (!txn.commit()) {
+        if (!txn.commitUpdate(*current, std::move(updated))) {
             {
                 std::lock_guard<std::mutex> lock(hb_mtx_);
                 ++hb_refresh_failures_;
@@ -2122,8 +2124,7 @@ void JobRegistry::remove_job_from_kernel(const Job& job, bool& ok, std::string& 
 }
 
 // ---------------------------------------------------------------------------
-// Registration (the manual path — deliberately separate from the
-// discovery upsert: manual input has no execution evidence to merge)
+// Registration and manual upsert
 // ---------------------------------------------------------------------------
 
 JobRegistry::BuiltRecord JobRegistry::buildJobRecord(
@@ -2149,20 +2150,7 @@ JobRegistry::BuiltRecord JobRegistry::buildJobRecord(
     projectRecordFacts(record.job);
 
     ExecutionEvidence& execution = record.job.execution;
-    if (!execution.pid_identities.empty()) {
-        execution.pid_identities = normalized_pid_identities(std::move(execution.pid_identities));
-    } else if (!pids_of(record.job).empty()) {
-        // No observation behind this registration: bind the pids it names to
-        // the processes that hold them NOW. A bare number is not an execution
-        // identity — recording the start ticks lets the kernel path verify the
-        // same process later instead of trusting a recycled number.
-        const std::string boot_id = read_boot_id();
-        for (const auto pid : pids_of(record.job)) {
-            const auto ticks = read_process_start_ticks(pid);
-            execution.pid_identities.push_back(ProcessIdentity{
-                pid, ticks.value_or(0), ticks.has_value() ? boot_id : std::string{}});
-        }
-    }
+    execution.pid_identities = normalized_pid_identities(std::move(execution.pid_identities));
 
     BuiltRecord built;
     built.record = std::move(record);
@@ -2252,8 +2240,26 @@ UpsertResult JobRegistry::createManualJob(Job& job) {
     // evidence, BEFORE the record is built, so kernel attribution's first
     // activation already has a cgroup mapping and the refresh pass sees the
     // whole scope instead of the named pids.
-    if (ISchedulerAdapter* const adapter = namespaceAdapterOf(job))
+    if (ISchedulerAdapter* const adapter = namespaceAdapterOf(job)) {
         adapter->deriveExecutionFacts(job);
+        // clusterName (plus the native id and step) is the query contract: a
+        // typed row without a canonical identity can never be matched by a
+        // native selector, and every ES sample it writes is filtered out by
+        // the logical cluster name. Refuse the create instead of persisting an
+        // invisible record — the caller can supply the namespace or fix the
+        // member environment, and the failure is visible instead of silent.
+        if (!keyOf(job)) {
+            spdlog::error("JobRegistry: refusing manual '{}' registration for native job '{}': "
+                          "the identity is incomplete (cluster namespace '{}')",
+                          adapter->name(), job.JobNativeID, job.clusterName);
+            result.fail(RegistrationError::IncompleteIdentity,
+                        "a manual " + adapter->name() +
+                            " registration requires a non-empty cluster namespace; "
+                            "the request did not carry one and the member process "
+                            "did not expose it");
+            return result;
+        }
+    }
     const auto id = reserveJobId(job.JobID, error);
     if (!id) {
         spdlog::error("JobRegistry: durable JobID allocation failed, refusing to register the "
@@ -2366,8 +2372,8 @@ JobRegistry::ManualTarget JobRegistry::manualUpdateTarget(
         if (record.job.JobID == kSystemSentinelJobId) continue;
         const auto record_key = keyOf(record.job);
         // The structured namespace facts decide whether a typed match is the
-        // same job. Unknown components can survive target screening, but
-        // UPDATE never adopts a new namespace into the creation snapshot.
+        // same job. Unknown components can survive target screening;
+        // only evidence for the same execution can complete them.
         const bool typed_match = ownHasActive(record.job.JobID) &&
                                  matches_job(matcher, record.job);
         if (!typed_match) continue;
@@ -2455,7 +2461,12 @@ nlohmann::json JobRegistry::addOrUpdateManualJob(const Job& job,
         }
     }
 
-    const ManualTarget target = manualUpdateTarget(job, identity_selector);
+    Job requested = job;
+    if (identity_selector) {
+        adoptNamespaceAliases(requested, identity_selector->clusterName, identity_selector->clusterTag);
+        projectRecordFacts(requested);
+    }
+    const ManualTarget target = manualUpdateTarget(requested, identity_selector);
     if (target.kind == ManualTarget::Kind::Closing) {
         nlohmann::json out;
         out["status"] = "error";
@@ -2474,27 +2485,10 @@ nlohmann::json JobRegistry::addOrUpdateManualJob(const Job& job,
     }
     if (target.kind == ManualTarget::Kind::Update) {
         if (create_only) return already_exists(target.record.job.JobID, target.record.revision);
-        Job claimed_job = job;
-        if (identity_selector) {
-            // The selector's namespace folds into the typed facts (already
-            // proven compatible above), then the common fields render.
-            adoptNamespaceAliases(claimed_job, identity_selector->clusterName,
-                                  identity_selector->clusterTag);
-            projectRecordFacts(claimed_job);
-        }
-        return updateManualInstance(target.record, claimed_job, request);
+        return updateManualInstance(target.record, requested, request);
     }
 
-    // CREATE branch: the manual registration, verbatim. An empty
-    // collector list is a CREATE-only rejection — an UPDATE with no
-    // collectors is a valid no-op and keeps its creation metadata.
-    Job create_job = job;
-    if (identity_selector) {
-        adoptNamespaceAliases(create_job, identity_selector->clusterName,
-                              identity_selector->clusterTag);
-        projectRecordFacts(create_job);
-    }
-    const auto created = createManualJob(create_job);
+    const auto created = createManualJob(requested);
     if (!created.ok) {
         // A refused create answers with its typed code so the trigger maps a
         // real status (409 already_exists / 400 invalid_collectors / the
@@ -2505,11 +2499,11 @@ nlohmann::json JobRegistry::addOrUpdateManualJob(const Job& job,
             // Name the instance the request collided with when the registry
             // can still see it: the explicit id first, then the identity
             // index (the create race loser's row).
-            if (create_job.JobID != 0) {
-                if (const auto existing = ownRecord(create_job.JobID))
+            if (requested.JobID != 0) {
+                if (const auto existing = ownRecord(requested.JobID))
                     return already_exists(existing->job.JobID, existing->revision);
             }
-            if (const auto key = keyOf(create_job)) {
+            if (const auto key = keyOf(requested)) {
                 if (const auto existing = ownRecordByKey(*key))
                     return already_exists(existing->job.JobID, existing->revision);
             }
@@ -2522,8 +2516,8 @@ nlohmann::json JobRegistry::addOrUpdateManualJob(const Job& job,
     nlohmann::json out;
     out["status"] = "success";
     // JobID is the decimal string form: uint64-safe for JavaScript consumers.
-    out["JobID"] = format_job_id(create_job.JobID);
-    if (const auto record = jobRecord(create_job.JobID)) {
+    out["JobID"] = format_job_id(requested.JobID);
+    if (const auto record = jobRecord(requested.JobID)) {
         out["revision"] = record->revision;
         out["mode"] = to_string(record->selection.mode());
         out["desired_collectors"] = record->selection.effectiveCollectors();
@@ -2535,61 +2529,68 @@ nlohmann::json JobRegistry::updateManualInstance(const JobRecord& target, const 
                                                  const nlohmann::json& request) {
     const uint64_t job_id = target.job.JobID;
 
-    // Re-add only changes selection. Metadata and execution evidence remain
-    // the creation/source snapshot; namespace claims cannot rebind that image.
+    if (joblens::in_mutation_gate()) {
+        return {{"status", "error"}, {"code", "reentrant_mutation"},
+                {"message", "manual upsert is not allowed from a collection mutation"}};
+    }
+    std::string bad_collector;
+    if (!validate_collectors(job.CollectorNames, bad_collector)) {
+        return {{"status", "error"}, {"code", "unknown_collector"},
+                {"msg", "unknown collector name: " + bad_collector}};
+    }
+
+    Job observed;
+    if (const auto* adapter = namespaceAdapterOf(job))
+        observed = adapter->readManualFacts(job, target.job);
+    observed.CollectorNames = job.CollectorNames;
+    JobRecord accepted;
+    bool changed = false;
     {
         std::lock_guard<std::mutex> mutation_lock(mutation_mtx_);
         const auto record = ownRecord(job_id);
-        if (!record) {
+        if (!record || record->first_seen_us != target.first_seen_us) {
             return {{"status", "error"}, {"msg", "instance vanished while updating"}};
         }
         if (record->state == RecordState::Closing) {
             return {{"status", "error"}, {"code", "instance_closing"},
                     {"message", "the instance is closing and rejects manual re-add"}};
         }
+        if ((manager_of(observed).complete() || !pid_identities_of(observed).empty()) &&
+            !namespace_facts_compatible(namespaceFactsOf(observed), namespaceFactsOf(record->job))) {
+            return {{"status", "error"}, {"code", "namespace_conflict"},
+                    {"message", "local execution evidence contradicts the recorded namespace"}};
+        }
+
+        const auto result = mergeJobUpdate(*record, observed, now_us(), accepted, MergeKind::Manual);
+        if (!result.ok) {
+            return {{"status", "error"}, {"code", result.error}, {"message", result.message}};
+        }
         const auto requested = namespaceFactsOf(job);
-        const auto recorded = namespaceFactsOf(record->job);
+        const auto recorded = namespaceFactsOf(accepted.job);
         bool matches = requested.size() == recorded.size();
         for (size_t i = 0; matches && i < requested.size(); ++i) {
             if (!requested[i].empty() && requested[i] != recorded[i]) matches = false;
         }
         if (!matches) {
             return {{"status", "error"}, {"code", "namespace_conflict"},
-                    {"message", "manual re-add cannot change the creation namespace"}};
+                    {"message", "manual re-add has no matching execution evidence for the namespace"}};
+        }
+        changed = result.disposition == UpsertDisposition::Updated;
+        if (changed) {
+            RecordTxn txn(*this, "update manual job", /*durable=*/false);
+            if (!txn.commitUpdate(*record, accepted)) {
+                const auto* code = txn.error() == "identity_conflict" ? "namespace_conflict" :
+                                                                          "store_unavailable";
+                return {{"status", "error"}, {"code", code}, {"msg", txn.error()}};
+            }
         }
     }
-
-    // Collectors: union into the existing manual selection, never a wholesale
-    // replace; an empty request list leaves the record untouched.
-    std::optional<CollectionTargetOutcome> selection_outcome;
-    if (!job.CollectorNames.empty()) {
-        std::vector<std::string> merged;
-        if (const auto current = ownSelection(job_id); current.manual.has_value())
-            merged = *current.manual;
-        for (const auto& name : job.CollectorNames) {
-            if (std::find(merged.begin(), merged.end(), name) == merged.end())
-                merged.push_back(name);
-        }
-        CollectionRequest command;
-        command.targets = {job_id};
-        command.collectors = std::move(merged);
-        const auto outcome = setCollectors(command);
-        if (!outcome.ok) {
-            nlohmann::json out;
-            out["status"] = "error";
-            out["code"] = to_string(outcome.error);
-            out["msg"] = outcome.message;
-            return out;
-        }
-        selection_outcome = outcome.targets.front();
-    }
+    if (changed || !job.CollectorNames.empty()) wake_runtime();
 
     // Response in the add response shape.
-    const auto record = ownRecord(job_id);
-    const auto selection = record ? record->selection : ownSelection(job_id);
+    const auto& selection = accepted.selection;
     const auto actual = actualCollection(job_id);
-    const uint64_t revision = record ? record->revision : 0;
-    const bool changed = selection_outcome.has_value() && selection_outcome->changed;
+    const uint64_t revision = accepted.revision;
 
     nlohmann::json out;
     out["status"] = "success";
@@ -2630,7 +2631,7 @@ nlohmann::json JobRegistry::updateManualInstance(const JobRecord& target, const 
             out["ignored_job_id_hint"] = format_job_id(hint_value);
             spdlog::warn("JobRegistry: manual upsert for native job '{}' carried JobID {} "
                          "as a compatibility hint; resolved to job instance {}",
-                         record ? record->job.JobNativeID : job.JobNativeID, hint_value,
+                         accepted.job.JobNativeID, hint_value,
                          job_id);
         }
     }
@@ -3117,12 +3118,11 @@ void JobRegistry::applyRecovered(const std::vector<JobRecord>& adopted,
 // durable write and no publish (moved verbatim from the store). The
 // register/merge semantics of a repeated identity live here, so every caller
 // gets the same result.
-UpsertResult JobRegistry::mergeDiscoveredJob(const JobRecord& stored, const Job& job,
-                                           const SchedulerKey& key,
-                                           uint64_t job_id, int64_t observed_at,
-                                           JobRecord& updated_out, MergeKind kind) {
+UpsertResult JobRegistry::mergeJobUpdate(const JobRecord& stored, const Job& job,
+                                         int64_t observed_at, JobRecord& updated_out,
+                                         MergeKind kind) {
     UpsertResult result;
-    result.job_id = job_id;
+    result.job_id = stored.job.JobID;
     result.revision = stored.revision;
 
     const ProcessIdentity manager = manager_of(job);
@@ -3138,20 +3138,23 @@ UpsertResult JobRegistry::mergeDiscoveredJob(const JobRecord& stored, const Job&
         result.message = "the instance is removing and no longer accepts observations";
         return result;
     }
-    if (!stored.index_key.empty() && stored.index_key != key.index_key()) {
+    const auto stored_key = keyOf(stored.job);
+    if (!stored.index_key.empty() && (!stored_key || stored.index_key != stored_key->index_key())) {
         result.disposition = UpsertDisposition::Conflict;
         result.code = RegistrationError::IdentityIndexMismatch;
         result.error = "identity_index_mismatch";
         result.message = "the identity index and the stored record disagree";
         spdlog::error("JobRegistry: identity index for JobID {} does not match the stored "
-                      "record; refusing to merge", job_id);
+                      "record; refusing to merge", stored.job.JobID);
         return result;
     }
     // Out-of-order commits: an older source read must never overwrite newer
     // facts. read_order is process-monotonic and assigned before reading, so a
     // late scan loses to an event that was committed first.
-    if (stored.job.execution.read_order != 0 && job.execution.read_order != 0 &&
-        job.execution.read_order < stored.job.execution.read_order) {
+    const bool manual = kind == MergeKind::Manual;
+    const bool older = job.execution.read_order != 0 &&
+        job.execution.read_order < stored.job.execution.read_order;
+    if (older && !manual) {
         result.ok = true;
         result.disposition = UpsertDisposition::Unchanged;
         result.message = "older source read order; newer facts kept";
@@ -3167,7 +3170,7 @@ UpsertResult JobRegistry::mergeDiscoveredJob(const JobRecord& stored, const Job&
         result.error = "execution_manager_conflict";
         result.message = "a different live execution owns this identity";
         spdlog::warn("JobRegistry: observation for '{}' carries a different live manager "
-                     "than JobID {}; not merged", key.job_native_id, job_id);
+                      "than JobID {}; not merged", stored.job.JobNativeID, stored.job.JobID);
         return result;
     }
 
@@ -3178,39 +3181,30 @@ UpsertResult JobRegistry::mergeDiscoveredJob(const JobRecord& stored, const Job&
     // verdict stay with their owners.
     const bool observation = kind == MergeKind::Observation;
     if (observation) updated.source = FactSource::Discovery;
-    // Group backfill is limited to missing group fields in this execution;
-    // unrelated scheduler metadata remains the creation snapshot.
-    const bool groups_changed = fill_missing_groups(updated.job, job);
-    // A refresh may have DERIVED an execution-scope fact the record never
-    // carried (a registration made before its member pid was readable). The
-    // adapter completes only empty slots, so identity, namespace and every
-    // existing value stay frozen; a completion is persisted like any other
-    // change so kernel attribution's reconcile can map the cgroup.
     bool facts_completed = false;
-    if (!observation) {
+    const bool binds_known_identity = kind == MergeKind::Refresh &&
+        stored_key && !stored_manager.complete() && manager.complete() &&
+        std::none_of(pid_identities_of(stored.job).begin(), pid_identities_of(stored.job).end(),
+                     [](const ProcessIdentity& pid) { return pid.complete(); });
+    if (!older && (same_execution(stored.job.execution, job.execution) || binds_known_identity)) {
         if (ISchedulerAdapter* const adapter = namespaceAdapterOf(updated.job))
-            facts_completed = adapter->completeRefreshedFacts(updated.job, job);
+            facts_completed = adapter->mergeMissingFacts(updated.job, job);
     }
-    updated.job.CollectorNames.clear();   // intent lives in selection
-    // Keep stored execution evidence until the manager/pid identity rules below
-    // decide which observed evidence can replace it.
-    updated.last_seen_us = observed_at;
-    const bool execution_became_complete =
-        !manager_of(stored.job).complete() && manager.complete();
-    // The record's one evidence copy rides the Job: the discovery execution
-    // group (normalized) replaces the stored one under the same rules. The
-    // ordering token advances with every accepted observation so the
-    // stale-pass guard compares against the newest read, not the first.
-    ExecutionEvidence& updated_evidence = updated.job.execution;
-    if (manager.complete()) updated_evidence.manager = manager;
-    updated_evidence.read_order = job.execution.read_order;
-    // Nonempty input replaces the set even when only partially known. An
-    // empty input clears it only when the source confirms it is authoritative.
-    if (!processes.empty()) {
-        updated_evidence.pid_identities = normalized_pid_identities(processes);
-    } else if (pid_identities_authoritative) {
-        updated_evidence.pid_identities.clear();
+    if (!manual) {
+        updated.last_seen_us = observed_at;
+        ExecutionEvidence& evidence = updated.job.execution;
+        if (manager.complete()) evidence.manager = manager;
+        evidence.read_order = job.execution.read_order;
+        // Confirmed empty membership clears the set; missing evidence does not.
+        if (!processes.empty() || pid_identities_authoritative)
+            evidence.pid_identities = normalized_pid_identities(processes);
+    } else if (!job.CollectorNames.empty()) {
+        auto names = updated.selection.manual.value_or(std::vector<std::string>{});
+        names.insert(names.end(), job.CollectorNames.begin(), job.CollectorNames.end());
+        updated.selection.manual = normalized_selection(std::move(names));
     }
+    if (manual && facts_completed && job.execution.read_order != 0)
+        updated.job.execution.read_order = job.execution.read_order;
 
     // A positive observation re-admits a record whose liveness could not be
     // verified. Unverified is not a lifecycle state. A refresh carries no such
@@ -3222,8 +3216,8 @@ UpsertResult JobRegistry::mergeDiscoveredJob(const JobRecord& stored, const Job&
     // is identical, so the next load rebuilds its evidence instead of treating
     // it as an operator binding.
     const bool provenance_changed = updated.source != stored.source;
-    const bool changed = recovered || provenance_changed || groups_changed ||
-        facts_completed ||
+    const bool changed = recovered || provenance_changed || facts_completed ||
+        !(stored.selection == updated.selection) ||
         manager_of(stored.job) != manager_of(updated.job) ||
         pid_identities_of(stored.job) != pid_identities_of(updated.job);
     if (!changed) {
@@ -3239,7 +3233,8 @@ UpsertResult JobRegistry::mergeDiscoveredJob(const JobRecord& stored, const Job&
     result.ok = true;
     result.disposition = UpsertDisposition::Updated;
     result.revision = updated.revision;
-    result.execution_became_complete = execution_became_complete;
+    result.execution_became_complete =
+        !manager_of(stored.job).complete() && manager_of(updated.job).complete();
     updated_out = std::move(updated);
     return result;
 }
@@ -3528,7 +3523,12 @@ UpsertResult JobRegistry::upsertObservedJob(const Job& job,
                     return result;
                 }
                 JobRecord updated;
-                result = mergeDiscoveredJob(stored, job, *key, job_id, observed_at, updated);
+                if (stored.index_key != index_key) {
+                    result.fail(RegistrationError::IdentityIndexMismatch,
+                                "the identity lookup and the stored record disagree");
+                    return result;
+                }
+                result = mergeJobUpdate(stored, job, observed_at, updated, MergeKind::Observation);
                 if (!result.ok) return result;
                 if (result.disposition == UpsertDisposition::Unchanged) {
                     // The facts did not move, but the observed image still
@@ -3542,9 +3542,7 @@ UpsertResult JobRegistry::upsertObservedJob(const Job& job,
                     // A failed or ambiguous write publishes nothing (the latch
                     // fences the row).
                     RecordTxn txn(*this, "update job facts", /*durable=*/false);
-                    txn.touch(job_id);
-                    txn.put(std::move(updated));
-                    if (!txn.commit()) {
+                    if (!txn.commitUpdate(stored, std::move(updated))) {
                         result.ok = false;
                         result.code = RegistrationError::StoreWriteFailed;
                         result.error = "store_write_failed";
@@ -3684,13 +3682,6 @@ CollectionSelection JobRegistry::selectionRecord(uint64_t jobID) const {
 }
 
 namespace {
-
-std::vector<std::string> normalized_selection(std::vector<std::string> names)
-{
-    std::sort(names.begin(), names.end());
-    names.erase(std::unique(names.begin(), names.end()), names.end());
-    return names;
-}
 
 std::vector<uint64_t> deduplicated_targets(std::vector<uint64_t> ids)
 {

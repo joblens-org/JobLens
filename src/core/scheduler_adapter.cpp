@@ -28,6 +28,19 @@ NamespaceFacts ISchedulerAdapter::namespaceFacts(const Job& job) const
     return {job.clusterName, job.clusterTag};
 }
 
+bool ISchedulerAdapter::matchesObservation(const Job& job, const Job& observed) const
+{
+    // Condor uses a compound native ID; the typed matcher compares its pair.
+    // The matcher likewise compares Slurm's typed job and step (including 0).
+    return matches_job(duplicateMatcher(job), observed) &&
+           namespace_facts_compatible(namespaceFacts(job), namespaceFacts(observed));
+}
+
+Job ISchedulerAdapter::readManualFacts(const Job&, const Job&) const
+{
+    return {};
+}
+
 pid_t ISchedulerAdapter::firstPid(const Job& job)
 {
     for (const auto& pid_identity : pid_identities_of(job)) {

@@ -24,9 +24,11 @@
 #include "common/config.hpp"
 #include "core/status_provider.hpp"
 #include "core/job_registry.hpp"
+#include "core/rpc/rpc_common.hpp"
 #include "core/scheduler_adapter.hpp"
 #include "job_watcher/condor_adapter.hpp"
 #include "job_watcher/condor_job_watcher.hpp"
+#include "job_watcher/slurm_job_watcher.hpp"
 #include "job_fixture.h"
 #include "collection_runtime_fixture.hpp"
 #include "job_fixture.h"
@@ -327,6 +329,434 @@ void manual_condor_create_derives_execution_facts(const std::string& base)
     pass_case("CONDOR-FACTS",
               "a manual condor create derives the starter pid and slot cgroup from "
               "the member pid, so kernel attribution and refresh see the whole scope");
+}
+
+// A manual Slurm registration (the legacy trigger payload) names only the native
+// job/step and the member pids: it carries no namespace or user/group metadata.
+// The adapter must fill every query-contract field it can read from the job
+// process environment before the record is built. Without the cluster name the
+// row can never be matched by a native selector, and every ES sample it writes
+// is invisible to queries filtered by the logical cluster name.
+void manual_slurm_create_derives_query_contract(const std::string& base)
+{
+    const std::filesystem::path root = fresh_dir(base, "manual-slurm-namespace");
+    const std::filesystem::path proc = root / "proc";
+
+    const auto write_text = [](const std::filesystem::path& path, const std::string& text) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("cannot write " + path.string());
+        out << text;
+    };
+    const auto stat_line = [](pid_t pid, const std::string& comm, pid_t ppid,
+                              std::uint64_t start_ticks) {
+        std::string line = std::to_string(pid) + " (" + comm + ") S " + std::to_string(ppid);
+        for (int field = 5; field <= 21; ++field) line += " 0";
+        line += " " + std::to_string(start_ticks) + " 4096 200 0 0 0 0 0 0 0 0 0 0 0\n";
+        return line;
+    };
+
+    write_text(proc / "sys" / "kernel" / "random" / "boot_id", "boot-slurm-fixture\n");
+    write_text(proc / "999991" / "stat", stat_line(999991, "python3", 1, 7510));
+    std::string cmdline = "python3";
+    cmdline.push_back('\0');
+    cmdline += "-f";
+    cmdline.push_back('\0');
+    write_text(proc / "999991" / "cmdline", cmdline);
+    std::string environ = "SLURM_CLUSTER_NAME=slurm-fixture";
+    environ.push_back('\0');
+    environ += "SLURM_JOB_ID=871757";
+    environ.push_back('\0');
+    environ += "SLURM_JOB_USER=zhuyf";
+    environ.push_back('\0');
+    environ += "SLURM_JOB_NAME=train";
+    environ.push_back('\0');
+    environ += "SLURM_JOB_PARTITION=gpu";
+    environ.push_back('\0');
+    environ += "SLURM_JOB_ACCOUNT=higgsgpu";
+    environ.push_back('\0');
+    environ += "SLURM_JOB_GID=0";
+    environ.push_back('\0');
+    write_text(proc / "999991" / "environ", environ);
+
+    // A second member without SLURM_CLUSTER_NAME: the create must fail closed
+    // instead of persisting a row no cluster-name query can find.
+    write_text(proc / "999992" / "stat", stat_line(999992, "python3", 1, 7511));
+    write_text(proc / "999992" / "cmdline", cmdline);
+    std::string no_cluster = "SLURM_JOB_USER=zhuyf";
+    no_cluster.push_back('\0');
+    no_cluster += "SLURM_JOB_ACCOUNT=higgsgpu";
+    no_cluster.push_back('\0');
+    write_text(proc / "999992" / "environ", no_cluster);
+
+    JobRegistryOptions options;
+    options.db_path = fresh_dir(base, "manual-slurm-namespace-db");
+    options.test_static_registry = true;
+    options.enable_pid_tracker = false;
+    options.register_rpc = false;
+    JobRegistry registry(options);
+    registry.setCollectorValidator(nullptr);
+
+    auto* adapter = const_cast<ISchedulerAdapter*>(registry.adapterNamed("slurm"));
+    check(adapter != nullptr, "the registry must build the slurm facts adapter");
+    auto* watcher = dynamic_cast<SlurmJobWatcher*>(&adapter->source());
+    check(watcher != nullptr, "the slurm adapter must expose its watcher");
+    DiscoveryEnvironment environment;
+    environment.proc_root = proc.string();
+    watcher->set_discovery_environment(environment);
+
+    // Drive the exact legacy entry: the trigger forwards the JSON object to
+    // jobs/upsert, which parses it here and derives the legacy selector before
+    // the create. No hand-built Job and no test-only shortcut.
+    check(std::getenv("SLURM_CLUSTER_NAME") == nullptr,
+          "manual slurm namespace: the test process must not carry SLURM_CLUSTER_NAME");
+    const nlohmann::json request = {
+        {"type", "job.slurm"},
+        {"JobPIDs", {999991}},
+        {"Lens", {"cpumem_collector"}},
+        {"sub_attr", {{"job_id", 871757}, {"step_id", 0}}},
+    };
+    Job job;
+    joblens::rpc::parseJobRequest(request, job, registry);
+    const auto selector = joblens::rpc::legacy_add_selector(job, registry);
+    check(!selector.has_value(),
+          "the legacy payload must not resolve a native selector before derivation");
+    const auto created = registry.addOrUpdateManualJob(job, request, selector);
+    check(created.value("status", "") == "success",
+          "the manual slurm create must succeed: " + created.dump());
+    const auto id = std::stoull(created.value("JobID", std::string{}));
+    const auto record = registry.jobRecord(id);
+    check(record.has_value(), "the created slurm record must be published");
+
+    check(record->job.clusterName == "slurm-fixture",
+          "a manual slurm create must derive the cluster name from the member pid's "
+          "SLURM_CLUSTER_NAME, got '" + record->job.clusterName + "'");
+    const auto& facts = std::get<SlurmJobAttr>(record->job.sub_attr);
+    check(facts.clusterName == "slurm-fixture",
+          "the typed facts must carry the derived cluster name, got '" +
+              facts.clusterName + "'");
+    // Every field the query contract can fill from the member environment must
+    // be filled at registration, not left for a later refresh to guess.
+    check(facts.user == "zhuyf",
+          "the job user is a query field and must come from SLURM_JOB_USER, got '" +
+              facts.user + "'");
+    check(facts.job_name == "train",
+          "the job name must come from SLURM_JOB_NAME, got '" + facts.job_name + "'");
+    check(facts.partition == "gpu",
+          "the partition must come from SLURM_JOB_PARTITION, got '" + facts.partition + "'");
+    check(facts.acct_group == "higgsgpu",
+          "the account group must come from SLURM_JOB_ACCOUNT, got '" + facts.acct_group + "'");
+    check(facts.unix_gid == 0,
+          "the gid must come from SLURM_JOB_GID, got " + std::to_string(facts.unix_gid));
+    check(!facts.unix_group.empty(),
+          "the gid must resolve to a group name, got an empty group");
+    // Slurm has no schedd tag; the read side explicitly tolerates the empty
+    // tag, so this is the one namespace field that is legitimately empty.
+    check(record->job.clusterTag.empty(),
+          "a Slurm row must not invent a scheduler tag");
+    // The ES document carries job_to_json(job) as job_info; assert the wire
+    // fields the queries filter on, not only the in-memory record.
+    const auto wire = job_to_json(record->job);
+    check(wire.value("clusterName", std::string{}) == "slurm-fixture",
+          "the ES job_info.clusterName must be non-empty and match the record");
+    check(wire.value("JobNativeID", std::string{}) == "871757",
+          "the ES job_info.JobNativeID must be the native job id");
+    check(wire["sub_attr"].value("user", std::string{}) == "zhuyf",
+          "the ES job_info.sub_attr.user must be the query-contract user");
+    check(wire["sub_attr"].value("acct_group", std::string{}) == "higgsgpu",
+          "the ES job_info.sub_attr.acct_group must be the account group");
+    check(!record->index_key.empty(),
+          "a typed slurm create must get a canonical identity index");
+    const auto identity =
+        canonicalize(NativeSelector{"slurm", "slurm-fixture", "", "871757", ""});
+    check(identity && record->index_key == identity->index_key(),
+          "the derived namespace must be the one a native selector matches");
+
+    // The cluster name is the identity contract: a create whose member does
+    // not expose it must fail closed, not persist an invisible row.
+    const nlohmann::json incomplete_request = {
+        {"type", "job.slurm"},
+        {"JobPIDs", {999992}},
+        {"Lens", {"cpumem_collector"}},
+        {"sub_attr", {{"job_id", 871758}, {"step_id", 0}}},
+    };
+    Job incomplete;
+    joblens::rpc::parseJobRequest(incomplete_request, incomplete, registry);
+    const auto incomplete_selector =
+        joblens::rpc::legacy_add_selector(incomplete, registry);
+    const auto refused = registry.addOrUpdateManualJob(
+        incomplete, incomplete_request, incomplete_selector);
+    check(refused.value("status", "") == "error" &&
+              refused.value("code", "") == "incomplete_identity",
+          "a typed create without a derivable cluster namespace must fail closed: " +
+              refused.dump());
+    check(registry.jobRecords().size() == 1,
+          "the refused incomplete create must persist nothing");
+
+    check(registry.deinit(), "manual slurm namespace: deinit must succeed");
+    pass_case("SLURM-NAMESPACE",
+              "a manual slurm create derives the cluster name and the other query "
+              "fields from the member environment, and rejects an incomplete identity");
+}
+
+void restored_slurm_record_completes_facts(const std::string& base, bool heartbeat,
+                                           StoreFaultMode fault = StoreFaultMode::FailBeforeWrite)
+{
+    const auto dir = fresh_dir(base, heartbeat ? "slurm-refresh-facts" :
+        fault == StoreFaultMode::FailAfterWrite ? "slurm-upsert-after-write" : "slurm-upsert-facts");
+    const auto proc = std::filesystem::path(dir) / "proc";
+    const auto cgroup = std::filesystem::path(dir) / "cgroup";
+    const std::string scope = "/slurm/job_7342/step_0";
+    const auto boot = read_boot_id();
+    const ProcessIdentity member{93212, 5212, boot};
+    const ProcessIdentity manager{93211, 5211, boot};
+    const auto write = [](const auto& path, const std::string& text) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream stream(path, std::ios::binary);
+        stream << text;
+        check(stream.good(), "slurm repair: cannot write fixture " + path.string());
+    };
+    const auto write_member = [&](uint64_t ticks) {
+        const auto stat = [](pid_t pid, pid_t parent, uint64_t start) {
+            std::string line = std::to_string(pid) + " (slurm-test) S " + std::to_string(parent);
+            for (int field = 5; field < 22; ++field) line += " 0";
+            return line + " " + std::to_string(start) + "\n";
+        };
+        write(proc / "93211/stat", stat(manager.pid, 1, manager.start_ticks));
+        write(proc / "93212/stat", stat(member.pid, manager.pid, ticks));
+    };
+    check(member.complete(), "slurm repair: need the current boot identity");
+    write(proc / "sys/kernel/random/boot_id", boot + "\n");
+    write_member(member.start_ticks);
+
+    const std::string db = dir + "/db";
+    constexpr uint64_t id = 51;
+    {
+        // Persist the pre-fix state through JobStore; current registration must
+        // not be used to manufacture an invalid new row for the test.
+        JobStore store({db, {}});
+        JobRecord old;
+        old.job.JobID = id;
+        old.job.JobNativeID = "7342";
+        old.job.jobtype = JobType::Job;
+        old.job.subtype = JobSubType::Slurm;
+        old.job.subtype_name = "slurm";
+        SlurmJobAttr facts;
+        facts.job_id = 7342;
+        facts.step_id = 0;
+        facts.user = "original-user";
+        facts.unix_gid = 0;
+        old.job.sub_attr = facts;
+        old.job.execution.pid_identities = {member};
+        old.selection.manual = std::vector<std::string>{"cpumem_collector"};
+        old.revision = 4;
+        JobStore::WriteOp op;
+        op.job_id = id;
+        op.record = old;
+        std::vector<uint64_t> touched;
+        std::string error;
+        check(store.commit({op}, true, touched, "pre-fix Slurm record", error),
+              "slurm repair: could not persist pre-fix record: " + error);
+    }
+
+    JobRegistryOptions options;
+    options.db_path = db;
+    options.enable_pid_tracker = false;
+    options.register_rpc = false;
+    options.test_static_registry = !heartbeat;
+    options.test_heartbeat = heartbeat;
+    options.test_process_probe = make_proc_liveness_probe(proc.string(), boot);
+    const auto key = canonicalize(NativeSelector{"slurm", "repair-cluster", "", "7342", ""});
+    check(key.has_value(), "slurm repair: fixture must have a canonical key");
+    {
+        JobRegistry registry(options);
+        registry.setCollectorValidator(nullptr);
+        const auto old = registry.jobRecord(id);
+        check(old && old->revision == 4 && old->index_key.empty() && old->job.clusterName.empty(),
+              "slurm repair: old row must restore without a namespace");
+
+        auto* adapter = const_cast<ISchedulerAdapter*>(registry.adapterNamed("slurm"));
+        auto* watcher = adapter ? dynamic_cast<SlurmJobWatcher*>(&adapter->source()) : nullptr;
+        check(watcher != nullptr, "slurm repair: Slurm adapter must work without discovery");
+        watcher->set_discovery_environment({proc.string(), cgroup.string(), {}});
+        write(proc / "93211/cmdline", "slurmstepd");
+        write(proc / "93211/cgroup", "0::" + scope + "\n");
+        write(proc / "93212/cgroup", "0::" + scope + "\n");
+        write(cgroup / scope.substr(1) / "cgroup.procs", "93211\n93212\n");
+        std::string env;
+        for (const char* entry : {"SLURM_JOB_ID=7342", "SLURM_STEP_ID=0",
+                                  "SLURM_CLUSTER_NAME=repair-cluster", "SLURM_JOB_USER=observed-user",
+                                  "SLURM_JOB_NAME=training", "SLURM_JOB_PARTITION=gpu",
+                                  "SLURM_JOB_ACCOUNT=research", "SLURM_JOB_GID=1001"}) {
+            env += entry;
+            env.push_back('\0');
+        }
+        write(proc / "93212/environ", env);
+
+        nlohmann::json request = {
+            {"type", "job.slurm"}, {"JobID", 7342}, {"JobPIDs", {member.pid}},
+            {"sub_attr", {{"job_id", 7342}, {"step_id", 0}}},
+            {"Lens", {"new_io_usage_collector"}},
+        };
+        const auto upsert = [&] {
+            Job job;
+            joblens::rpc::parseJobRequest(request, job, registry);
+            return registry.addOrUpdateManualJob(
+                job, request, joblens::rpc::legacy_add_selector(job, registry));
+        };
+        if (!heartbeat) {
+            // Same numeric PID and job number, different process generation.
+            // An explicit namespace claim must not rebind the restored row.
+            write_member(member.start_ticks + 1);
+            request["clusterName"] = "repair-cluster";
+            const auto refused = upsert();
+            check(refused.value("code", "") == "namespace_conflict" &&
+                      registry.jobRecord(id)->revision == 4 && !registry.jobRecordByKey(*key),
+                  "slurm repair: a recycled member must not acquire the old identity");
+            request.erase("clusterName");
+            write_member(member.start_ticks);
+        }
+        if (heartbeat) {
+            check(registry.reconcileNow(), "slurm repair: heartbeat did not run");
+        } else {
+            // Losing a transaction must leave both the selection and the index untouched.
+            registry.injectStoreFaultForTest(fault);
+            const auto failed = upsert();
+            const auto unmodified = registry.jobRecord(id);
+            check(failed.value("status", "") == "error" && unmodified &&
+                      unmodified->revision == old->revision && unmodified->selection == old->selection &&
+                      unmodified->job.clusterName.empty() && !registry.jobRecordByKey(*key),
+                  "slurm repair: a failed write exposed a partial update");
+            const auto result = upsert();
+            check(result.value("status", "") == "success" && result.value("JobID", "") == "51",
+                  "slurm repair: upsert did not keep the old JobID: " + result.dump());
+        }
+
+        const auto updated = registry.jobRecord(id);
+        check(updated && updated->job.clusterName == "repair-cluster",
+              heartbeat ? "slurm repair: heartbeat left the old namespace empty" :
+                          "slurm repair: upsert left the old namespace empty");
+        const auto& facts = std::get<SlurmJobAttr>(updated->job.sub_attr);
+        check(registry.jobRecords().size() == 1 && updated->revision == 5 &&
+                  facts.clusterName == "repair-cluster" && updated->job.clusterTag.empty(),
+              "slurm repair: fill the same row exactly once and leave the tag empty");
+        check(facts.user == "original-user" && facts.step_id == 0 && facts.unix_gid == 0 &&
+                  facts.job_name == "training" && facts.partition == "gpu" &&
+                  facts.acct_group == "research",
+              "slurm repair: fill available attributes without changing known values or valid zeroes");
+        check(facts.stepd_pid == manager.pid && facts.cgroup_path == (cgroup / scope.substr(1)).string(),
+              "slurm repair: only the matching step supplies execution-scope facts");
+        const auto expected = heartbeat ? std::vector<std::string>{"cpumem_collector"} :
+                                         std::vector<std::string>{"cpumem_collector", "new_io_usage_collector"};
+        check(updated->selection.effectiveCollectors() == expected,
+              "slurm repair: intent and metadata must take effect in the same revision");
+        const auto indexed = registry.jobRecordByKey(*key);
+        check(indexed && indexed->job.JobID == id, "slurm repair: missing in-memory index");
+        if (heartbeat) {
+            check(registry.reconcileNow(), "slurm repair: repeated heartbeat did not run");
+        } else {
+            check(upsert().value("duplicate_observation", false), "slurm repair: repeat must be a no-op");
+        }
+        check(registry.jobRecord(id)->revision == 5, "slurm repair: repeat advanced the revision");
+        check(registry.deinit(), "slurm repair: shutdown failed");
+    }
+
+    options.test_static_registry = true;
+    options.test_heartbeat = false;
+    JobRegistry reopened(options);
+    const auto durable = JobRegistryNamespaceTestAccess::durableByIdentity(reopened, *key);
+    check(durable && durable->job.JobID == id && durable->revision == 5 &&
+              durable->job.clusterName == "repair-cluster",
+          "slurm repair: record and identity index must survive restart together");
+    check(reopened.deinit(), "slurm repair: reopened registry failed to close");
+    pass_case(heartbeat ? "SLURM-REFRESH-FACTS" : "SLURM-UPSERT-FACTS",
+              "complete a restored record without replacing its identity or known facts");
+}
+
+void condor_upsert_completes_schedd(const std::string& base)
+{
+    const auto root = std::filesystem::path(fresh_dir(base, "condor-schedd-fill"));
+    const auto proc = root / "proc";
+    const auto boot = read_boot_id();
+    const ProcessIdentity starter{93301, 5301, boot};
+    const ProcessIdentity member{93302, 5302, boot};
+    const auto write = [](const auto& path, const std::string& bytes) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream stream(path, std::ios::binary);
+        stream << bytes;
+        check(stream.good(), "condor repair: could not write fixture " + path.string());
+    };
+    const auto stat = [](const ProcessIdentity& process, pid_t parent) {
+        std::string line = std::to_string(process.pid) + " (condor-test) S " + std::to_string(parent);
+        for (int field = 5; field < 22; ++field) line += " 0";
+        return line + " " + std::to_string(process.start_ticks) + "\n";
+    };
+    write(proc / "sys/kernel/random/boot_id", boot + "\n");
+    write(proc / "93301/stat", stat(starter, 1));
+    write(proc / "93302/stat", stat(member, starter.pid));
+    write(proc / "93301/cmdline", "condor_starter");
+    const auto ad = root / "fixture.ad";
+    write(ad, "GlobalJobId = \"scheduler@submit.example#7343.0#101\"\n"
+              "Owner = \"fixture-user\"\nAcctGroup = \"research.queue\"\n"
+              "PrimaryUnixGroup = \"research\"\n");
+    write(proc / "93301/environ", "_CONDOR_JOB_AD=" + ad.string() + '\0');
+    const auto group = root / "cgroup/slot1";
+    write(proc / "93301/cgroup", "0::/slot1\n");
+    write(proc / "93302/cgroup", "0::/slot1\n");
+    write(group / "cgroup.procs", "93301\n93302\n");
+
+    JobRegistryOptions options;
+    options.db_path = (root / "db").string();
+    options.test_static_registry = true;
+    options.enable_pid_tracker = false;
+    options.register_rpc = false;
+    options.test_process_probe = make_proc_liveness_probe(proc.string(), boot);
+    const auto before_key = canonicalize(NativeSelector{"condor", "fixture-pool", "", "7343.0", ""});
+    const auto after_key = canonicalize(NativeSelector{"condor", "fixture-pool", "scheduler@submit.example", "7343.0", ""});
+    check(before_key && after_key, "condor repair: fixture identities must be valid");
+    uint64_t id = 0;
+    {
+        JobRegistry registry(options);
+        registry.setCollectorValidator(nullptr);
+        Job initial = discovered_job(NativeSelector{"condor", "fixture-pool", "", "7343.0", ""},
+                                     starter, {member}, true);
+        initial.CollectorNames = {"cpumem_collector"};
+        check(registry.addJob(initial), "condor repair: could not register pool-only row");
+        const auto before = registry.jobRecordByKey(*before_key);
+        check(before.has_value(), "condor repair: pool-only key must be indexed");
+        id = before->job.JobID;
+
+        auto* adapter = const_cast<ISchedulerAdapter*>(registry.adapterNamed("condor"));
+        auto* watcher = adapter ? dynamic_cast<CondorJobWatcher*>(&adapter->source()) : nullptr;
+        check(watcher != nullptr, "condor repair: missing adapter");
+        watcher->set_discovery_environment({proc.string(), (root / "cgroup").string(), "fixture-pool"});
+        const nlohmann::json request = {
+            {"type", "job.condor"}, {"clusterName", "fixture-pool"},
+            {"JobPIDs", {member.pid}}, {"sub_attr", {{"cluster_id", 7343}, {"proc_id", 0}}},
+            {"Lens", {"new_io_usage_collector"}},
+        };
+        Job job;
+        joblens::rpc::parseJobRequest(request, job, registry);
+        const auto accepted = registry.addOrUpdateManualJob(
+            job, request, joblens::rpc::legacy_add_selector(job, registry));
+        const auto after = registry.jobRecordByKey(*after_key);
+        check(accepted.value("status", "") == "success" && after && after->job.JobID == id &&
+                  !registry.jobRecordByKey(*before_key) && after->revision == before->revision + 1,
+              "condor repair: a verified schedd must replace the pool-only key in place");
+        const auto& attr = std::get<CondorJobAttr>(after->job.sub_attr);
+        check(after->job.clusterTag == "scheduler@submit.example" && attr.proc_id == 0 &&
+                  attr.owner == "fixture-user" && attr.job_ad_path == ad.string() &&
+                  attr.acct_group == "research.queue" && attr.unix_group == "research",
+              "condor repair: preserve proc 0 and publish the job ad facts");
+        check(registry.deinit(), "condor repair: could not checkpoint");
+    }
+    JobRegistry reopened(options);
+    const auto durable = JobRegistryNamespaceTestAccess::durableByIdentity(reopened, *after_key);
+    check(durable && durable->job.JobID == id &&
+              !JobRegistryNamespaceTestAccess::durableByIdentity(reopened, *before_key),
+          "condor repair: old key must stay released after restart");
+    check(reopened.deinit(), "condor repair: could not close reopened registry");
+    pass_case("CONDOR-UPSERT-FACTS", "complete the schedd from a matching ad and replace the old index key");
 }
 
 // An explicit caller JobID is a primary key the allocator does not know about:
@@ -1061,6 +1491,9 @@ void run(const std::string& base)
             manual.sub_attr = CondorJobAttr{};
             std::get<CondorJobAttr>(manual.sub_attr).cluster_id = 810;
             std::get<CondorJobAttr>(manual.sub_attr).proc_id = 0;
+            // The query contract requires a non-empty cluster namespace; the
+            // sub_attr route is what this case exercises, not an unknown pool.
+            std::get<CondorJobAttr>(manual.sub_attr).collector_host = "collector.example";
             manual.CollectorNames = {"cpumem_collector"};
             check(registry.addJob(manual), "upsert: the manual create must succeed");
             const uint64_t created_id = registry.jobRecords().front().job.JobID;
@@ -1095,10 +1528,9 @@ void run(const std::string& base)
             options.register_rpc = false;
             JobRegistry registry(options);
 
-            // Two manual rows of one native id, one per schedd. A manual add
-            // carries no clusterName, so the rows resolve no identity and
-            // only the typed facts plus the scheduler (schedd) attribution
-            // route them.
+            // Two manual rows of one native id, one per schedd. The pool is
+            // the query-contract namespace every row carries; the schedd tag
+            // is what discriminates the two executions.
             const auto manual_condor = [](const char* name, const char* host) {
                 Job job;
                 job.jobtype = JobType::Job;
@@ -1107,6 +1539,7 @@ void run(const std::string& base)
                 job.sub_attr = CondorJobAttr{};
                 std::get<CondorJobAttr>(job.sub_attr).cluster_id = 172;
                 std::get<CondorJobAttr>(job.sub_attr).proc_id = 0;
+                std::get<CondorJobAttr>(job.sub_attr).collector_host = "pool.example.com";
                 if (name != nullptr) {
                     std::get<CondorJobAttr>(job.sub_attr).scheduler_name = name;
                     std::get<CondorJobAttr>(job.sub_attr).scheduler_host = host;
@@ -1191,6 +1624,9 @@ void run(const std::string& base)
             legacy.sub_attr = CondorJobAttr{};
             std::get<CondorJobAttr>(legacy.sub_attr).cluster_id = 180;
             std::get<CondorJobAttr>(legacy.sub_attr).proc_id = 0;
+            // The pool is known; the scheduler attribution is what stays
+            // unknown and must not be adopted by a later claim.
+            std::get<CondorJobAttr>(legacy.sub_attr).collector_host = "pool.example.com";
             legacy.CollectorNames = {"cpumem_collector"};
             check(registry.addJob(legacy),
                   "schedd: the attribution-less legacy row must create");
@@ -1262,6 +1698,7 @@ void run(const std::string& base)
                 job.sub_attr = CondorJobAttr{};
                 std::get<CondorJobAttr>(job.sub_attr).cluster_id = 172;
                 std::get<CondorJobAttr>(job.sub_attr).proc_id = 0;
+                std::get<CondorJobAttr>(job.sub_attr).collector_host = "htcondor01";
                 if (name != nullptr) {
                     std::get<CondorJobAttr>(job.sub_attr).scheduler_name = name;
                     std::get<CondorJobAttr>(job.sub_attr).scheduler_host = host;
@@ -1548,6 +1985,9 @@ void run(const std::string& base)
             legacy.JobNativeID = "908.0";
             legacy.sub_attr = CondorJobAttr{};
             std::get<CondorJobAttr>(legacy.sub_attr).cluster_id = 908;
+            // The pool is known (query contract); the scheduler tag is the
+            // component this case leaves unknown and tries to claim twice.
+            std::get<CondorJobAttr>(legacy.sub_attr).collector_host = "pool-0";
             legacy.CollectorNames = {"cpumem_collector"};
             check(registry.addJob(legacy), "namespace race: legacy row creates");
             const auto id = registry.jobRecords().front().job.JobID;
@@ -1579,6 +2019,7 @@ void run(const std::string& base)
             Job other = legacy;
             other.JobNativeID = "909.0";
             std::get<CondorJobAttr>(other.sub_attr).cluster_id = 909;
+            std::get<CondorJobAttr>(other.sub_attr).collector_host = "pool-x";
             check(registry.addJob(other), "namespace race: selector-only fixture creates");
             uint64_t other_id = 0;
             for (const auto& candidate : registry.jobRecords())
@@ -1588,7 +2029,8 @@ void run(const std::string& base)
             const auto selected_row = registry.jobRecord(other_id);
             check(selected.value("status", "") == "error" &&
                       selected.value("code", "") == "namespace_conflict" && selected_row &&
-                      selected_row->job.clusterName.empty() && selected_row->job.clusterTag.empty(),
+                      selected_row->job.clusterName == "pool-x" &&
+                      selected_row->job.clusterTag.empty(),
                   "namespace freeze: a selector cannot rewrite an existing namespace");
 
             Job pool_legacy = legacy;
@@ -1597,16 +2039,16 @@ void run(const std::string& base)
             check(registry.addJob(pool_legacy), "namespace race: pool fixture creates");
             Job pool_a = pool_legacy;
             Job pool_b = pool_legacy;
-            pool_a.clusterName = "pool-a";
-            std::get<CondorJobAttr>(pool_a.sub_attr).collector_host = "pool-a";
-            pool_b.clusterName = "pool-b";
-            std::get<CondorJobAttr>(pool_b.sub_attr).collector_host = "pool-b";
+            // The pool is the known namespace; the two claims disagree on the
+            // scheduler tag, which is still unknown on the record.
+            std::get<CondorJobAttr>(pool_a.sub_attr).scheduler_name = "schedd-a";
+            std::get<CondorJobAttr>(pool_b.sub_attr).scheduler_name = "schedd-b";
             pool_b.CollectorNames = {"new_io_usage_collector"};
             const auto pool_results =
                 JobRegistryNamespaceTestAccess::updatePreselected(registry, pool_a, pool_b);
             check(pool_results.first.value("code", "") == "namespace_conflict" &&
                       pool_results.second.value("code", "") == "namespace_conflict",
-                  "namespace race: stale conflicting pool claim fails");
+                  "namespace race: stale conflicting tag claim fails");
 
             Job slurm;
             slurm.jobtype = JobType::Job;
@@ -1614,18 +2056,18 @@ void run(const std::string& base)
             slurm.JobNativeID = "911";
             slurm.sub_attr = SlurmJobAttr{};
             std::get<SlurmJobAttr>(slurm.sub_attr).job_id = 911;
+            // The cluster namespace is part of the query contract; the two
+            // claims below must not rewrite this creation value.
+            std::get<SlurmJobAttr>(slurm.sub_attr).clusterName = "cluster-0";
             slurm.CollectorNames = {"cpumem_collector"};
             check(registry.addJob(slurm), "namespace race: slurm fixture creates");
-            Job slurm_a = slurm;
-            Job slurm_b = slurm;
-            std::get<SlurmJobAttr>(slurm_a.sub_attr).clusterName = "cluster-a";
-            std::get<SlurmJobAttr>(slurm_b.sub_attr).clusterName = "cluster-b";
-            slurm_b.CollectorNames = {"new_io_usage_collector"};
-            const auto slurm_results =
-                JobRegistryNamespaceTestAccess::updatePreselected(registry, slurm_a, slurm_b);
-            check(slurm_results.first.value("code", "") == "namespace_conflict" &&
-                      slurm_results.second.value("code", "") == "namespace_conflict",
-                  "namespace race: stale conflicting slurm cluster claim fails");
+            const auto slurm_target = JobRegistryNamespaceTestAccess::select(registry, slurm);
+            Job slurm_claim = slurm;
+            std::get<SlurmJobAttr>(slurm_claim.sub_attr).clusterName = "cluster-a";
+            const auto slurm_rejected =
+                JobRegistryNamespaceTestAccess::update(registry, slurm_target, slurm_claim);
+            check(slurm_rejected.value("code", "") == "namespace_conflict",
+                  "namespace race: a slurm claim cannot rewrite the cluster namespace");
             registry.deinit();
         }
 
@@ -1926,6 +2368,11 @@ int main(int argc, char** argv)
     try {
         manual_readd_preserves_creation_metadata(base + "/data");
         manual_condor_create_derives_execution_facts(base + "/data");
+        manual_slurm_create_derives_query_contract(base + "/data");
+        restored_slurm_record_completes_facts(base + "/data", false);
+        restored_slurm_record_completes_facts(base + "/data", false, StoreFaultMode::FailAfterWrite);
+        restored_slurm_record_completes_facts(base + "/data", true);
+        condor_upsert_completes_schedd(base + "/data");
         explicit_job_id_is_never_reissued(base + "/data");
         common_duplicate_put_reports_structured_conflict(base + "/data");
         run(base + "/data");

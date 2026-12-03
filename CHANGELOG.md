@@ -1,5 +1,13 @@
 # JobLens Changelog
 
+## v0.4.1 (2026-12-03)
+
+### Fixed
+
+- Manual job registration and heartbeat refresh now fill missing scheduler attributes on the existing record after confirming the same execution. Slurm jobs recover a missing cluster name and HTCondor jobs recover missing schedd information without changing their `JobID` or overwriting known attributes. New scheduler records without a resolvable cluster namespace are rejected. Previously written samples are unchanged. ([#5](https://github.com/joblens-org/JobLens/pull/5))
+
+---
+
 ## v0.4.0 (2026-11-23)
 
 ### Job registry and persistence

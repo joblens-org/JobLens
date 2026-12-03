@@ -1173,6 +1173,25 @@ int main(int argc, char** argv)
             ~Stop() { RPCServer::instance().stop(); }
         } stop;
 
+        // A typed registration without a canonical namespace must fail at the
+        // wire boundary, not persist a record no cluster-name query can find.
+        // This is the Core half of the trigger's incomplete_identity -> 400
+        // mapping; trigger/tests covers the HTTP half.
+        check(std::getenv("SLURM_CLUSTER_NAME") == nullptr,
+              "collection rpc: the test process must not carry SLURM_CLUSTER_NAME");
+        const auto incomplete = rpc("jobs/upsert", {
+            {"type", "job.slurm"},
+            {"JobPIDs", json::array()},
+            {"Lens", {"cpumem_collector"}},
+            {"sub_attr", {{"job_id", 999999}, {"step_id", 0}}},
+        });
+        check(incomplete.value("status", "") == "error" &&
+                  incomplete.value("code", "") == "incomplete_identity",
+              "jobs/upsert must reject a typed registration without a cluster namespace: " +
+                  incomplete.dump());
+        check(registry.jobRecords().empty(),
+              "the refused wire registration must persist nothing");
+
         Fixture ids;
         ids.condor_a = seed(registry, condor_observation(condor_selector("172.0", "schedd-a"), 4242),
                             "condor 172.0 schedd-a");
