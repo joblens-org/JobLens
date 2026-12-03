@@ -96,6 +96,9 @@ public:
 
     NativeSelector registrationSelector(const Job& job) const override;
     void applyRequestFacts(Job& job, const nlohmann::json& request) const override;
+    void deriveExecutionFacts(Job& job) const override;
+    Job readManualFacts(const Job& request, const Job& recorded) const override;
+    bool mergeMissingFacts(Job& target, const Job& observed) const override;
     SubAttrMatcher duplicateMatcher(const Job& job) const override;
 
     // ---- per-record fact refresh (slurmstepd is the manager) --------------
@@ -113,6 +116,7 @@ public:
     std::string cgroupPathOf(const Job& job) const override;
 
 private:
+    Job readMemberFacts(const Job& job, const Job* recorded) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
