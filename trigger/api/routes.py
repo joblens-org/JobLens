@@ -76,6 +76,9 @@ _COLLECTION_ERROR_STATUS = {
     'invalid_selector': 400,
     'invalid_collectors': 400,
     'unknown_collector': 400,
+    # A typed registration without its canonical namespace/identity is a
+    # caller-data error, not a service outage.
+    'incomplete_identity': 400,
     # 404 no active instance
     'not_found': 404,
     'no_verified_instance': 404,

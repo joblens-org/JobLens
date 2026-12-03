@@ -178,10 +178,8 @@ public:
     JobRegistry& operator=(const JobRegistry&) = delete;
 
     // Job registration and manual selection updates.
-    // Manual upsert: an active typed match constrained by request/selector
-    // namespaces updates only the manual collector selection (union); metadata
-    // and execution evidence remain unchanged. Unknown namespaces are never
-    // adopted on UPDATE. No match takes CREATE, which rejects empty collectors.
+    // Manual upsert unions the collector selection and completes missing facts
+    // from the same live execution. No match takes CREATE.
     // This path is independent of the automatic admission gate.
     nlohmann::json addOrUpdateManualJob(
         const Job& job, const nlohmann::json& request,
@@ -459,8 +457,7 @@ private:
     };
     ManualTarget manualUpdateTarget(const Job& job,
                                     const std::optional<NativeSelector>& selector);
-    // UPDATE changes selection only: collectors union into the manual list;
-    // metadata and request members are ignored after namespace validation.
+    // Re-read the target and commit its facts and manual intent together.
     nlohmann::json updateManualInstance(const JobRecord& target, const Job& job,
                                         const nlohmann::json& request);
     // System JobID 0: in-memory only, never stored, never mutated.
@@ -519,13 +516,11 @@ private:
     // positive read re-verifies it. Refresh: the periodic eager update of an
     // existing record — execution evidence moves, provenance and the liveness
     // verdict stay with their owners.
-    enum class MergeKind { Observation, Refresh };
-    // Execution refresh against an existing creation metadata snapshot.
-    // Pure decision: no durable write and no publication.
-    UpsertResult mergeDiscoveredJob(const JobRecord& stored, const Job& job,
-                                  const SchedulerKey& key, uint64_t job_id,
-                                  int64_t observed_at, JobRecord& updated_out,
-                                  MergeKind kind = MergeKind::Observation);
+    // Manual input can complete facts but does not replace member evidence.
+    enum class MergeKind { Observation, Refresh, Manual };
+    UpsertResult mergeJobUpdate(const JobRecord& stored, const Job& observed,
+                                int64_t observed_at, JobRecord& updated_out,
+                                MergeKind kind);
     // Interpretation-only adapter access. Production assembles the complete
     // adapter set in buildAdapters(), so this resolves through adapters_; the
     // lazy cached build is the test-wiring / late-registration fallback only

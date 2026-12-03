@@ -778,16 +778,18 @@ inline std::optional<Job> CondorJobWatcher::observe_starter(const DiscoveryEnvir
                 // zero-initialized identity (JL-04).
                 attributes.cluster_id = ad->cluster_id;
                 attributes.proc_id = ad->proc_id;
+                const auto owner = CondorJob::file_owner_uid(ad_path);
+                const bool trusted = owner != static_cast<uid_t>(-1) &&
+                    CondorJob::is_regular_nonsymlink(ad_path) &&
+                    (ad_from_starter || owner == 0 ||
+                     owner == CondorJob::proc_owner_uid(ad_member, env.proc_root) ||
+                     owner == CondorJob::proc_owner_uid(starter_pid, env.proc_root));
+                if (trusted && std::filesystem::path(ad_path).is_absolute())
+                    attributes.job_ad_path = ad_path;
                 if (read_groups) {
                     auto& stats = GroupProbeStats::instance();
                     const auto source = GroupProbeStats::Source::CondorAd;
                     stats.record_attempt(source);
-                    const auto owner = CondorJob::file_owner_uid(ad_path);
-                    const bool trusted = owner != static_cast<uid_t>(-1) &&
-                        CondorJob::is_regular_nonsymlink(ad_path) &&
-                        (ad_from_starter || owner == 0 ||
-                         owner == CondorJob::proc_owner_uid(ad_member, env.proc_root) ||
-                         owner == CondorJob::proc_owner_uid(starter_pid, env.proc_root));
                     if (trusted && CondorJob::apply_ad_groups(attributes, ad_content)) {
                         job.group_probed = true;
                         if (attributes.acct_group.empty()) stats.record_empty(source);
