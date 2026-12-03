@@ -152,6 +152,13 @@ void WriterManager::shutdown() {
     std::vector<std::shared_ptr<BaseWriter>> writers;
     {
         std::lock_guard lg(m_);
+        // Writers only exist after initialize(). Command-line paths (--version,
+        // "collector ...", "writer ...") never initialize the manager, so the
+        // static destructor must not report a shutdown that never happened.
+        // Clearing the flag also makes an explicit shutdown idempotent and
+        // keeps the process-exit destructor from logging it a second time.
+        if (!initialized_) return;
+        initialized_ = false;
         spdlog::info("WriterManager: shutting down...");
         writers.swap(writers_);
     }
