@@ -50,6 +50,7 @@
 // Passed by reference through the construction path; the full definition lives
 // in core/maintenance_config.hpp.
 struct MaintenanceConfig;
+namespace joblens::profile { class StreamWriter; struct Source; enum class Error; }
 
 // ---------------------------------------------------------------------------
 // Collection selection control (registry-owned)
@@ -253,6 +254,12 @@ public:
         std::function<bool(uint64_t, const Job&, std::string&)> cleanup);
     StoreHealth storeHealth() const;
 
+    std::optional<std::string> verifiedProfileExecution(const JobRecord& record) const;
+    joblens::profile::Error withProfileExecution(
+        const joblens::profile::Source& source,
+        const std::function<joblens::profile::Error()>& publish) const;
+    std::shared_ptr<joblens::profile::StreamWriter> profileWriter() const;
+
     // --- Collection runtime seam ------------------------------------------
     // The component that actually runs collectors (CollectorScheduler) is
     // injected at composition time. The registry never reaches for its
@@ -277,7 +284,8 @@ public:
     // Liveness evidence from the last scan. Not a lifecycle state: an instance
     // that is not presumed live stays Active but must not be admitted to the
     // kernel.
-    void setExecutionPresumedLive(uint64_t jobID, bool presumed_live);
+    // A delayed observation must still name the same record incarnation.
+    bool setExecutionPresumedLive(const JobRecord& observed, bool presumed_live);
 
     // --- Lifecycle -----------------------------------------------------------
     // Stop discovery admission and polling. Must run before the collector
@@ -472,6 +480,11 @@ private:
     // a projection or a snapshot copy. Mutations publish under it briefly
     // after their durable commit; reads take it shared.
     mutable std::shared_mutex records_mtx_;
+    std::weak_ptr<joblens::profile::StreamWriter> profile_writer_;  // guarded by records_mtx_
+    std::string profile_db_uuid_;  // immutable after open
+    static bool sameRecordExecution(const JobRecord& previous, const JobRecord& next);
+    void retireProfileLocked(const JobRecord& previous, const JobRecord* next);
+    bool removeJobWithEvidence(uint64_t job_id, const JobRecord* expected);
     std::unordered_map<uint64_t, JobRecord> records_;
     // In-memory mirror of the durable `i:` identity index (same key layout).
     std::unordered_map<std::string, uint64_t> identity_index_;
@@ -682,6 +695,8 @@ private:
     // record with no pid identity evidence at all is "retry later", not "all dead").
     struct RefreshedEvidence {
         RefreshResult evidence;
+        int64_t first_seen_us = 0;
+        ProcessIdentity manager;
         bool has_pid_identity_evidence = false;
     };
     // Stable map key for one manager identity: the triple is what makes a pid

@@ -33,7 +33,8 @@ std::string error_for(const std::string& collector_name, const std::string& reas
 
 OutputRouter::BuildResult OutputRouter::build(const std::string& collector_name,
                                               const std::string& config_name,
-                                              const std::vector<OutputChannel>& declared)
+                                              const std::vector<OutputChannel>& declared,
+                                              CollectorScope scope)
 {
     BuildResult result;
     try {
@@ -60,6 +61,9 @@ OutputRouter::BuildResult OutputRouter::build(const std::string& collector_name,
         auto& manager = WriterManager::instance();
         manager.initialize();
 
+        const bool has_outputs = config.has(config_name, "outputs");
+        const bool has_use_writers = config.has(config_name, "use_writers");
+
         auto bind = [&](const std::string& channel_name, const std::vector<std::string>& writer_names) {
             auto route_it = router->routes_.find(channel_name);
             if (route_it == router->routes_.end())
@@ -77,14 +81,21 @@ OutputRouter::BuildResult OutputRouter::build(const std::string& collector_name,
                     throw std::runtime_error("writer '" + writer_name + "' does not accept " +
                                              kind_or_unknown(route.channel.kind) +
                                              " payloads required by channel '" + channel_name + "'");
+                if (writer->is_direct()) {
+                    if (!has_outputs || scope != CollectorScope::Job ||
+                        !route.channel.carries_observation_window)
+                        throw std::runtime_error("stream routing requires explicit 'outputs' for "
+                                                 "a job channel with an observation window");
+                    if (route.direct_index)
+                        throw std::runtime_error("multiple stream writers on channel '" + channel_name + "'");
+                    route.direct_index = route.writers.size();
+                }
                 route.targets.push_back(OutputTarget{writer->get_name(), writer->get_type(),
                                                      writer->get_config_name()});
                 route.writers.push_back(writer);
             }
         };
 
-        const bool has_outputs = config.has(config_name, "outputs");
-        const bool has_use_writers = config.has(config_name, "use_writers");
         if (has_outputs && has_use_writers)
             throw std::runtime_error("'outputs' and 'use_writers' are mutually exclusive");
 
