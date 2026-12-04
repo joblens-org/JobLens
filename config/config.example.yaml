@@ -122,3 +122,21 @@ file_writer_config:
   #   - collector_name: cpumem_collector
   #     file_path: /var/log/joblens/cpumem.log
 
+
+# Opt-in profile collectors (do not enable for all jobs by default).
+# Add the following instance declarations under collectors_config.collectors:
+#   - {name: diag_calls, type: PointCountCollector, config: diag_calls_config}
+#   - {name: diag_span, type: SpanWallCollector, config: diag_span_config}
+#   - {name: diag_io, type: FileIOSampleCollector, config: diag_io_config}
+# Add their corresponding top-level configurations and use normal Job selection:
+# diag_calls_config:
+#   freq: 1
+#   options: {target: {kind: syscall, name: getrusage}, group_by: member}
+#   outputs: {text: [file_writer]}
+# diag_span_config:
+#   freq: 1
+#   options: {mode: function, target: {kind: function, module: {basename: libanalysis.so}, name: read_step}, tail_us: 5000}
+#   outputs: {text: [file_writer]}
+# diag_io_config:
+#   options: {ops: [read, pread64], identity_mode: object, sample_every: 64, summary_ms: 1000}
+#   outputs: {text: [file_writer]}

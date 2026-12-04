@@ -19,6 +19,33 @@ collectors_config:
   default_use_writers: [file_writer]
   collectors:
     - {name: new_io_usage, type: NewIOUsageCollector, config: new_io_usage_config}
+    - {name: profile_syscalls, type: PointCountCollector, config: profile_syscalls_config}
+    - {name: profile_function, type: PointCountCollector, config: profile_function_config}
+    - {name: profile_span, type: SpanWallCollector, config: profile_span_config}
+    - {name: profile_io, type: FileIOSampleCollector, config: profile_io_config}
+# Select these only on the controlled target, not on all discovered jobs.
+profile_syscalls_config:
+  freq: 1
+  options: {target: {kind: syscall, name: getrusage}, group_by: member}
+  outputs: {text: [file_writer]}
+profile_function_config:
+  freq: 1
+  options:
+    target: {kind: function, module: {basename: profile_observation_workload}, name: profile_count_point}
+    group_by: member
+  outputs: {text: [file_writer]}
+profile_span_config:
+  freq: 1
+  options:
+    mode: function
+    target: {kind: function, module: {basename: profile_observation_workload}, name: profile_span_point}
+    pairing: strict
+    tail_us: 5000
+  outputs: {text: [file_writer]}
+profile_io_config:
+  # Only positional calls, deterministic sampling: no handshake I/O in this set.
+  options: {ops: [pread64, pwrite64], identity_mode: fd_only, sample_every: 1, summary_ms: 5000}
+  outputs: {text: [file_writer]}
 new_io_usage_config:
   freq: 1
   include_process_details: true
