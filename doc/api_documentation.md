@@ -711,6 +711,33 @@ The v2 job representation includes `JobID`, `revision`, `state`,
 `dump_job` shape is reconstructed by the Trigger adapter from the same record, so
 old clients do not need to change.
 
+### Opt-in node profile relay
+
+This is a protected **node service** endpoint, not the end-user Attach Job API.
+It requires the node service token and is off unless `profile_stream.enabled`
+is set to `true` in the Trigger configuration. The pilot requires the
+packaged Gunicorn 21.2.0 with one `gthread` worker and eight threads. It admits
+at most four simultaneous stream handshakes or responses per worker.
+
+- `GET /joblens/v2/capabilities?include_profile_stream=true` distinguishes
+  `profile_stream_version` (what Core implements) from `profile_stream_ready`
+  (whether Trigger can accept a v1 stream request here). Neither field promises
+  that a particular job or collector can stream.
+- `GET /joblens/v2/jobs/<JobID>?include_stream_identity=true` asks Core for the
+  current verified `execution_id`, if available.
+- `GET /joblens/v2/jobs/<JobID>/profile/stream?execution_id=...&collector_name=...&format=ndjson|framed`
+  subscribes to one already registered execution. The response starts only
+  after Trigger verifies the FIFO and the complete `meta` frame. The
+  `X-JobLens-Stream-Id` header identifies that subscription. `ndjson` embeds
+  profile JSON as `data`; `framed` preserves the Core v1 byte stream.
+
+No request to this endpoint starts or stops collection. A disconnect releases
+the subscription; reconnecting creates a new stream with no replay. `meta`
+confirms the connection, not that samples are available. EOF without a
+complete `end` frame indicates an interrupted stream. Before response headers,
+capacity exhaustion is `429` for quotas or `503` for insufficient FIFO
+capacity, invalid `meta` is `502`, and a handshake deadline is `504`.
+
 ---
 
 ## Response Status Code Summary

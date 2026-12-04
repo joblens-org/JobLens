@@ -134,6 +134,11 @@ struct ExecutionEvidence {
     uint64_t read_order = 0;                 // assigned before the read
 };
 
+// A verified manager or a shared bound member proves continuity. Different
+// known managers disprove it, even if the two PID lists overlap.
+bool same_execution(const ExecutionEvidence& recorded, const ExecutionEvidence& observed);
+bool shares_bound_member(const ExecutionEvidence& recorded, const ExecutionEvidence& observed);
+
 inline bool execution_complete(const ExecutionEvidence& evidence)
 {
     return evidence.manager.complete();

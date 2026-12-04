@@ -74,6 +74,10 @@ collectors_config:
     - name: cpumem_collector
       type: CPUMemCollector
       config: cpumem_collector_config
+    # Optional local profile stream (requires the StreamWriter below).
+    # - name: basic_profile
+    #   type: BasicInfoCollector
+    #   config: basic_profile_config
     # - name: new_io_usage
     #   type: NewIOUsageCollector
     #   config: new_io_usage_config
@@ -110,6 +114,12 @@ cpumem_collector_config:
   # use_writers:
   #   - file_writer
 
+# Only the taskstats document channel supplies a stream observation window.
+# The stream is closed by default; configuring it doesn't set job collection intent.
+# basic_profile_config:
+#   freq: 1
+#   outputs: {document: [profile_stream]}
+
 # ============================================================
 # Writer Configuration — FileWriter only
 # ============================================================
@@ -123,6 +133,10 @@ writers_config:
     - name: file_writer
       type: FileWriter
       config: file_writer_config
+    # - {name: profile_stream, type: StreamWriter, config: profile_stream_config}
+
+# Root-owned local FIFO directory: /run/JobLens/profile (0700). No global IPC tuning.
+# profile_stream_config: {}
 
 file_writer_config:
   path: /var/log/joblens/output.log          # Default output file path (required)
@@ -138,3 +152,21 @@ file_writer_config:
   #   - collector_name: cpumem_collector
   #     file_path: /var/log/joblens/cpumem.log
 
+
+# Opt-in profile collectors (do not enable for all jobs by default).
+# Add the following instance declarations under collectors_config.collectors:
+#   - {name: diag_calls, type: PointCountCollector, config: diag_calls_config}
+#   - {name: diag_span, type: SpanWallCollector, config: diag_span_config}
+#   - {name: diag_io, type: FileIOSampleCollector, config: diag_io_config}
+# Add their corresponding top-level configurations and use normal Job selection:
+# diag_calls_config:
+#   freq: 1
+#   options: {target: {kind: syscall, name: getrusage}, group_by: member}
+#   outputs: {text: [file_writer]}
+# diag_span_config:
+#   freq: 1
+#   options: {mode: function, target: {kind: function, module: {basename: libanalysis.so}, name: read_step}, tail_us: 5000}
+#   outputs: {text: [file_writer]}
+# diag_io_config:
+#   options: {ops: [read, pread64], identity_mode: object, sample_every: 64, summary_ms: 1000}
+#   outputs: {text: [file_writer]}

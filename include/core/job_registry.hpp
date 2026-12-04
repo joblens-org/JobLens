@@ -50,6 +50,7 @@
 // Passed by reference through the construction path; the full definition lives
 // in core/maintenance_config.hpp.
 struct MaintenanceConfig;
+namespace joblens::profile { class StreamWriter; struct Source; enum class Error; }
 
 // ---------------------------------------------------------------------------
 // Collection selection control (registry-owned)
@@ -178,10 +179,8 @@ public:
     JobRegistry& operator=(const JobRegistry&) = delete;
 
     // Job registration and manual selection updates.
-    // Manual upsert: an active typed match constrained by request/selector
-    // namespaces updates only the manual collector selection (union); metadata
-    // and execution evidence remain unchanged. Unknown namespaces are never
-    // adopted on UPDATE. No match takes CREATE, which rejects empty collectors.
+    // Manual upsert unions the collector selection and completes missing facts
+    // from the same live execution. No match takes CREATE.
     // This path is independent of the automatic admission gate.
     nlohmann::json addOrUpdateManualJob(
         const Job& job, const nlohmann::json& request,
@@ -255,6 +254,12 @@ public:
         std::function<bool(uint64_t, const Job&, std::string&)> cleanup);
     StoreHealth storeHealth() const;
 
+    std::optional<std::string> verifiedProfileExecution(const JobRecord& record) const;
+    joblens::profile::Error withProfileExecution(
+        const joblens::profile::Source& source,
+        const std::function<joblens::profile::Error()>& publish) const;
+    std::shared_ptr<joblens::profile::StreamWriter> profileWriter() const;
+
     // --- Collection runtime seam ------------------------------------------
     // The component that actually runs collectors (CollectorScheduler) is
     // injected at composition time. The registry never reaches for its
@@ -279,7 +284,8 @@ public:
     // Liveness evidence from the last scan. Not a lifecycle state: an instance
     // that is not presumed live stays Active but must not be admitted to the
     // kernel.
-    void setExecutionPresumedLive(uint64_t jobID, bool presumed_live);
+    // A delayed observation must still name the same record incarnation.
+    bool setExecutionPresumedLive(const JobRecord& observed, bool presumed_live);
 
     // --- Lifecycle -----------------------------------------------------------
     // Stop discovery admission and polling. Must run before the collector
@@ -459,8 +465,7 @@ private:
     };
     ManualTarget manualUpdateTarget(const Job& job,
                                     const std::optional<NativeSelector>& selector);
-    // UPDATE changes selection only: collectors union into the manual list;
-    // metadata and request members are ignored after namespace validation.
+    // Re-read the target and commit its facts and manual intent together.
     nlohmann::json updateManualInstance(const JobRecord& target, const Job& job,
                                         const nlohmann::json& request);
     // System JobID 0: in-memory only, never stored, never mutated.
@@ -475,6 +480,11 @@ private:
     // a projection or a snapshot copy. Mutations publish under it briefly
     // after their durable commit; reads take it shared.
     mutable std::shared_mutex records_mtx_;
+    std::weak_ptr<joblens::profile::StreamWriter> profile_writer_;  // guarded by records_mtx_
+    std::string profile_db_uuid_;  // immutable after open
+    static bool sameRecordExecution(const JobRecord& previous, const JobRecord& next);
+    void retireProfileLocked(const JobRecord& previous, const JobRecord* next);
+    bool removeJobWithEvidence(uint64_t job_id, const JobRecord* expected);
     std::unordered_map<uint64_t, JobRecord> records_;
     // In-memory mirror of the durable `i:` identity index (same key layout).
     std::unordered_map<std::string, uint64_t> identity_index_;
@@ -519,13 +529,11 @@ private:
     // positive read re-verifies it. Refresh: the periodic eager update of an
     // existing record — execution evidence moves, provenance and the liveness
     // verdict stay with their owners.
-    enum class MergeKind { Observation, Refresh };
-    // Execution refresh against an existing creation metadata snapshot.
-    // Pure decision: no durable write and no publication.
-    UpsertResult mergeDiscoveredJob(const JobRecord& stored, const Job& job,
-                                  const SchedulerKey& key, uint64_t job_id,
-                                  int64_t observed_at, JobRecord& updated_out,
-                                  MergeKind kind = MergeKind::Observation);
+    // Manual input can complete facts but does not replace member evidence.
+    enum class MergeKind { Observation, Refresh, Manual };
+    UpsertResult mergeJobUpdate(const JobRecord& stored, const Job& observed,
+                                int64_t observed_at, JobRecord& updated_out,
+                                MergeKind kind);
     // Interpretation-only adapter access. Production assembles the complete
     // adapter set in buildAdapters(), so this resolves through adapters_; the
     // lazy cached build is the test-wiring / late-registration fallback only
@@ -687,6 +695,8 @@ private:
     // record with no pid identity evidence at all is "retry later", not "all dead").
     struct RefreshedEvidence {
         RefreshResult evidence;
+        int64_t first_seen_us = 0;
+        ProcessIdentity manager;
         bool has_pid_identity_evidence = false;
     };
     // Stable map key for one manager identity: the triple is what makes a pid

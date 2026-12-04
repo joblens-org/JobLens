@@ -31,6 +31,7 @@ from trigger.core import tools as core_tools
 from trigger.core.rpc_client import RPCError
 from trigger.api.auth import install_auth
 from trigger.api.errors import install_error_handlers
+from trigger.api.profile_stream import profile_stream_ready, register_profile_stream
 from trigger.utils.hardware_info import hardware_info
 
 # 兼容两种运行方式：以项目根目录运行或以 trigger 目录运行
@@ -76,6 +77,9 @@ _COLLECTION_ERROR_STATUS = {
     'invalid_selector': 400,
     'invalid_collectors': 400,
     'unknown_collector': 400,
+    # A typed registration without its canonical namespace/identity is a
+    # caller-data error, not a service outage.
+    'incomplete_identity': 400,
     # 404 no active instance
     'not_found': 404,
     'no_verified_instance': 404,
@@ -542,11 +546,15 @@ def register_routes(app: Flask, rpc_client, config_manager, service_registrar, r
     JOB_LIST_DEFAULT_LIMIT = 100
     JOB_LIST_MAX_LIMIT = 1000
 
-    def core_rpc(method: str, params=None):
+    def core_rpc(method: str, params=None, *, deadline=None):
         """调用 Core 的作业/采集控制 RPC（tools.call_core_rpc 为唯一接缝）。"""
+        if deadline is not None:
+            return core_tools.call_core_rpc(method, params, rpc_client, deadline=deadline)
         return core_tools.call_core_rpc(method, params, rpc_client)
 
-    def forward_core_rpc(method: str, params, response_model, legacy=False):
+    register_profile_stream(app, core_rpc)
+
+    def forward_core_rpc(method: str, params, response_model, legacy=False, project=None):
         """转发一次 RPC：Core 错误按契约映射，成功则透传 Core payload。
 
         legacy=True 只在 v1 旧路径上补齐旧字段名；v2 始终返回新表示。
@@ -563,6 +571,8 @@ def register_routes(app: Flask, rpc_client, config_manager, service_registrar, r
             return _invalid_core_response(method, 'payload is not a JSON object')
         if legacy:
             payload = _with_legacy_field_aliases(payload)
+        if project is not None:
+            payload = project(payload)
         try:
             response_model.model_validate(payload)
         except ValidationError as e:
@@ -641,6 +651,13 @@ def register_routes(app: Flask, rpc_client, config_manager, service_registrar, r
     @app.route('/joblens/capabilities', methods=['GET'])
     def capabilities():
         """只透传 Core 的能力声明；Core 不支持时返回 503，绝不代其声明能力"""
+        if request.path == '/joblens/v2/capabilities' and request.args.get('include_profile_stream') == 'true':
+            return forward_core_rpc(
+                'joblens/capabilities', {'include_profile_stream': True}, CapabilitiesResponse,
+                project=lambda payload: {
+                    **payload, 'profile_stream_ready': profile_stream_ready(app, payload.get('profile_stream_version')),
+                },
+            )
         return forward_core_rpc(
             'joblens/capabilities', {}, CapabilitiesResponse,
             legacy=(request.path == '/joblens/capabilities'),
@@ -723,9 +740,10 @@ def register_routes(app: Flask, rpc_client, config_manager, service_registrar, r
     @app.route('/joblens/v2/jobs/<int:job_id>', methods=['GET'])
     def get_job_v2(job_id: int):
         """获取单个作业资源。"""
-        return forward_core_rpc(
-            'jobs/get', {'JobID': str(job_id)}, JobDetailResponse
-        )
+        params = {'JobID': str(job_id)}
+        if request.args.get('include_stream_identity') == 'true':
+            params['include_stream_identity'] = True
+        return forward_core_rpc('jobs/get', params, JobDetailResponse)
 
     @app.route('/joblens/v2/jobs', methods=['POST'])
     def create_job_v2():

@@ -369,15 +369,23 @@ void CondorSchedulerAdapter::deriveExecutionFacts(Job& job) const
     // tree (host pids from `docker top`), so no supervisor is resolvable and the
     // cgroup stays unrecorded by design; that layout needs the caller to supply
     // explicit evidence (`starter_pid` plus `slots_cgroup_path`/`slot`).
-    const pid_t member_hint = firstPid(job);
-    if (member_hint <= 0) return;
+    const auto env = impl_->watcher.discovery_environment();
+    const auto boot = read_boot_id(env.proc_root);
+    const auto live = [&](const ProcessIdentity& p) {
+        return !p.complete() || p == read_process_identity(env.proc_root, boot, p.pid);
+    };
+    if (!live(manager_of(job))) return;
+    const auto& members = pid_identities_of(job);
+    const auto first = std::find_if(members.begin(), members.end(),
+                                    [&](const ProcessIdentity& p) { return p.pid > 0 && live(p); });
+    if (first == members.end()) return;
 
     // The anchor has to be a member whose parent is a real condor_starter. A
     // manual request carries the members in the caller's order (the trigger
     // sends a sorted pid list, so the first entry can be a grandchild), and
     // anchoring on a fixed position made the derivation give up even when the
     // record already named a resolvable member.
-    pid_t anchor = member_hint;
+    pid_t anchor = first->pid;
     if (attr->starter_pid <= 0) {
         // A manager the refresh already resolved from the same member is the
         // validated supervisor; otherwise resolve it from the members' parents.
@@ -386,7 +394,7 @@ void CondorSchedulerAdapter::deriveExecutionFacts(Job& job) const
             attr->starter_pid = resolved.pid;
         } else {
             for (const auto& candidate : pid_identities_of(job)) {
-                if (candidate.pid <= 0) continue;
+                if (candidate.pid <= 0 || !live(candidate)) continue;
                 const auto manager = managerOfPid(candidate.pid);
                 if (!manager) continue;
                 attr->starter_pid = manager->pid;
@@ -402,7 +410,6 @@ void CondorSchedulerAdapter::deriveExecutionFacts(Job& job) const
 
     if (attr->slots_cgroup_path.empty()) {
         const bool first_report = job.execution.read_order == 0;
-        const DiscoveryEnvironment env = impl_->watcher.discovery_environment();
         const auto derived =
             read_proc_cgroup_path(env.proc_root, anchor, env.cgroup_root);
         if (derived.empty()) {
@@ -448,32 +455,47 @@ void CondorSchedulerAdapter::deriveExecutionFacts(Job& job) const
     }
 }
 
-bool CondorSchedulerAdapter::completeRefreshedFacts(Job& target,
-                                                    const Job& refreshed) const
+Job CondorSchedulerAdapter::readManualFacts(const Job& request, const Job& recorded) const
 {
-    // A refresh completes facts the RECORD never carried; it never rewrites a
-    // value, the identity or the namespace the record was created with. Both
-    // facts here are execution-scope facts the adapter derives, so filling
-    // them lets the existing kernel reconcile pick up the cgroup mapping
-    // without re-registering the job (docker universe jobs whose supervisor is
-    // not a starter tree keep them empty by design; see deriveExecutionFacts).
-    auto* to = std::get_if<CondorJobAttr>(&target.sub_attr);
-    const auto* from = std::get_if<CondorJobAttr>(&refreshed.sub_attr);
-    if (to == nullptr || from == nullptr) return false;
-    bool completed = false;
-    if (to->slots_cgroup_path.empty() && !from->slots_cgroup_path.empty()) {
-        to->slots_cgroup_path = from->slots_cgroup_path;
-        completed = true;
+    if (!std::holds_alternative<CondorJobAttr>(request.sub_attr)) return {};
+    const auto env = impl_->watcher.discovery_environment();
+    const auto boot = read_boot_id(env.proc_root);
+    for (const auto& member : pid_identities_of(request)) {
+        const auto identity = read_process_identity(env.proc_root, boot, member.pid);
+        if (!identity.complete() || (member.start_ticks != 0 && member.start_ticks != identity.start_ticks) ||
+            (!member.boot_id.empty() && member.boot_id != identity.boot_id)) continue;
+        const auto manager = managerOfPid(member.pid);
+        if (!manager) continue;
+        auto observed = impl_->watcher.observeForHint(member.pid, manager->pid);
+        if (!observed || manager_of(*observed) != *manager ||
+            !matchesObservation(request, *observed) ||
+            read_process_identity(env.proc_root, boot, member.pid) != identity) continue;
+        if (std::find(pid_identities_of(*observed).begin(), pid_identities_of(*observed).end(), identity) ==
+            pid_identities_of(*observed).end()) continue;
+        if (!same_execution(recorded.execution, observed->execution)) continue;
+        return std::move(*observed);
     }
+    return {};
+}
+
+bool CondorSchedulerAdapter::mergeMissingFacts(Job& target, const Job& observed) const
+{
+    auto* to = std::get_if<CondorJobAttr>(&target.sub_attr);
+    const auto* from = std::get_if<CondorJobAttr>(&observed.sub_attr);
+    if (!to || !from || !matchesObservation(target, observed)) return false;
+
+    bool completed = fill_missing_groups(target, observed);
+    completed |= fill_missing_text(to->collector_host, from->collector_host);
+    completed |= fill_missing_text(to->scheduler_name, from->scheduler_name);
+    completed |= fill_missing_text(to->scheduler_host, from->scheduler_host);
+    completed |= fill_missing_text(to->owner, from->owner);
+    completed |= fill_missing_text(to->job_ad_path, from->job_ad_path);
+    completed |= fill_missing_text(to->slots_cgroup_path, from->slots_cgroup_path);
     if (to->starter_pid <= 0 && from->starter_pid > 0) {
         to->starter_pid = from->starter_pid;
         completed = true;
     }
-    if (completed)
-        spdlog::info("CondorSchedulerAdapter: completed execution facts for job '{}' "
-                     "(JobID {}): cgroup='{}' starter_pid={}",
-                     target.JobNativeID, target.JobID, to->slots_cgroup_path,
-                     to->starter_pid);
+    renderNamespace(target);
     return completed;
 }
 
@@ -484,8 +506,8 @@ JobGroupView scheduler_groups(const CondorJobAttr& facts)
 
 bool backfill_scheduler_groups(CondorJobAttr& target, const CondorJobAttr& source)
 {
-    const bool account = fill_missing_group_text(target.acct_group, source.acct_group);
-    const bool unix_group = fill_missing_group_text(target.unix_group, source.unix_group);
+    const bool account = fill_missing_text(target.acct_group, source.acct_group);
+    const bool unix_group = fill_missing_text(target.unix_group, source.unix_group);
     return account || unix_group;
 }
 
@@ -533,7 +555,14 @@ RefreshResult CondorSchedulerAdapter::refreshFacts(
     // The manager IS the execution identity. A record that never carried a
     // complete one (a manual row, an interrupted discovery) recovers it from
     // any member pid it still knows.
-    const pid_t member_hint = firstPid(job);
+    const ProcessIdentity recorded_manager = execution.manager;
+    const auto boot = read_boot_id(env.proc_root);
+    const auto recorded_member = std::find_if(execution.pid_identities.begin(),
+        execution.pid_identities.end(), [](const ProcessIdentity& pid) { return pid.pid > 0; });
+    const bool member_reused = recorded_member != execution.pid_identities.end() &&
+        recorded_member->complete() &&
+        *recorded_member != read_process_identity(env.proc_root, boot, recorded_member->pid);
+    const pid_t member_hint = member_reused ? 0 : firstPid(job);
     if (!execution.manager.complete() && member_hint > 0) {
         if (const auto manager = managerOfPid(member_hint)) execution.manager = *manager;
     }
@@ -555,14 +584,13 @@ RefreshResult CondorSchedulerAdapter::refreshFacts(
     if (execution.manager.complete() && member_hint > 0) {
         if (auto observed =
                 impl_->watcher.observeForHint(member_hint, execution.manager.pid,
-                    !job.group_probed && job.group_probe_attempts < ClassAdValue::kMaxGroupProbeAttempts)) {
-            // Do not backfill from a different scheduler identity, even on the
-            // same PID hint. Other scheduler metadata stays frozen.
-            if (const auto key = keyOf(*observed); key && key == keyOf(job)) {
-                if (!observed->group_probed && observed->group_probe_attempts != 0 && !job.group_probed)
-                    observed->group_probe_attempts += job.group_probe_attempts;
-                fill_missing_groups(job, *observed);
-            }
+                    !job.group_probed && job.group_probe_attempts < ClassAdValue::kMaxGroupProbeAttempts);
+            observed && execution.manager == observed->execution.manager &&
+            matchesObservation(job, *observed)) {
+            if (!observed->group_probed && observed->group_probe_attempts != 0 && !job.group_probed)
+                observed->group_probe_attempts += job.group_probe_attempts;
+            if (recorded_manager.complete() || shares_bound_member(execution, observed->execution))
+                mergeMissingFacts(job, *observed);
             execution.manager = observed->execution.manager;
             // The record's job-scoped cgroup is the membership truth. The ad
             // read starts at the starter, which on nodes with per-slot cgroups
@@ -589,7 +617,8 @@ RefreshResult CondorSchedulerAdapter::refreshFacts(
     // execution scope to read, so the recorded member identities are the only
     // evidence; with one, keep the membership current with a single cheap
     // cgroup/children read (never the process table).
-    if (!execution.manager.complete())
+    if (!execution.manager.complete() ||
+        execution.manager != read_process_identity(env.proc_root, boot, execution.manager.pid))
         return probeExecutionEvidence(job, process_probe, cgroup_probe);
     const auto* attr = std::get_if<CondorJobAttr>(&job.sub_attr);
     return refreshPidIdentities(

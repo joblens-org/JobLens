@@ -845,7 +845,7 @@ def _rpc_endpoint() -> Tuple[str, float]:
     return socket_path, timeout
 
 
-def call_core_rpc(method: str, params=None, rpc_client=None):
+def call_core_rpc(method: str, params=None, rpc_client=None, *, deadline=None):
     """调用 Core 的作业/采集控制 RPC 方法。
 
     优先使用 register_routes 注入的 rpc_client；Trigger 启动时 Core 未就绪
@@ -856,4 +856,7 @@ def call_core_rpc(method: str, params=None, rpc_client=None):
     if client is None:
         socket_path, timeout = _rpc_endpoint()
         client = RPCClient(socket_path, timeout)
-    return client.call(method, params if params is not None else {})
+    args = params if params is not None else {}
+    if deadline is not None:
+        return client.call(method, args, deadline=deadline)
+    return client.call(method, args)

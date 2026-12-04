@@ -273,8 +273,7 @@ class AppContext:
             )
         
             # 测试连接
-            self.rpc_client.connect()
-            self.rpc_client.close()
+            self.rpc_client.check_connection()
             logger.info("✓ RPCClient初始化成功")
         except Exception as e:
             logger.warning(f"RPCClient初始化失败，部分功能不可用（不影响Trigger启动）: {e}")
@@ -421,6 +420,9 @@ class AppContext:
         logger.info("阶段5: 创建Flask应用...")
         
         self.flask_app = Flask(__name__)
+        self.flask_app.config['JOBLENS_PROFILE_STREAM_ENABLED'] = (
+            self._get_config_value('profile_stream.enabled') is True
+        )
         
         # 注册路由，注入依赖
         register_routes(
