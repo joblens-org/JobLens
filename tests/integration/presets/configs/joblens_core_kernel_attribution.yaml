@@ -23,6 +23,8 @@ collectors_config:
     - {name: profile_function, type: PointCountCollector, config: profile_function_config}
     - {name: profile_span, type: SpanWallCollector, config: profile_span_config}
     - {name: profile_io, type: FileIOSampleCollector, config: profile_io_config}
+    - {name: oncpu_flamegraph, type: JobFlamegraphCollector, config: oncpu_flamegraph_config}
+    - {name: offcpu_flamegraph, type: JobFlamegraphCollector, config: offcpu_flamegraph_config}
 # Select these only on the controlled target, not on all discovered jobs.
 profile_syscalls_config:
   freq: 1
@@ -49,6 +51,19 @@ profile_io_config:
 new_io_usage_config:
   freq: 1
   include_process_details: true
+  outputs: {text: [file_writer]}
+oncpu_flamegraph_config:
+  mode: oncpu
+  freq: 1
+  sample_hz: 49
+  outputs: {text: [file_writer]}
+offcpu_flamegraph_config:
+  mode: offcpu
+  freq: 1
+  min_block_us: 1000
+  max_offcpu_per_cpu: 200
+  # Test-only: fill the payload map with a small, fixed set of FIFO sleepers.
+  pending_limit: 8
   outputs: {text: [file_writer]}
 writers_config:
   enable_writer_perf: false

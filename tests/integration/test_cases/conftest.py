@@ -260,11 +260,11 @@ def gate_workloads(controller: RemoteClient, worker: RemoteClient):
             if scheduler == "condor":
                 for job in list(utils.OWNED_CONDOR_JOBS):
                     try:
-                        queue = controller.run(f"condor_q {job} -json", hide=True, timeout=10)
-                        rows = json.loads(queue.stdout)
+                        queue = controller.run(f"condor_q {job} -json", hide=True, warn=True, timeout=10)
+                        rows = utils.condor_ad_rows(queue, f'condor_q {job}')
                         if not rows:
-                            history = controller.run(f"condor_history {job} -match 1 -json", hide=True, timeout=10)
-                            rows = json.loads(history.stdout)
+                            history = controller.run(f"condor_history {job} -match 1 -json", hide=True, warn=True, timeout=10)
+                            rows = utils.condor_ad_rows(history, f'condor_history {job}')
                         safe = [{key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "RemoteHost",
                                  "HoldReason", "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")}
                                 for row in rows]
@@ -282,8 +282,15 @@ def gate_workloads(controller: RemoteClient, worker: RemoteClient):
     for path in list(utils.OWNED_WORKLOAD_PATHS):
         names = [path, path + ".tmp", path + ".finish", path + ".done", path + ".done.tmp", path[:-5] + ".io"]
         directory = shlex.quote(str(Path(path).parent))
-        utils.sudo_shell(worker, "rm -f " + " ".join(shlex.quote(name) for name in names) +
+        if path in utils.OWNED_FLAMEGRAPH_PATHS:
+            names += [path + '.startup-error', path + '.startup-error.tmp']
+        remove = "rm -f " + " ".join(shlex.quote(name) for name in names)
+        if path in utils.OWNED_FLAMEGRAPH_PATHS:
+            flamegraph_dir = shlex.quote(str(Path(path).with_suffix(".flamegraph")))
+            remove += f" && rm -rf -- {flamegraph_dir}"
+        utils.sudo_shell(worker, remove +
                          f" && (rmdir {directory} || test ! -e {directory})", hide=True, timeout=10)
+        utils.OWNED_FLAMEGRAPH_PATHS.discard(path)
         utils.OWNED_WORKLOAD_PATHS.remove(path)
 
 

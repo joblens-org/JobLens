@@ -76,6 +76,10 @@ install(DIRECTORY ${BPF_OBJECT_DIR}/
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/joblens/bpf_obj/
         FILES_MATCHING PATTERN "*.bpf.o")
 
+# Retain the BSD grant for the BCC-derived ON-CPU attach helper in binaries.
+install(FILES ${CMAKE_SOURCE_DIR}/licenses/BCC-profile.BSD-2-Clause
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/joblens)
+
 # 配置文件
 # 0640：配置里可能出现 ES 凭据；普通用户不得读取。
 install(FILES ${CMAKE_SOURCE_DIR}/config/config.example.yaml

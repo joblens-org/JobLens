@@ -351,6 +351,7 @@ rm -rf %{buildroot}%{_libdir}/cmake/date 2>/dev/null || :
 # ===== 文档 & 许可证 =====
 %doc README.md
 %license LICENSE
+%license %{_datadir}/licenses/joblens/BCC-profile.BSD-2-Clause
 
 # ============================================================
 # %%pre — 安装前脚本

@@ -555,6 +555,7 @@ def submit_slurm_job(
 OWNED_CONDOR_JOBS: set[str] = set()
 OWNED_SLURM_JOBS: set[str] = set()
 OWNED_WORKLOAD_PATHS: set[str] = set()
+OWNED_FLAMEGRAPH_PATHS: set[str] = set()
 OWNED_SUBMISSION_PATHS: set[str] = set()
 PENDING_SUBMISSIONS: set[tuple[str, str]] = set()
 
@@ -584,6 +585,10 @@ def _checked_json(response: requests.Response, phase: str) -> Dict[str, Any]:
 
 class PhaseTimeout(Exception):
     pass
+
+
+class GateWorkloadStartupError(Exception):
+    """A submitted workload failed before it could publish live identities."""
 
 
 _PHASES = threading.local()
@@ -703,12 +708,47 @@ def condor_starter_for_slot(processes: str, slot: str) -> int:
     return matches[0]
 
 
+def condor_ad_rows(result: Any, command: str) -> list[dict]:
+    """Exact queries may return no bytes for an absent job, not just `[]`."""
+    assert result.ok, f"{command} failed: {(getattr(result, 'stderr', '') or '').strip()[:512]}"
+    text = result.stdout.strip()
+    if not text:
+        return []
+    try:
+        rows = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise AssertionError(f"{command} returned malformed JSON: {text[:512]!r}") from error
+    assert isinstance(rows, list) and all(isinstance(row, dict) for row in rows), f"{command}: invalid ads"
+    return rows
+
+
+def _diagnostic_tail(remote: RemoteClient, path: str) -> Optional[str]:
+    """Read the bounded tail of an owned regular file, never a symlink or FIFO."""
+    program = '''
+import json, os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    print('null')
+else:
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        assert stat.S_ISREG(info.st_mode), 'diagnostic path is not a regular file'
+        stream.seek(max(0, info.st_size - 2048))
+        print(json.dumps(stream.read(2048).decode('utf-8', errors='replace')))
+'''
+    result = remote.sudo(shlex.join(['python3', '-c', program, path]), hide=True, timeout=5)
+    return json.loads(result.stdout)
+
+
 def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
                         scheduler: str, duration: int = 600, *,
                         workload_script: str = "/vagrant/test_jobs/collection_gate_workload.py",
                         slurm_oversubscribe: bool = False) -> GateWorkload:
     """Submit a uniquely named workload, then pair live worker PIDs to scheduler state."""
-    allowed = {"/vagrant/test_jobs/collection_gate_workload.py", "/vagrant/test_jobs/kernel_io_gate_workload.py"}
+    flamegraph_script = "/vagrant/test_jobs/job_flamegraph_gate_workload.py"
+    allowed = {"/vagrant/test_jobs/collection_gate_workload.py", "/vagrant/test_jobs/kernel_io_gate_workload.py",
+               flamegraph_script}
     if workload_script not in allowed:
         raise ValueError("unsupported gate workload script")
     if slurm_oversubscribe and scheduler != "slurm":
@@ -720,6 +760,9 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
     sudo_shell(worker, f"mkdir -p -m 0755 /var/lib/joblens-gate && "
                f"install -d -m 1777 {shlex.quote(directory)}", hide=True, timeout=10)
     OWNED_WORKLOAD_PATHS.add(evidence)
+    is_flamegraph = workload_script == flamegraph_script
+    if is_flamegraph:
+        OWNED_FLAMEGRAPH_PATHS.add(evidence)
     script = workload_script
     if scheduler == "condor":
         submit = (f"executable = /usr/bin/python3\narguments = {script} {evidence} {duration}\n"
@@ -762,17 +805,36 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
     else:
         raise ValueError(f"unsupported scheduler: {scheduler}")
 
+    def startup_failure(detail: str) -> None:
+        logs = {}
+        for suffix in (('.err', '.out') if scheduler == 'condor' else ('.out',)):
+            path = base + suffix
+            assert path in OWNED_SUBMISSION_PATHS
+            try:
+                logs[suffix] = _diagnostic_tail(controller, path)
+            except Exception as error:
+                logs[suffix] = f'unavailable ({type(error).__name__})'
+        raise GateWorkloadStartupError(f'{scheduler} {native} exited or was held before identity readiness; '
+                                       f'{detail}; owned scheduler output={logs}')
+
     def pair() -> Optional[GateWorkload]:
         result = sudo_shell(worker, f"test -s {shlex.quote(evidence)} && cat {shlex.quote(evidence)}",
                             hide=True, warn=True, timeout=10)
         if not result.ok:
+            if is_flamegraph:
+                assert evidence in OWNED_FLAMEGRAPH_PATHS
+                startup_note = _diagnostic_tail(worker, evidence + '.startup-error')
+                if startup_note:
+                    startup_failure(f'worker startup error={startup_note.strip()}')
             if scheduler == "condor":
-                query = controller.run(f"condor_q {native} -json", hide=True, timeout=10)
-                rows = json.loads(query.stdout)
+                query = controller.run(f"condor_q {native} -json", hide=True, warn=True, timeout=10)
+                rows = condor_ad_rows(query, f'condor_q {native}')
                 if rows:
                     row = rows[0]
                     status = {key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "RemoteHost",
                              "HoldReason", "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")}
+                    if is_flamegraph and f"{row.get('ClusterId')}.{row.get('ProcId')}" == native and row.get('JobStatus') == 5:
+                        startup_failure(f'scheduler hold={status}')
                     machine = row.get("RemoteHost", "")
                     identity_note = ""
                     if isinstance(machine, str) and machine.startswith("slot"):
@@ -784,10 +846,12 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
                         except AssertionError as exc:
                             identity_note = f"; {exc}"
                     raise AssertionError(f"Condor {native} identity evidence unavailable; scheduler={status}{identity_note}")
-                history = controller.run(f"condor_history {native} -match 1 -json", hide=True, timeout=10)
-                previous = json.loads(history.stdout)
+                history = controller.run(f"condor_history {native} -match 1 -json", hide=True, warn=True, timeout=10)
+                previous = condor_ad_rows(history, f'condor_history {native}')
                 safe = [{key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "HoldReason",
                          "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")} for row in previous]
+                if is_flamegraph and any(f"{row['ClusterId']}.{row['ProcId']}" == native for row in safe):
+                    startup_failure(f'no matching queue ad; history={safe}')
                 raise AssertionError(f"Condor {native} identity evidence unavailable; history={safe}")
             raise AssertionError(f"{scheduler} {native} identity evidence not yet readable")
         data = json.loads(result.stdout)
@@ -797,8 +861,8 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
             stat = worker.run(f"cat /proc/{int(process['pid'])}/stat", hide=True, timeout=10).stdout
             assert int(stat.rsplit(") ", 1)[1].split()[19]) == process["start_ticks"]
         if scheduler == "condor":
-            query = controller.run(f"condor_q {native} -json", hide=True, timeout=10)
-            rows = json.loads(query.stdout)
+            query = controller.run(f"condor_q {native} -json", hide=True, warn=True, timeout=10)
+            rows = condor_ad_rows(query, f'condor_q {native}')
             assert len(rows) == 1 and rows[0]["JobStatus"] == 2, (
                 f"Condor {native} not RUNNING: "
                 f"{[{key: row.get(key) for key in ('ClusterId', 'ProcId', 'JobStatus', 'RemoteHost', 'HoldReason', 'ExitCode')} for row in rows]}"
@@ -912,6 +976,23 @@ def sample_offset(worker: RemoteClient) -> int:
     return int(result.stdout.strip())
 
 
+def read_filewriter_increment(worker: RemoteClient, offset: int) -> tuple[int, list[str]]:
+    """Read only complete lines from mixed text/NDJSON without advancing past a partial record."""
+    program = (
+        "import json,sys; f=open(sys.argv[1], 'rb'); offset=int(sys.argv[2]); "
+        "size=f.seek(0,2); f.seek(max(0,offset-1)); before=f.read(1) if offset else b'\\n'; "
+        "data=f.read(max(0,size-offset)); "
+        "assert len(data)==size-offset, 'incomplete or truncated FileWriter output'; "
+        "complete=data[:data.rfind(b'\\n')+1]; "
+        "lines=complete.split(b'\\n')[int(before!=b'\\n'):-1]; "
+        "print(json.dumps([offset+len(complete), [line.decode('utf-8') for line in lines]]))"
+    )
+    result = worker.sudo(f"python3 -c {shlex.quote(program)} {shlex.quote(JOBLENS_OUTPUT_LOG)} {offset}",
+                         hide=True, timeout=10)
+    end, lines = json.loads(result.stdout)
+    return end, lines
+
+
 def wait_gate_samples(worker: RemoteClient, offset: int, job_id: int,
                       process: Dict[str, int]) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
@@ -942,8 +1023,8 @@ def verify_natural_completion(controller: RemoteClient, worker: RemoteClient, wo
     if hasattr(workload, "worker"):
         assert data.get("worker") == workload.worker and data.get("parent") == workload.parent
     if workload.scheduler == "condor":
-        result = controller.run(f"condor_history {workload.native_id} -match 1 -json", hide=True, timeout=10)
-        rows = json.loads(result.stdout)
+        result = controller.run(f"condor_history {workload.native_id} -match 1 -json", hide=True, warn=True, timeout=10)
+        rows = condor_ad_rows(result, f'condor_history {workload.native_id}')
         assert len(rows) == 1, f"{workload.native_id}: scheduler completion history missing"
         row = rows[0]
         assert f"{row.get('ClusterId')}.{row.get('ProcId')}" == workload.native_id

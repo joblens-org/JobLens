@@ -212,11 +212,12 @@ foreach(bpf_c ${BPF_C_LIST})
         file(GLOB profile_bpf_headers CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/include/ebpf/profile*.h")
     endif()
     add_custom_command(OUTPUT ${bpf_o}
-        COMMAND ${CLANG} -g -O2 -target bpf ${profile_bpf_flags}
+        COMMAND ${CLANG} -g -O2 -target bpf ${profile_bpf_flags} -MMD -MF ${bpf_o}.d
                 -I${CMAKE_BINARY_DIR}/include
                 -I${CMAKE_SOURCE_DIR}/include
                 -c ${bpf_c} -o ${bpf_o}
         DEPENDS ${bpf_c} ${VMLINUX_H_OUT} ${profile_bpf_headers}
+        DEPFILE ${bpf_o}.d
         COMMENT "[eBPF] Building ${bpf_o}")
     list(APPEND BPF_O_LIST ${bpf_o})
 endforeach()

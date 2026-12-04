@@ -81,6 +81,22 @@ collectors_config:
     # - name: new_io_usage
     #   type: NewIOUsageCollector
     #   config: new_io_usage_config
+    # Optional job flamegraphs (select by instance name for specific jobs):
+    # - {name: oncpu_flamegraph, type: JobFlamegraphCollector, config: oncpu_flamegraph_config}
+    # - {name: offcpu_flamegraph, type: JobFlamegraphCollector, config: offcpu_flamegraph_config}
+
+# oncpu_flamegraph_config:
+#   mode: oncpu
+#   freq: 1
+#   sample_hz: 49
+#   outputs: {text: [file_writer]}
+# offcpu_flamegraph_config:
+#   mode: offcpu
+#   freq: 1
+#   min_block_us: 1000
+#   max_offcpu_per_cpu: 100
+#   outputs: {text: [file_writer]}
+# See doc/job_cpu_flamegraphs.md for scope, production limits and rendering.
 
 cpumem_collector_config:
   freq: 1                                    # Sample once per second

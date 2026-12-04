@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "collector/job_flamegraph_profile.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+
+namespace joblens::flamegraph {
+namespace {
+constexpr size_t max_rows = 64;
+constexpr uint64_t locator_grace_ns = 250000000;
+
+std::optional<uint64_t> number(std::string_view text, int base = 10)
+{
+    if (text.empty()) return std::nullopt;
+    uint64_t value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return std::nullopt;
+    return value;
+}
+
+uint32_t bounded_option(const nlohmann::json& cfg, const char* name,
+                        uint32_t fallback, uint32_t low, uint32_t high)
+{
+    const auto it = cfg.find(name);
+    if (it == cfg.end()) return fallback;
+    std::optional<uint64_t> value;
+    if (it->is_string()) value = number(it->get_ref<const std::string&>());
+    else if (it->is_number_unsigned()) value = it->get<uint64_t>();
+    else if (it->is_number_integer() && it->get<int64_t>() >= 0) value = it->get<uint64_t>();
+    if (!value || *value < low || *value > high)
+        throw std::invalid_argument(std::string(name) + " must be an integer in [" +
+                                    std::to_string(low) + ", " + std::to_string(high) + "]");
+    return static_cast<uint32_t>(*value);
+}
+
+std::string safe_label(std::string_view label)
+{
+    std::string text;
+    const auto length = std::min<size_t>(label.size(), 96);
+    text.reserve(length);
+    for (unsigned char c : label.substr(0, length))
+        text += c > ' ' && c <= '~' && c != ';' ? static_cast<char>(c) : '_';
+    return text.empty() ? "[unknown]" : text;
+}
+
+uint64_t add_weight(uint64_t a, uint64_t b)
+{
+    return a + std::min(b, std::numeric_limits<uint64_t>::max() - a);
+}
+
+void append_user_frame(std::string& stack, const bpf_stack_build_id& frame, bool& resolved)
+{
+    if (frame.status == BPF_STACK_BUILD_ID_EMPTY) return;
+    if (frame.status != BPF_STACK_BUILD_ID_VALID) {
+        stack += ";[user-unresolved]";
+        return;
+    }
+    static constexpr char hex[] = "0123456789abcdef";
+    stack += ";u:";
+    for (const auto byte : frame.build_id) {
+        stack += hex[byte >> 4];
+        stack += hex[byte & 15];
+    }
+    stack += "+0x";
+    char digits[16];
+    const auto encoded = std::to_chars(digits, digits + sizeof(digits), frame.offset, 16);
+    stack.append(digits, encoded.ptr);
+    resolved = true;
+}
+} // namespace
+
+Options Options::parse(const nlohmann::json& cfg)
+{
+    Options result;
+    if (!cfg.is_object() || !cfg.contains("mode") || !cfg["mode"].is_string())
+        throw std::invalid_argument("mode must be 'oncpu' or 'offcpu'");
+    const auto& mode = cfg["mode"].get_ref<const std::string&>();
+    if (mode == "oncpu") {
+        if (cfg.contains("min_block_us") || cfg.contains("max_offcpu_per_cpu") || cfg.contains("pending_limit"))
+            throw std::invalid_argument("offcpu options are not valid in oncpu mode");
+        result.sample_hz = bounded_option(cfg, "sample_hz", result.sample_hz, 1, 99);
+    } else if (mode == "offcpu") {
+        if (cfg.contains("sample_hz")) throw std::invalid_argument("sample_hz is only valid in oncpu mode");
+        result.mode = Mode::OffCpu;
+        result.min_block_us = bounded_option(cfg, "min_block_us", result.min_block_us, 1, 1000000);
+        result.max_offcpu_per_cpu = bounded_option(cfg, "max_offcpu_per_cpu", result.max_offcpu_per_cpu, 1, 200);
+        result.pending_limit = bounded_option(cfg, "pending_limit", result.pending_limit, 8, JF_MAX_PENDING);
+    } else {
+        throw std::invalid_argument("mode must be 'oncpu' or 'offcpu'");
+    }
+    return result;
+}
+
+void replace_members(VerifiedMembers& installed, const VerifiedMembers& wanted,
+                     const std::function<void(uint32_t, uint64_t)>& put,
+                     const std::function<void(uint32_t)>& remove,
+                     const std::function<void()>& activate)
+{
+    try {
+        for (auto it = installed.begin(); it != installed.end();) {
+            if (wanted.count(it->first)) { ++it; continue; }
+            remove(it->first);
+            it = installed.erase(it);
+        }
+        for (const auto& [pid, ticks] : wanted) {
+            auto [it, inserted] = installed.try_emplace(pid, ticks);
+            try { put(pid, ticks); }
+            catch (...) { if (inserted) installed.erase(it); throw; }
+            it->second = ticks;
+        }
+        if (!wanted.empty()) activate();
+    } catch (...) {
+        // No epoch is active. Return all tracked capacity immediately so
+        // another attached job can use it on the very next callback. If an
+        // erase itself fails, retain that key for retry rather than losing
+        // track of it, and keep attempting the remaining bounded set.
+        std::exception_ptr release_error;
+        for (auto it = installed.begin(); it != installed.end();) {
+            try {
+                remove(it->first);
+                it = installed.erase(it);
+            } catch (...) {
+                if (!release_error) release_error = std::current_exception();
+                ++it;
+            }
+        }
+        if (release_error) std::rethrow_exception(release_error);
+        throw;
+    }
+}
+
+std::vector<int> online_cpus(std::string_view text)
+{
+    constexpr uint64_t cpu_max = 8191;
+    std::vector<int> cpus;
+    for (;;) {
+        const auto comma = text.find(',');
+        const auto range = text.substr(0, comma);
+        const auto dash = range.find('-');
+        const auto first = number(range.substr(0, dash));
+        const auto last = dash == std::string_view::npos ? first : number(range.substr(dash + 1));
+        if (!first || !last || *first > *last || *last > cpu_max ||
+            (!cpus.empty() && *first <= static_cast<uint64_t>(cpus.back())))
+            throw std::invalid_argument("invalid /sys/devices/system/cpu/online");
+        for (uint64_t cpu = *first; cpu <= *last; ++cpu) cpus.push_back(static_cast<int>(cpu));
+        if (comma == std::string_view::npos) return cpus;
+        text.remove_prefix(comma + 1);
+    }
+}
+
+bool eligible_member(int pid, uint64_t start_ticks, std::string_view boot,
+                     std::string_view current_boot) noexcept
+{
+    return pid > 0 && start_ticks > 0 && !current_boot.empty() && current_boot == boot;
+}
+
+bool reap_pending(const jf_pending_key& key, bool admitted,
+                  const jf_pending_key* locator, uint64_t now_ns) noexcept
+{
+    if (!admitted) return true;
+    if (now_ns < key.since_ns || now_ns - key.since_ns < locator_grace_ns) return false;
+    return !locator || locator->cookie != key.cookie || locator->since_ns != key.since_ns ||
+           locator->tid != key.tid;
+}
+
+KernelSymbols KernelSymbols::read(std::istream& input)
+{
+    KernelSymbols result;
+    // Restrict to non-module core-text addresses. A symbol from an unloaded
+    // module must not resolve another module's later allocation.
+    std::string line;
+    for (size_t count = 0; count < 1000000 && std::getline(input, line); ++count) {
+        std::istringstream row(line);
+        std::string address, name, module;
+        char type;
+        if (!(row >> address >> type >> name) || (row >> module)) continue;
+        const auto ip = number(address, 16);
+        if (!ip || *ip == 0) continue;
+        if (name == "_stext") { result.first_ = *ip; continue; }
+        if (name == "_etext") { result.end_ = *ip; continue; }
+        if (result.symbols_.size() < 300000 && (type == 'T' || type == 't' || type == 'W' || type == 'w'))
+            result.symbols_.emplace_back(*ip, safe_label(name));
+    }
+    if (!result.first_ || result.end_ <= result.first_) {
+        // e.g. kallsyms read blocked by kernel's address-visibility policy.
+        return {};
+    }
+    const auto outside = [&](const auto& symbol) {
+        return symbol.first < result.first_ || symbol.first >= result.end_;
+    };
+    result.symbols_.erase(std::remove_if(result.symbols_.begin(), result.symbols_.end(), outside),
+                          result.symbols_.end());
+    std::sort(result.symbols_.begin(), result.symbols_.end());
+    return result;
+}
+
+std::string_view KernelSymbols::resolve(uint64_t ip) const
+{
+    if (ip < first_ || ip >= end_) return {};
+    auto next = std::upper_bound(symbols_.begin(), symbols_.end(), ip,
+                                 [](uint64_t key, const auto& row) { return key < row.first; });
+    return next == symbols_.begin() ? std::string_view{} : std::string_view(std::prev(next)->second);
+}
+
+std::string Snapshot::folded() const
+{
+    std::string out;
+    for (const auto& [stack, weight] : stacks)
+        out += stack + ' ' + std::to_string(weight) + '\n';
+    if (clipped_weight) out += "[other-stacks] " + std::to_string(clipped_weight) + '\n';
+    return out;
+}
+
+void Windows::bind(uint64_t job, uint64_t cookie, uint64_t member_epoch)
+{
+    if (!job || !cookie || !member_epoch) { erase(job); return; }
+    auto it = bindings_.find(job);
+    if (it == bindings_.end() || it->second.cookie != cookie || it->second.epoch != member_epoch)
+        bindings_.insert_or_assign(job, Binding{cookie, member_epoch, {}});
+}
+
+void Windows::erase(uint64_t job)
+{
+    bindings_.erase(job);
+}
+
+bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
+{
+    if (!bytes || len != sizeof(jf_sample)) return false;
+    jf_sample event;
+    std::memcpy(&event, bytes, sizeof(event)); // allow a byte-aligned source
+    if (!event.weight || !event.tgid || event.user_frames > JF_USER_DEPTH ||
+        event.kernel_frames > JF_KERNEL_DEPTH) return false;
+    auto selected = bindings_.find(event.job_id);
+    if (selected == bindings_.end() || selected->second.cookie != event.cookie ||
+        selected->second.epoch != event.member_epoch) return false;
+    auto& window = selected->second.window;
+    const auto terminator = static_cast<const char*>(std::memchr(event.comm, '\0', sizeof(event.comm)));
+    std::string stack = safe_label(std::string_view(event.comm, terminator ?
+                                                    terminator - event.comm : sizeof(event.comm)));
+    const auto bare_name = stack.size();
+    bool resolved = false;
+    for (size_t i = event.user_frames; i; --i) append_user_frame(stack, event.user[i - 1], resolved);
+    for (size_t i = event.kernel_frames; i; --i) {
+        if (!event.kernel[i - 1]) continue;
+        const auto symbol = symbols.resolve(event.kernel[i - 1]);
+        if (symbol.empty()) stack += ";[kernel-unresolved]";
+        else {
+            stack += ";k:";
+            stack += symbol;
+            resolved = true;
+        }
+    }
+    if (!resolved) ++window.unresolved_samples;
+    if (stack.size() == bare_name) stack += ";[no-stack]";
+    if (event.user_frames == JF_USER_DEPTH || event.kernel_frames == JF_KERNEL_DEPTH)
+        ++window.stack_at_limit_samples;
+    window.total_weight = add_weight(window.total_weight, event.weight);
+    auto found = window.stacks.find(stack);
+    if (found != window.stacks.end()) found->second = add_weight(found->second, event.weight);
+    else if (window.stacks.size() < max_rows) window.stacks.emplace(std::move(stack), event.weight);
+    else window.clipped_weight = add_weight(window.clipped_weight, event.weight);
+    return true;
+}
+
+Snapshot Windows::take(uint64_t job)
+{
+    auto it = bindings_.find(job);
+    if (it == bindings_.end()) return {};
+    return std::exchange(it->second.window, {});
+}
+} // namespace joblens::flamegraph
