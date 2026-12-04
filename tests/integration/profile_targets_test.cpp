@@ -21,16 +21,22 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <iostream>
 #include <link.h>
+#include <optional>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -363,10 +369,44 @@ void testAttachCalls(const ProcessIdentity& self, const std::string& exe)
 }
 #endif
 
-void testMemberLifecycle(const std::string& exe, bool execImage)
+enum class MemberTransition { Exit, Exec, FailedExec, ExitBeforeReady };
+constexpr auto kFixtureTimeout = std::chrono::seconds(5);
+
+// The replacement image writes 0 from main(). The original child writes
+// errno only on setup/exec failure. EOF is exclusively "no status received".
+std::optional<int> readExecStatus(int fd)
 {
+    const auto deadline = std::chrono::steady_clock::now() + kFixtureTimeout;
+    for (;;) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        check(remaining.count() > 0, "timed out waiting for replacement status");
+        pollfd event{fd, POLLIN, 0};
+        const int ready = poll(&event, 1, static_cast<int>(remaining.count()));
+        if (ready < 0 && errno == EINTR) continue;
+        check(ready != 0, "timed out waiting for replacement status");
+        check(ready == 1 && (event.revents & (POLLIN | POLLHUP)), "could not poll replacement status pipe");
+        int status;
+        const ssize_t size = read(fd, &status, sizeof(status));
+        if (size < 0 && errno == EINTR) continue;
+        if (size == 0) return std::nullopt;
+        check(size == sizeof(status) && status >= 0, "invalid replacement status");
+        return status;
+    }
+}
+
+[[noreturn]] void reportExecFailure(int fd, int error)
+{
+    while (write(fd, &error, sizeof(error)) < 0 && errno == EINTR) {}
+    _exit(2);
+}
+
+void testMemberLifecycle(const std::string& exe, const std::string& replacement, MemberTransition transition)
+{
+    const bool requestExec = transition != MemberTransition::Exit;
+    // A regular executable cannot be traversed as a directory: force ENOTDIR.
+    const std::string execPath = transition == MemberTransition::FailedExec ? replacement + "/missing" : replacement;
     int channel[2], lifetime[2], handshake[2];
-    check(pipe(channel) == 0 && pipe(lifetime) == 0 && pipe2(handshake, O_CLOEXEC) == 0,
+    check(pipe2(channel, O_CLOEXEC) == 0 && pipe2(lifetime, O_CLOEXEC) == 0 && pipe2(handshake, O_CLOEXEC) == 0,
           "could not create fixture pipes");
     const auto child = fork();
     check(child >= 0, "could not fork fixture");
@@ -375,28 +415,48 @@ void testMemberLifecycle(const std::string& exe, bool execImage)
         close(lifetime[1]);
         close(handshake[0]);
         char done;
-        if (read(channel[0], &done, 1) != 1 || !execImage) _exit(0);
-        if (dup2(lifetime[0], STDIN_FILENO) < 0) _exit(1);
-        execl("/bin/cat", "cat", nullptr);
-        _exit(2);
+        ssize_t size;
+        do { size = read(channel[0], &done, 1); } while (size < 0 && errno == EINTR);
+        if (!requestExec) _exit(size == 0 ? 0 : 1);
+        if (size != 1) _exit(1);
+        if (transition == MemberTransition::ExitBeforeReady) _exit(42);
+        // dup2 leaves the standard descriptors open across exec; the
+        // original pipe descriptors close automatically in the new image.
+        if (dup2(lifetime[0], STDIN_FILENO) < 0 || dup2(handshake[1], STDOUT_FILENO) < 0) {
+            reportExecFailure(handshake[1], errno);
+        }
+        execl(execPath.c_str(), execPath.c_str(), nullptr);
+        reportExecFailure(handshake[1], errno);
     }
     close(channel[0]);
     close(lifetime[0]);
     close(handshake[1]);
+    bool reaped = false;
     try {
         const auto original = member(child);
         const auto target = resolveFunction(original, {{basename(exe), {}}, "profile_targets_entry"});
         verifyTarget(target);
-        if (execImage) check(write(channel[1], "x", 1) == 1, "could not request fixture exec");
+        const auto procExe = "/proc/" + std::to_string(child) + "/exe";
+        struct stat oldImage{}, newImage{};
+        if (transition == MemberTransition::Exec) {
+            check(stat(procExe.c_str(), &oldImage) == 0 && stat(replacement.c_str(), &newImage) == 0 &&
+                  (oldImage.st_dev != newImage.st_dev || oldImage.st_ino != newImage.st_ino),
+                  "fixture replacement must be a different executable inode");
+        }
+        if (requestExec) check(write(channel[1], "x", 1) == 1, "could not request fixture exec");
         close(channel[1]);
         channel[1] = -1;
-        char done;
-        check(read(handshake[0], &done, 1) == 0, "fixture child exec/exit did not close handshake");
-        if (execImage) {
+        if (transition == MemberTransition::FailedExec) {
+            check(readExecStatus(handshake[0]) == ENOTDIR, "fixture treated a failed exec as ready");
+        } else if (transition == MemberTransition::ExitBeforeReady) {
+            check(!readExecStatus(handshake[0]).has_value(), "fixture treated an early exit as ready");
+        } else if (transition == MemberTransition::Exec) {
+            const auto status = readExecStatus(handshake[0]);
+            check(status.has_value(), "fixture exited before replacement reported readiness");
+            if (*status != 0) throw std::system_error(*status, std::generic_category(), "fixture could not exec replacement");
             check(member(child).start_ticks == original.start_ticks, "same-PID exec changed birth identity");
-            struct stat image{}, cat{};
-            check(stat(("/proc/" + std::to_string(child) + "/exe").c_str(), &image) == 0 &&
-                  stat("/bin/cat", &cat) == 0 && image.st_dev == cat.st_dev && image.st_ino == cat.st_ino,
+            struct stat image{};
+            check(stat(procExe.c_str(), &image) == 0 && image.st_dev == newImage.st_dev && image.st_ino == newImage.st_ino,
                   "fixture did not exec the replacement image");
             rejects(TargetStatus::StaleMember, [&] { verifyTarget(target); });
         }
@@ -405,14 +465,26 @@ void testMemberLifecycle(const std::string& exe, bool execImage)
         close(handshake[0]);
         handshake[0] = -1;
         int status = 0;
-        check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              "member fixture did not exit successfully");
+        pid_t waited;
+        const auto deadline = std::chrono::steady_clock::now() + kFixtureTimeout;
+        while ((waited = waitpid(child, &status, WNOHANG)) == 0 || (waited < 0 && errno == EINTR)) {
+            check(std::chrono::steady_clock::now() < deadline, "timed out waiting for member fixture exit");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        reaped = waited == child || (waited < 0 && errno == ECHILD);
+        const int expectedExit = transition == MemberTransition::FailedExec ? 2 :
+                                 transition == MemberTransition::ExitBeforeReady ? 42 : 0;
+        check(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == expectedExit,
+              "member fixture had an unexpected exit status");
         rejects(TargetStatus::StaleMember, [&] { verifyTarget(target); });
     } catch (...) {
         if (channel[1] >= 0) close(channel[1]);
         if (lifetime[1] >= 0) close(lifetime[1]);
         if (handshake[0] >= 0) close(handshake[0]);
-        waitpid(child, nullptr, 0);
+        if (!reaped) {
+            kill(child, SIGKILL);
+            while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+        }
         throw;
     }
 }
@@ -421,13 +493,16 @@ void testMemberLifecycle(const std::string& exe, bool execImage)
 int main(int argc, char** argv)
 {
     try {
-        check(argc == 3, "usage: PROFILE_TARGETS_TEST ABSOLUTE_DSO ABSOLUTE_STRIPPED_SAME_BASENAME_DSO");
+        check(argc == 4, "usage: PROFILE_TARGETS_TEST ABSOLUTE_DSO ABSOLUTE_STRIPPED_SAME_BASENAME_DSO EXEC_HELPER");
         const auto self = member(getpid());
         testFunction(self, argv[0]);
         testUsdt(self, argv[0]);
         testDso(self, argv[1], argv[2]);
-        testMemberLifecycle(argv[0], false);
-        testMemberLifecycle(argv[0], true);
+        testMemberLifecycle(argv[0], argv[3], MemberTransition::FailedExec);
+        testMemberLifecycle(argv[0], argv[3], MemberTransition::ExitBeforeReady);
+        testMemberLifecycle(argv[0], argv[3], MemberTransition::Exit);
+        testMemberLifecycle(argv[0], argv[3], MemberTransition::Exec);
+        std::cout << "profile_targets: exec readiness, failure and early exit PASS\n";
 #ifdef PROFILE_TARGETS_WRAP_ATTACH
         testAttachCalls(self, argv[0]);
         std::cout << "profile_targets: wrapped attach contract and cleanup PASS (no kernel attach)\n";

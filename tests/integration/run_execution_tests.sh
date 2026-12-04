@@ -156,7 +156,10 @@ run_observations() {
             "$root/tests/integration/profile_targets_dso.cpp" -o "$work/dso-$build_id/libtarget.so"
     done
     strip --strip-unneeded "$work/dso-2/libtarget.so"
-    run_profile_case profile_targets_test "$work/dso-1/libtarget.so" "$work/dso-2/libtarget.so"
+    ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror \
+        "$root/tests/integration/profile_targets_exec_child.cpp" -o "$work/profile_targets_exec_child"
+    run_profile_case profile_targets_test "$work/dso-1/libtarget.so" "$work/dso-2/libtarget.so" \
+        "$work/profile_targets_exec_child"
 }
 
 case "$suite" in
