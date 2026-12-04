@@ -71,6 +71,9 @@ public:
     virtual bool beginDrain(uint64_t job_id) = 0;
     // Actual state for status reporting. Honest about an untracked instance.
     virtual ActualCollectionState actual(uint64_t job_id) = 0;
+    // nullopt = not a configured collector instance. False = no v1 route
+    // for that representation. Does not start or initialize the collector.
+    virtual std::optional<bool> profileRoute(const std::string&, OutputKind) { return std::nullopt; }
 };
 
 // Runtime -> registry.

@@ -18,6 +18,7 @@
 #include <csignal>
 
 #include "common/main_utils.hpp"
+#include "common/local_rpc.hpp"
 
 #include "common/config.hpp"
 #include "core/collector_registry.hpp"
@@ -125,6 +126,8 @@ int runJobLensService(const cxxopts::ParseResult& result){
         // Shutdown order: stop admission and discovery polling,
         // drain the scheduler's accepted work, then finalize the removal
         // acknowledgements and close the registry-owned store.
+        // Stop local commands before destroying their registry/runtime targets.
+        RPCServer::instance().stop();
         JobRegistry::instance().stopDiscovery();
         CollectorScheduler::instance().shutdown();
         WriterManager::instance().shutdown();

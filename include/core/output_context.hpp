@@ -55,19 +55,22 @@ public:
 
     const SampleMetadata& sample() const { return *sample_; }
 
-    /// 该通道是否已声明（构造开销优化，不保证队列容量）。
+    /// Before building payloads: checks for demand and pins the first stream
+    /// ticket (including no subscription) for this channel/sample.
     bool enabled(std::string_view channel) const;
 
     /// 通道已绑定的目标；未知通道返回空列表。
     const std::vector<OutputTarget>& targets(std::string_view channel) const;
 
     /// 向通道的全部目标广播一条记录。
-    [[nodiscard]] EmitReport emit(std::string_view channel, OutputPayload payload);
+    [[nodiscard]] EmitReport emit(std::string_view channel, OutputPayload payload,
+                                  std::optional<ObservationWindow> observed = std::nullopt);
 
     /// 只向通道上已绑定的某个 writer 提交（用于按 writer 实例渲染的元数据）。
     [[nodiscard]] EmitReport emit_to(std::string_view channel,
                                      std::string_view writer_name,
-                                     OutputPayload payload);
+                                     OutputPayload payload,
+                                     std::optional<ObservationWindow> observed = std::nullopt);
 
     /// 本次上下文是否出现过无效/被拒绝的提交（与采集是否成功独立）。
     bool had_error() const { return !errors_.empty(); }
@@ -83,20 +86,22 @@ public:
     void set_write_observer(WriteBegin begin, WriteEnd end);
 
 private:
-    EmitReport emit_internal(std::string_view channel, OutputPayload payload);
-    EmitReport emit_to_internal(std::string_view channel, std::string_view writer_name,
-                                OutputPayload payload);
+    uint64_t ticket_for(const ResolvedChannel& route) const;
+    EmitReport emit_internal(std::string_view channel, std::optional<std::string_view> writer_name,
+                             OutputPayload payload, std::optional<ObservationWindow> observed);
     bool begin_write(std::string_view channel);
     void end_write(std::string_view channel, const EmitReport& report, bool began);
     EmitReport submit(const ResolvedChannel& route,
-                      const std::vector<BaseWriter*>& destinations,
-                      const std::vector<OutputTarget>& targets,
-                      std::string_view channel,
-                      OutputPayload payload);
+                      size_t first, size_t last, OutputPayload payload,
+                      std::optional<ObservationWindow> observed);
     void record_error(std::string message);
 
     std::shared_ptr<const OutputRouter> router_;
     std::shared_ptr<const SampleMetadata> sample_;
+    // A collector normally has one streamed channel; keep its ticket inline.
+    using ChannelTicket = std::pair<const ResolvedChannel*, uint64_t>;
+    mutable ChannelTicket first_ticket_{};
+    mutable std::vector<ChannelTicket> more_tickets_;
     uint64_t next_sequence_ = 0;
     size_t submitted_ = 0;
     std::vector<std::string> errors_;

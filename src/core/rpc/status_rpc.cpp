@@ -28,12 +28,13 @@ void registerStatusRpc(JobRegistry& registry) {
 
     RPCServer::instance().register_method("joblens/capabilities",
         [&registry](const nlohmann::json& req) -> nlohmann::json {
-            (void)req;
             const auto health = registry.storeHealth();
             nlohmann::json out;
             out["status"] = "ok";
             out["api_version"] = 2;
             out["collection_control_version"] = 1;
+            if (req.is_object() && req.contains("include_profile_stream") && req["include_profile_stream"] == true)
+                out["profile_stream_version"] = 1;
             out["native_identity_selectors"] = true;
             out["job_scope"] = "current_local_instances";
             // Contract field name shared with the trigger Pydantic model.

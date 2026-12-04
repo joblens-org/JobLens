@@ -160,6 +160,8 @@ writers_config:
 ctl_cfg: {}
 EOF
 
+run_test stream_writer_output_test "$work/stream-output"
+run_test stream_writer_fifo_test "$work/profile"
 run_test output_contract_test "$work/contract.yaml"
 run_test output_routing_test "$work/routing.yaml"
 run_test collector_output_test "$work/collector_output"

@@ -41,6 +41,8 @@
 #include "core/maintenance_config.hpp"
 #include "core/rpc/register_all.hpp"
 #include "core/collector_registry.hpp"
+#include "core/writer_manager.hpp"
+#include "writer/stream_writer.hpp"
 #include "common/utils.hpp"
 #include "common/common_job.hpp"
 #include "common/local_rpc.hpp"
@@ -310,11 +312,17 @@ private:
             return;
         }
         std::unique_lock lg(registry_.records_mtx_);
-        for (auto& record : assign_)
+        for (auto& record : assign_) {
+            const auto it = registry_.records_.find(record.job.JobID);
+            if (it != registry_.records_.end()) registry_.retireProfileLocked(it->second, &record);
             registry_.records_[record.job.JobID] = std::move(record);
+        }
         for (auto& record : replace_) {
             const auto it = registry_.records_.find(record.job.JobID);
-            if (it != registry_.records_.end()) it->second = std::move(record);
+            if (it != registry_.records_.end()) {
+                registry_.retireProfileLocked(it->second, &record);
+                it->second = std::move(record);
+            }
         }
         for (const auto& entry : index_release_) {
             const auto it = registry_.identity_index_.find(entry.first);
@@ -553,6 +561,7 @@ void JobRegistry::openStore(const JobRegistryOptions& options)
     });
     if (store_->ready()) {
         const auto health = store_->health();
+        profile_db_uuid_ = health.db_uuid;
         spdlog::info("JobRegistry: store ready (schema {}, migration {})",
                      health.schema_version, health.migration_state);
     } else {
@@ -857,8 +866,8 @@ std::optional<JobRegistry::RefreshedEvidence> JobRegistry::applyRefreshedRecord(
         // The refresh read ran unlocked: the record may have moved on. Re-read
         // the current image and decide from it, never from the snapshot.
         const auto current = ownRecord(snapshot.job.JobID);
-        if (!current || current->first_seen_us != snapshot.first_seen_us ||
-            current->state == RecordState::Closing) return std::nullopt;
+        if (!current || current->state == RecordState::Closing ||
+            !sameRecordExecution(snapshot, *current)) return std::nullopt;
 
         // A newer observation committed while this pass was reading: its facts
         // win and its evidence is fresher than this pass' verdict.
@@ -880,6 +889,8 @@ std::optional<JobRegistry::RefreshedEvidence> JobRegistry::applyRefreshedRecord(
                          current->job.JobID, result.error);
             return std::nullopt;
         }
+        outcome.first_seen_us = updated.first_seen_us;
+        outcome.manager = manager_of(updated.job);
         if (result.disposition == UpsertDisposition::Unchanged) {
             // Evidence did not move: no revision, no durable write, no wake.
             // Publish the memory image anyway so the read order and
@@ -919,14 +930,14 @@ bool JobRegistry::removeIfConfirmed(const JobRecord& record, const std::string& 
     // decision for an older execution must never remove newer ownership.
     const auto current = ownRecord(record.job.JobID);
     if (!current) return false;
-    if (!(manager_of(current->job) == manager_of(record.job))) {
+    if (!sameRecordExecution(*current, record)) {
         spdlog::info("JobRegistry: JobID {} changed execution identity before "
                      "removal; keeping current ownership", record.job.JobID);
         return false;
     }
 
     rememberEnded(record);
-    if (!removeJob(record.job.JobID)) {
+    if (!removeJobWithEvidence(record.job.JobID, &record)) {
         noteHeartbeatError("job removal failed for JobID " +
                            std::to_string(record.job.JobID));
         return false;
@@ -1090,7 +1101,7 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
         // and never removed. A presence observation restores the verdict; the
         // call is outside hb_mtx_ (records_mtx_ is taken under it, never the
         // other way) and before the seen/no-evidence short-circuits.
-        setExecutionPresumedLive(record.job.JobID, absences == 0);
+        if (!setExecutionPresumedLive(record, absences == 0)) continue;
         if (seen_this_pass) continue;
 
         // The eager refresh this pass already read is the record's evidence;
@@ -1100,6 +1111,7 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
         const auto refreshed_it = pass.refreshed.find(record.job.JobID);
         if (refreshed_it == pass.refreshed.end()) continue;
         const RefreshedEvidence& evidence = refreshed_it->second;
+        if (evidence.first_seen_us != record.first_seen_us || evidence.manager != manager_of(record.job)) continue;
 
         // Records without a complete execution manager (manual
         // registrations, unresolved observations) have no manager to probe.
@@ -2665,6 +2677,10 @@ nlohmann::json JobRegistry::updateManualInstance(const JobRecord& target, const 
 }
 
 bool JobRegistry::removeJob(uint64_t jobID) {
+    return removeJobWithEvidence(jobID, nullptr);
+}
+
+bool JobRegistry::removeJobWithEvidence(uint64_t jobID, const JobRecord* expected) {
     // A registered command is also the retry point after a failed write: the
     // store first verifies every uncertain row before any new mutation.
     if (store_ && store_->recoveryRequired()) {
@@ -2676,7 +2692,7 @@ bool JobRegistry::removeJob(uint64_t jobID) {
         }
     }
     auto record = ownRecord(jobID);
-    if (!record) return false;
+    if (!record || (expected && !sameRecordExecution(*expected, *record))) return false;
 
     // The closing fact must be durable before anything destructive starts: a
     // failed write leaves the instance active and accepted, with no drain.
@@ -2698,6 +2714,8 @@ bool JobRegistry::removeJob(uint64_t jobID) {
             std::lock_guard<std::mutex> mutation_lock(mutation_mtx_);
             std::shared_lock rl(records_mtx_);
             const auto it = records_.find(jobID);
+            if (expected && (it == records_.end() || !sameRecordExecution(*expected, it->second)))
+                return false;
             if (it == records_.end() || it->second.state == RecordState::Closing) {
                 // Already archived by a concurrent finalize, or already
                 // Closing: nothing durable left to mark.
@@ -3092,6 +3110,8 @@ void JobRegistry::publishRecord(JobRecord record) {
         if (const auto key = keyOf(record.job)) record.index_key = key->index_key();
     }
     std::unique_lock lg(records_mtx_);
+    const auto previous = records_.find(id);
+    if (previous != records_.end()) retireProfileLocked(previous->second, &record);
     records_[id] = std::move(record);
     if (!records_[id].index_key.empty()) {
         identity_index_[records_[id].index_key] = id;
@@ -3106,6 +3126,7 @@ void JobRegistry::eraseRecordLocked(uint64_t id) {
         if (idx != identity_index_.end() && idx->second == id)
             identity_index_.erase(idx);
     }
+    retireProfileLocked(it->second, nullptr);
     records_.erase(it);
 }
 
@@ -3123,18 +3144,10 @@ void JobRegistry::applyRecovered(const std::vector<JobRecord>& adopted,
                 identity_index_.erase(idx);
         }
         if (!row.index_key.empty()) identity_index_[row.index_key] = row.job.JobID;
-        records_[row.job.JobID] = row;
+        if (it != records_.end()) retireProfileLocked(it->second, &row);
+        records_[row.job.JobID] = std::move(row);
     }
-    for (const auto id : removed) {
-        auto it = records_.find(id);
-        if (it == records_.end()) continue;
-        if (!it->second.index_key.empty()) {
-            const auto idx = identity_index_.find(it->second.index_key);
-            if (idx != identity_index_.end() && idx->second == id)
-                identity_index_.erase(idx);
-        }
-        records_.erase(it);
-    }
+    for (const auto id : removed) eraseRecordLocked(id);
 }
 
 // One observation against the current record image: pure decision, no
@@ -3521,6 +3534,8 @@ UpsertResult JobRegistry::upsertObservedJob(const Job& job,
                     std::unique_lock lg(records_mtx_);
                     if (!durable->index_key.empty())
                         identity_index_[durable->index_key] = job_id;
+                    const auto previous = records_.find(job_id);
+                    if (previous != records_.end()) retireProfileLocked(previous->second, &*durable);
                     records_[job_id] = std::move(*durable);
                 }
             }
@@ -4002,6 +4017,11 @@ ICollectionRuntime* JobRegistry::collectionRuntime() const {
 }
 
 void JobRegistry::setCollectionRuntime(ICollectionRuntime* runtime) {
+    if (runtime) {
+        auto writer = WriterManager::instance().profile_writer();
+        std::unique_lock lock(records_mtx_);
+        profile_writer_ = writer;
+    }
     std::lock_guard<std::mutex> lock(runtime_mtx_);
     collection_runtime_ = runtime;
 }
@@ -4020,34 +4040,6 @@ void JobRegistry::wake_runtime() {
     // into a typed refusal.
     joblens::MutationGateScope gate;
     runtime->wake();
-}
-
-bool JobRegistry::runtimeRecords(std::vector<JobRecord>& out) const {
-    out.clear();
-    // Unavailable is not empty: the runtime must keep its attachments instead
-    // of detaching everything because the store cannot be read. The same holds
-    // while a write outcome is unknown: memory and disk may disagree, so the
-    // runtime must not act on either image.
-    if (!store_ || !store_->ready() || store_->recoveryRequired()) return false;
-    out = ownRecords();
-    return true;
-}
-
-bool JobRegistry::runtimeRecord(uint64_t job_id,
-                                std::optional<JobRecord>& out) const {
-    out.reset();
-    if (!store_ || !store_->ready() || store_->recoveryRequired()) return false;
-    out = ownRecord(job_id);
-    return true;
-}
-
-void JobRegistry::setExecutionPresumedLive(uint64_t jobID, bool presumed_live) {
-    // Liveness evidence only. It never changes the lifecycle state and never
-    // authorizes removal; it gates kernel admission. Runtime state: not
-    // persisted, rebuilt by observation after a restart.
-    std::unique_lock lg(records_mtx_);
-    const auto it = records_.find(jobID);
-    if (it != records_.end()) it->second.presumed_live = presumed_live;
 }
 
 void JobRegistry::regRPCHandle() {
