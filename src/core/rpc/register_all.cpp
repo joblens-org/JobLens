@@ -17,10 +17,12 @@
 #include "core/rpc/diagnostics_rpc.hpp"
 #include "core/rpc/jobs_rpc.hpp"
 #include "core/rpc/status_rpc.hpp"
+#include "core/rpc/streams_rpc.hpp"
 
 void registerJobRpc(JobRegistry& registry) {
     joblens::rpc::registerJobsRpc(registry);
     joblens::rpc::registerCollectionRpc(registry);
     joblens::rpc::registerStatusRpc(registry);
     joblens::rpc::registerDiagnosticsRpc(registry);
+    joblens::rpc::registerStreamsRpc(registry);
 }

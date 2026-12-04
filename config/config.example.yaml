@@ -74,6 +74,10 @@ collectors_config:
     - name: cpumem_collector
       type: CPUMemCollector
       config: cpumem_collector_config
+    # Optional local profile stream (requires the StreamWriter below).
+    # - name: basic_profile
+    #   type: BasicInfoCollector
+    #   config: basic_profile_config
     # - name: new_io_usage
     #   type: NewIOUsageCollector
     #   config: new_io_usage_config
@@ -94,6 +98,12 @@ cpumem_collector_config:
   # use_writers:
   #   - file_writer
 
+# Only the taskstats document channel supplies a stream observation window.
+# The stream is closed by default; configuring it doesn't set job collection intent.
+# basic_profile_config:
+#   freq: 1
+#   outputs: {document: [profile_stream]}
+
 # ============================================================
 # Writer Configuration — FileWriter only
 # ============================================================
@@ -107,6 +117,10 @@ writers_config:
     - name: file_writer
       type: FileWriter
       config: file_writer_config
+    # - {name: profile_stream, type: StreamWriter, config: profile_stream_config}
+
+# Root-owned local FIFO directory: /run/JobLens/profile (0700). No global IPC tuning.
+# profile_stream_config: {}
 
 file_writer_config:
   path: /var/log/joblens/output.log          # Default output file path (required)

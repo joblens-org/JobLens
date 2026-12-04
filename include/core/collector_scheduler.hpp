@@ -74,6 +74,7 @@ public:
     // produced. True = the runtime owns the drain and will call onDrained().
     bool beginDrain(uint64_t job_id) override;
     ActualCollectionState actual(uint64_t job_id) override;
+    std::optional<bool> profileRoute(const std::string& name, OutputKind kind) override;
 
     static CollectorScheduler& instance();
 

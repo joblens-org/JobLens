@@ -266,14 +266,15 @@ void BasicInfoCollector::calculate_io_speed(BasicInfo& info, const struct taskst
 }
 
 
-std::vector<BasicInfo> BasicInfoCollector::sample_job(const Job& job) {
+std::vector<BasicInfo> BasicInfoCollector::sample_job(const Job& job, ObservationWindow* observation) {
     if (!inited) {
         spdlog::error("BasicInfoCollector not initialized");
         return {};
     }
     
     std::vector<BasicInfo> infos;
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    auto oldest = now;
     
     // 逐个进程采集
     for (int pid : pids_of(job)) {
@@ -290,6 +291,14 @@ std::vector<BasicInfo> BasicInfoCollector::sample_job(const Job& job) {
         
         // 获取基本信息
         info.name = std::string(stats.ac_comm);
+        // Document rates use the previous successful taskstats sample. Use
+        // the earliest contributing baseline, before the counters overwrite
+        // it. The total counters are current snapshots, not event history.
+        if (observation) {
+            const auto baseline = pid_state_dict.find(pid);
+            if (baseline != pid_state_dict.end() && baseline->second.lastTime.time_since_epoch().count() > 0)
+                oldest = std::min(oldest, baseline->second.lastTime);
+        }
         // 计算各项指标
         calculate_cpu_percent(info, stats, now);
         calculate_io_speed(info, stats, now);
@@ -308,11 +317,12 @@ std::vector<BasicInfo> BasicInfoCollector::sample_job(const Job& job) {
     spdlog::debug("BasicInfoCollector: collected {} entries for job {}", 
                   infos.size(), job.JobID);
     
+    if (observation && !infos.empty()) *observation = {oldest, std::chrono::steady_clock::now()};
     return infos;
 }
 
 std::vector<OutputChannel> BasicInfoCollector::output_channels() const {
-    return {{"document", OutputKind::Document}, {"text", OutputKind::Text}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text}};
 }
 
 nlohmann::json BasicInfoCollector::to_document(const std::vector<BasicInfo>& infos) const {
@@ -375,9 +385,12 @@ std::string BasicInfoCollector::to_text(const std::vector<BasicInfo>& infos) con
 
 CollectOutcome BasicInfoCollector::collect(const Job& job, OutputContext& output) {
     if (!inited) return {CollectState::Failed, "BasicInfoCollector not initialized"};
-    if (!output.enabled("document") && !output.enabled("text")) return {};
-    const auto infos = sample_job(job);
-    if (output.enabled("document")) output.emit("document", Document{to_document(infos)});
-    if (output.enabled("text")) output.emit("text", Text{to_text(infos)});
+    const bool document = output.enabled("document");
+    const bool text = output.enabled("text");
+    if (!document && !text) return {};
+    ObservationWindow observation{};
+    const auto infos = sample_job(job, document ? &observation : nullptr);
+    if (document) (void)output.emit("document", Document{to_document(infos)}, observation);
+    if (text) (void)output.emit("text", Text{to_text(infos)});
     return {};
 }
