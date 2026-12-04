@@ -40,7 +40,11 @@ public:
     RPCServer& operator=(const RPCServer&) = delete;
     
     // 注册方法 - 使用json作为参数和返回值
-    void register_method(const std::string& name, std::function<json(const json&)> func);
+    // Private resource methods require a kernel-authenticated same-UID peer
+    // even in a development run without the service's private umask.
+    enum class Access { Local, SameUser };
+    void register_method(const std::string& name, std::function<json(const json&)> func,
+                         Access access = Access::Local);
 
     void start();
     void run();

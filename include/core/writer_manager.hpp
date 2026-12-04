@@ -27,6 +27,8 @@
 #include "writer/base_writer.hpp"
 
 
+namespace joblens::profile { class StreamWriter; }
+
 class WriterManager {
 public:
     ~WriterManager();
@@ -38,6 +40,7 @@ public:
     BaseWriter* find(const std::string& name);
     const BaseWriter* find(const std::string& name) const;
     std::vector<std::string> names() const;
+    std::shared_ptr<joblens::profile::StreamWriter> profile_writer() const;
 
     /// 进程运行标识 + 采样序号，用于构造稳定的 sample_id / record_id。
     std::string process_run_id() const { return process_run_id_; }
@@ -69,6 +72,7 @@ private:
     // the manager lock and uses them outside it, so a concurrent shutdown can
     // swap and shut the writers down without destroying one mid-query.
     std::vector<std::shared_ptr<BaseWriter>> writers_;
+    std::shared_ptr<joblens::profile::StreamWriter> profile_writer_;
     mutable std::mutex m_;
     bool initialized_ = false;
     std::string process_run_id_;

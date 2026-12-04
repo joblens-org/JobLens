@@ -196,6 +196,7 @@ struct Job {
     // Execution evidence: which local run produced these facts. Not identity:
     // the facts name the job, and this block only proves the processes.
     ExecutionEvidence                       execution;
+    std::string                             profile_execution_id;
 
     static constexpr auto reflection() {
         return std::make_tuple(
@@ -472,8 +473,8 @@ class JobEventContext;
 class SystemEventContext;
 
 // 输出通道与 payload 类型标签。定义在此以便 CollectorHandle 声明通道，
-// 具体 payload 容器（Document/Text/MetricBatch）位于 core/output_record.h。
-enum class OutputKind { Document, Text, Metrics };
+// 具体 payload 容器（Document/Text/MetricBatch/Binary）位于 core/output_record.h。
+enum class OutputKind { Document, Text, Metrics, Binary };
 
 inline const char* to_string(OutputKind kind)
 {
@@ -481,6 +482,7 @@ inline const char* to_string(OutputKind kind)
         case OutputKind::Document: return "document";
         case OutputKind::Text:     return "text";
         case OutputKind::Metrics:  return "metrics";
+        case OutputKind::Binary:   return "binary";
     }
     return "unknown";
 }
@@ -488,6 +490,8 @@ inline const char* to_string(OutputKind kind)
 struct OutputChannel {
     std::string name;
     OutputKind kind = OutputKind::Document;
+    // Only opt in when this channel supplies the true observation window.
+    bool carries_observation_window = false;
 };
 
 class OutputContext;

@@ -785,8 +785,20 @@ void CollectorScheduler::updateJobCollect(const Job& job){
     notifySystemCollectors(job, JobEvent::Updated);
 }
 
+std::optional<bool> CollectorScheduler::profileRoute(const std::string& name, OutputKind kind) {
+    std::lock_guard lock(m_);
+    const auto it = collector_info_dict.find(name);
+    if (it == collector_info_dict.end()) return std::nullopt;
+    const auto& info = it->second;
+    if (!info.route_ok() || !info.router || info.scope != CollectorScope::Job) return false;
+    for (const auto& channel : info.router->channels()) {
+        if (channel.kind == kind && info.router->find(channel.name)->direct_index) return true;
+    }
+    return false;
+}
+
 void CollectorScheduler::buildOutputRoute(collector_info& info) {
-    auto result = OutputRouter::build(info.name, info.config_name, info.channels);
+    auto result = OutputRouter::build(info.name, info.config_name, info.channels, info.scope);
     if (!result.ok()) {
         info.route_error = result.error;
         runtime_->error(info.name, result.error);

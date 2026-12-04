@@ -42,20 +42,33 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 link_test() {
-    local source=$1 name=$2
+    local source=$1 name=$2 mode=${3:-test} optimization=-O0
+    if [[ "$mode" == bench ]]; then optimization=-O2; fi
     local link=""
     while IFS= read -r command; do
         if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
     done < <(ninja -C "$build" -t commands JobLens)
     [[ -n "$link" ]] || { printf '%s\n' 'Could not find the Ninja JobLens link command' >&2; exit 1; }
-    ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_defines \
+    ${CXX:-c++} -std=c++17 "$optimization" -g -Wall -Wextra $joblens_test_werror $joblens_test_defines \
         -DYAML_CPP_STATIC_DEFINE -DHAS_STRING_VIEW=1 \
         -I"$build/include" -I"$root/include" -I/usr/include/libnl3 \
         $joblens_test_extra_flags -c "$source" -o "$work/$name.o"
     command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$name.o\"}
     command=${command/ -o JobLens / -o \"$work\/$name\" }
     (cd "$build"; bash -c "$command")
-    gate_run_test 120 "$work/$name" "$work/$name-data"
+    if [[ "$mode" == bench ]]; then
+        python3 "$root/tests/integration/bench_stream_profile.py" "$work/$name" "$JOBLENS_STREAM_BENCH_DIR"
+    else
+        gate_run_test 120 "$work/$name" "$work/$name-data"
+    fi
 }
 
+if [[ -n ${JOBLENS_STREAM_BENCH_DIR:-} ]]; then
+    [[ -z ${JOBLENS_GATE_TEST_RESULTS:-} ]] || { echo "benchmark cannot replace gate tests" >&2; exit 1; }
+    link_test "$root/tests/integration/stream_profile_bench_driver.cpp" stream_profile_bench_driver bench
+    exit
+fi
+
 link_test "$root/tests/integration/collection_rpc_test.cpp" collection_rpc_test
+
+link_test "$root/tests/integration/stream_writer_rpc_test.cpp" stream_writer_rpc_test

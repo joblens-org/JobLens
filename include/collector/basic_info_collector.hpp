@@ -13,7 +13,7 @@
  * limitations under the License. */
 #pragma once
 
-#include "core/collector_type.h"
+#include "core/output_record.h"
 #include "icollector.h"
 #include <spdlog/spdlog.h>
 #include <linux/taskstats.h>
@@ -58,7 +58,7 @@ public:
     std::vector<OutputChannel> output_channels() const override;
 
 private:
-    std::vector<BasicInfo> sample_job(const Job& job);
+    std::vector<BasicInfo> sample_job(const Job& job, ObservationWindow* observation);
     nlohmann::json to_document(const std::vector<BasicInfo>& infos) const;
     std::string to_text(const std::vector<BasicInfo>& infos) const;
     // Netlink连接管理
