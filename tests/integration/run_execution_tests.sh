@@ -4,7 +4,7 @@
 # Usage:
 #   bash tests/integration/run_execution_tests.sh [build-dir] [--suite NAME]
 #
-# Suites: executor, matrix, poller, lifecycle, sources, all. Unknown suites
+# Suites: executor, matrix, poller, lifecycle, sources, observations, all. Unknown suites
 # fail. Later implementation tasks add timers and finalization here.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -130,6 +130,38 @@ run_sources() {
     gate_run_test 120 "$work/source_test" "$work/sources"
 }
 
+run_observations() {
+    local link="" command
+    while IFS= read -r command; do
+        if [[ "$command" == *" -o JobLens "* ]]; then link=$command; fi
+    done < <(ninja -C "$build" -t commands JobLens)
+    [[ -n "$link" ]] || { printf '%s\n' 'Could not find the Ninja JobLens link command' >&2; exit 1; }
+    run_profile_case() {
+        local name=$1 command
+        shift
+        ${CXX:-c++} -std=c++17 -O0 -g $joblens_test_defines \
+            -I"$build/include" -I"$root/include" -I/usr/include/libnl3 \
+            $joblens_test_extra_flags -c "$root/tests/integration/$name.cpp" -o "$work/$name.o"
+        command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/$name.o\"}
+        command=${command/ -o JobLens / -o \"$work\/$name\" }
+        (cd "$build"; bash -c "$command")
+        gate_run_test 60 "$work/$name" "$@"
+    }
+    run_profile_case profile_capture_test "$root/docs/superpowers/specs/profile-v1/vectors.json" "$work/profile.yaml"
+    run_profile_case profile_span_test
+    run_profile_case profile_io_test
+    mkdir "$work/dso-1" "$work/dso-2"
+    for build_id in 1 2; do
+        ${CXX:-c++} -shared -fPIC -Wl,--build-id -DPROFILE_TARGETS_DSO_VALUE="$build_id" \
+            "$root/tests/integration/profile_targets_dso.cpp" -o "$work/dso-$build_id/libtarget.so"
+    done
+    strip --strip-unneeded "$work/dso-2/libtarget.so"
+    ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror \
+        "$root/tests/integration/profile_targets_exec_child.cpp" -o "$work/profile_targets_exec_child"
+    run_profile_case profile_targets_test "$work/dso-1/libtarget.so" "$work/dso-2/libtarget.so" \
+        "$work/profile_targets_exec_child"
+}
+
 case "$suite" in
     executor)
         run_executor
@@ -146,12 +178,16 @@ case "$suite" in
     sources)
         run_sources
         ;;
+    observations)
+        run_observations
+        ;;
     all)
         run_executor
         run_matrix
         run_poller
         run_lifecycle
         run_sources
+        run_observations
         ;;
     *)
         printf 'Unknown execution suite: %s\n' "$suite" >&2

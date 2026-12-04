@@ -160,6 +160,29 @@ set_target_properties(LevelDB::LevelDB PROPERTIES
     IMPORTED_LOCATION "${LEVELDB_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${LEVELDB_INCLUDE_DIR}")
 
+# Older distro libbpf builds keep the syscall backends and fail closed for
+# missing probe APIs rather than falling back to global tracefs attachment.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES ${LIBBPF_INCLUDE_DIRS})
+set(CMAKE_REQUIRED_LIBRARIES ${LIBBPF_LINK_LIBRARIES})
+check_cxx_source_compiles("#include <bpf/libbpf.h>
+int main() { bpf_uprobe_opts o{}; o.sz=sizeof(o); o.attach_mode=PROBE_ATTACH_MODE_LINK;
+return bpf_program__attach_uprobe_opts(nullptr, 1, nullptr, 0, &o) != nullptr; }"
+    JOBLENS_PROFILE_HAVE_UPROBE_LINK)
+check_cxx_source_compiles("#include <bpf/libbpf.h>
+int main() { bpf_uprobe_opts o{}; o.sz=sizeof(o); o.attach_mode=PROBE_ATTACH_MODE_PERF;
+return bpf_program__attach_uprobe_opts(nullptr, 1, nullptr, 0, &o) != nullptr; }"
+    JOBLENS_PROFILE_HAVE_UPROBE_PERF)
+check_cxx_source_compiles("#include <bpf/libbpf.h>
+int main() { return bpf_program__attach_usdt(nullptr, 1, nullptr, nullptr, nullptr, nullptr) != nullptr; }"
+    JOBLENS_PROFILE_HAVE_USDT_API)
+find_path(JOBLENS_PROFILE_USDT_INCLUDE bpf/usdt.bpf.h HINTS ${LIBBPF_INCLUDE_DIRS})
+if(JOBLENS_PROFILE_HAVE_USDT_API AND JOBLENS_PROFILE_USDT_INCLUDE)
+    set(JOBLENS_PROFILE_HAVE_USDT ON)
+endif()
+unset(CMAKE_REQUIRED_LIBRARIES)
+unset(CMAKE_REQUIRED_INCLUDES)
+
 # ---- eBPF Compilation ----
 file(GLOB BPF_C_LIST CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/ebpf/*.bpf.c")
 set(BPF_OBJECT_DIR "${CMAKE_BINARY_DIR}/bpf_obj")
@@ -176,12 +199,24 @@ add_custom_command(OUTPUT ${VMLINUX_H_OUT}
 foreach(bpf_c ${BPF_C_LIST})
     get_filename_component(name ${bpf_c} NAME_WE)
     set(bpf_o "${BPF_OBJECT_DIR}/${name}.bpf.o")
+    set(profile_bpf_flags)
+    set(profile_bpf_headers)
+    if(name MATCHES "^profile_")
+        if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+            continue()
+        endif()
+        set(profile_bpf_flags -mcpu=v3 -D__TARGET_ARCH_x86)
+        if(JOBLENS_PROFILE_HAVE_USDT)
+            list(APPEND profile_bpf_flags -DJOBLENS_PROFILE_HAVE_USDT=1 -I${JOBLENS_PROFILE_USDT_INCLUDE})
+        endif()
+        file(GLOB profile_bpf_headers CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/include/ebpf/profile*.h")
+    endif()
     add_custom_command(OUTPUT ${bpf_o}
-        COMMAND ${CLANG} -g -O2 -target bpf
+        COMMAND ${CLANG} -g -O2 -target bpf ${profile_bpf_flags}
                 -I${CMAKE_BINARY_DIR}/include
                 -I${CMAKE_SOURCE_DIR}/include
                 -c ${bpf_c} -o ${bpf_o}
-        DEPENDS ${bpf_c} ${VMLINUX_H_OUT}
+        DEPENDS ${bpf_c} ${VMLINUX_H_OUT} ${profile_bpf_headers}
         COMMENT "[eBPF] Building ${bpf_o}")
     list(APPEND BPF_O_LIST ${bpf_o})
 endforeach()
@@ -193,6 +228,11 @@ list(FILTER PROFILER_SOURCES EXCLUDE REGEX ".*/ebpf/.*")
 
 add_executable(JobLens ${PROFILER_SOURCES})
 add_dependencies(JobLens ebpf_objects)
+foreach(feature UPROBE_LINK UPROBE_PERF USDT)
+    if(JOBLENS_PROFILE_HAVE_${feature})
+        target_compile_definitions(JobLens PRIVATE JOBLENS_PROFILE_HAVE_${feature}=1)
+    endif()
+endforeach()
 
 target_include_directories(JobLens
     PRIVATE
