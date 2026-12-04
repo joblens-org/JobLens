@@ -375,6 +375,9 @@ pressure_cfg: {auto_start: false, outputs: {binary: [profile]}}
         check(frame.meta.at("ok") == true && frame.meta.at("reason") == "job_retired", "active retirement terminal frame");
         break;
     }
+    // The stream can end before the scheduler archives the Closing record.
+    // Drain that write before arming a store-wide fault for the next job.
+    eventually([&] { return !registry.jobRecord(71); }, "active stream fixture did not finish retirement");
 
     job.JobID = 74;
     job.JobNativeID = "ambiguous-retirement";
