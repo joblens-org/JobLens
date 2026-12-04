@@ -56,6 +56,11 @@ def _resolve_loglevel() -> str:
     return str(_trigger_config().get("logging", {}).get("level", "info")).lower()
 
 
+def _profile_stream_enabled():
+    config = _trigger_config().get("profile_stream")
+    return isinstance(config, dict) and config.get("enabled") is True
+
+
 def _resolve_bind() -> str:
     """监听地址按以下优先级解析：
 
@@ -88,7 +93,8 @@ bind = _resolve_bind()
 
 # Worker configuration
 workers = 1
-worker_class = "sync"
+worker_class = "gthread" if _profile_stream_enabled() else "sync"
+threads = 8 if worker_class == "gthread" else 1
 timeout = 120
 keepalive = 5
 
@@ -118,6 +124,17 @@ def post_fork(server, worker):
         f"GRPC_ENABLE_FORK_SUPPORT={os.environ.get('GRPC_ENABLE_FORK_SUPPORT')}, "
         f"GRPC_POLL_STRATEGY={os.environ.get('GRPC_POLL_STRATEGY')}"
     )
+
+
+def post_worker_init(worker):
+    # The relay relies on wsgi.Response writing to environ['gunicorn.socket']
+    # and closing the iterable on write failure in this exact version.
+    from gunicorn import __version__
+    from gunicorn.workers.gthread import ThreadWorker
+
+    if (_profile_stream_enabled() and __version__ == "21.2.0"
+            and type(worker) is ThreadWorker and worker.cfg.workers == 1 and worker.cfg.threads == 8):
+        worker.wsgi.config["JOBLENS_PROFILE_STREAM_WORKER"] = True
 
 
 def worker_exit(server, worker):

@@ -7,6 +7,7 @@ import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -140,6 +141,66 @@ def test_rpc_client_preserves_legitimate_list_results(tmp_path: Path) -> None:
     result = _call_with_response(tmp_path, [{"name": "collector-a"}, {"name": "collector-b"}])
 
     assert result == [{"name": "collector-a"}, {"name": "collector-b"}]
+
+
+def test_rpc_client_keeps_overlapping_requests_and_replies_on_separate_connections(tmp_path: Path) -> None:
+    socket_path = str(tmp_path / "overlap.sock")
+    client = RPCClient(socket_path, timeout=3)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(2) as pool:
+        listener.bind(socket_path)
+        listener.listen(2)
+        listener.settimeout(2)
+        first = pool.submit(client.call, "first/method", {"value": 1})
+        first_connection, _ = listener.accept()
+        with first_connection, first_connection.makefile("rb") as first_request:
+            first_connection.settimeout(2)
+            assert json.load(first_request) == {"method": "first/method", "params": {"value": 1}}
+
+            # The second call must complete while the first is still waiting for its reply.
+            second = pool.submit(client.call, "second/method", {"value": 2})
+            second_connection, _ = listener.accept()
+            with second_connection, second_connection.makefile("rb") as second_request:
+                second_connection.settimeout(2)
+                assert json.load(second_request) == {"method": "second/method", "params": {"value": 2}}
+                second_connection.sendall(b'{"value":20}')
+                second_connection.shutdown(socket.SHUT_WR)
+                assert second.result(timeout=2) == {"value": 20}
+
+            assert not first.done()
+            first_connection.sendall(b'{"value":10}')
+            first_connection.shutdown(socket.SHUT_WR)
+            assert first.result(timeout=2) == {"value": 10}
+
+
+def test_rpc_client_does_not_treat_timeout_as_end_of_reply(tmp_path: Path) -> None:
+    socket_path = str(tmp_path / "without-eof.sock")
+    client = RPCClient(socket_path, timeout=0.5)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(1) as pool:
+        listener.bind(socket_path)
+        listener.listen(1)
+        listener.settimeout(2)
+        reply = pool.submit(client.call, "test/method")
+        connection, _ = listener.accept()
+        with connection, connection.makefile("rb") as request:
+            connection.settimeout(2)
+            assert json.load(request) == {"method": "test/method", "params": {}}
+            # A valid JSON prefix is not a complete EOF-delimited RPC reply.
+            connection.sendall(b'{"status":"ok"}')
+            with pytest.raises(RPCError, match="deadline"):
+                reply.result(timeout=2)
+
+
+def test_rpc_client_expired_caller_deadline_does_not_send_request(tmp_path: Path) -> None:
+    socket_path = str(tmp_path / "expired.sock")
+    client = RPCClient(socket_path, timeout=3)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(socket_path)
+        listener.listen(1)
+        listener.setblocking(False)
+        with pytest.raises(RPCError, match="deadline"):
+            client.call("test/method", deadline=time.monotonic() - 1)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
 
 
 def test_unknown_writer_info_returns_404_when_rpc_method_is_missing() -> None:

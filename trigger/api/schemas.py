@@ -415,4 +415,6 @@ class CapabilitiesResponse(BaseModel):
     job_scope: Optional[str] = Field(None, description="job scope 语义，如 current_local_instances")
     db_schema_version: Optional[int] = Field(None, description="DB schema 版本")
     ready: Optional[bool] = Field(None, description="作业持久层是否已完成迁移并可用")
+    profile_stream_version: Optional[int] = Field(None, description="Core 本地流协议（按需查询）")
+    profile_stream_ready: Optional[bool] = Field(None, description="Trigger 是否能接收 v1 流请求（按需查询）")
     model_config = {"extra": "allow"}

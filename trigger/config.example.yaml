@@ -13,6 +13,12 @@ service:
   host: 127.0.0.1
   port: 7592
 
+# Opt-in node-only v1 profile relay. Requires existing HTTP token auth and
+# a matching Core with the optional StreamWriter route. Keep off until the
+# Gunicorn worker and downstream acceptance tests pass for the deployment.
+profile_stream:
+  enabled: false
+
 # Logging configuration
 logging:
   level: INFO  # Log level: DEBUG / INFO / WARNING / ERROR / CRITICAL
