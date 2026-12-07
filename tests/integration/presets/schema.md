@@ -201,23 +201,11 @@ schedulers:
 - 非空字符串
 - 路径格式不作强制要求（接受相对路径和绝对路径）
 
-### 6.3 `joblens.mode` 与历史基线
+### 6.3 `joblens.mode`
 
-`mode` 省略时为 `install`。`upgrade` 仅能配合 `--gate --report-dir`
-运行，禁止保留或复用 VM；普通 `--match` 只选择 install 模式（严格模式
-可选择升级 preset）。升级配置还须提供 `baseline_tag`、`baseline_rpm` 与
-`baseline_sha256`：tag 格式须为 `ver-X.Y.Z`，资产名必须为对应版本的
-`joblens-X.Y.Z-el9.x86_64.rpm`，摘要须为 64 位小写十六进制。版本控制、
-评审过的 preset 中的摘要是信任根；新增基线只需新增同形 preset 和清单项。
-旧包存于 `rpms/baseline/`，既有文件摘要不匹配
-直接失败；不存在时从本仓库固定 Release URL 获取并验证。host 在启动 VM 前
-验证，guest 安装前重新验证。候选 RPM 同样要求唯一文件与候选 SHA。
-
-controller 是不替换配置或数据库的原样新装对照，worker 专供旧库升级和
-回滚；两条结果独立记录、任一失败整个 case 失败。隔离 VM 的常规初始化会
-设置 SELinux permissive 并准备 EPEL，worker 才为测试夹具显式准备输出目录。
-原样新装不得预建该目录；如失败，另测准备目录后的原配置并继续升级链路，
-但原样新装红项仍阻断。
+VM preset 只执行候选 RPM 的安装测试。`mode` 可省略；如果显式指定，
+只接受 `install`。严格门禁要求直接位于 `rpms/` 的唯一候选 RPM，
+并在启动 VM 前核对候选包的 SHA-256。
 
 **示例**：
 ```yaml

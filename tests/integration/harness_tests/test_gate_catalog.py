@@ -47,6 +47,15 @@ def test_new_existing_check_is_selected_from_catalog_data(tmp_path, valid_catalo
     assert {item["id"] for item in checks} == {"python.trigger", "core.new-check"}
 
 
+def test_repository_full_gate_selects_only_current_install_vms():
+    module = catalog_module()
+    catalog = module.load_catalog(ROOT / "tests/gate/catalog.yaml", ROOT)
+    selected = module.select_checks(catalog, set(catalog["risk_paths"]))
+    assert {row["target"] for row in selected if row["kind"] == "vm_preset"} == {
+        "alm9-default", "alm9-manual-trigger", "alm9-rule-engine", "alm9-kernel-attribution",
+    }
+
+
 @pytest.mark.parametrize("mutation", [
     lambda c: c.update(schema_version=2),
     lambda c: c.update(schema_version=True),

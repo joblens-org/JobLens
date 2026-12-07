@@ -4,7 +4,6 @@ import importlib
 import os
 import re
 import shlex
-import stat
 import subprocess
 import sys
 import time
@@ -35,27 +34,6 @@ build_cleanup_cmds = utils.build_cleanup_cmds
 build_filewriter_paths = utils.build_filewriter_paths
 
 JOBLENS_OUTPUT_EXPORT_DIR = INTEGRATION_ROOT / ".runtime" / "joblens-output-logs"
-
-
-def _output_export_dir() -> Path:
-    """Use the runner-owned private directory for upgrade diagnostics only."""
-    directory = os.environ.get("JOBLENS_UPGRADE_PRIVATE_EXPORT_DIR")
-    if directory is None:
-        return JOBLENS_OUTPUT_EXPORT_DIR
-    path = Path(directory)
-    if (not path.is_absolute() or path.name != "guest-logs" or ".." in path.parts or
-            not path.parent.name.startswith("joblens-gate-") or path.is_symlink() or path.parent.is_symlink()):
-        raise ValueError("invalid private upgrade diagnostic directory")
-    owner = path.parent.stat()
-    if (not stat.S_ISDIR(owner.st_mode) or owner.st_uid != os.geteuid() or owner.st_mode & 0o077):
-        raise ValueError("upgrade diagnostic parent is not private")
-    if path.exists():
-        target = path.stat()
-        if not stat.S_ISDIR(target.st_mode) or target.st_uid != os.geteuid() or target.st_mode & 0o077:
-            raise ValueError("upgrade diagnostic directory is not private")
-    else:
-        path.mkdir(mode=0o700)
-    return path
 
 
 def _safe_test_log_name(nodeid: str) -> str:
@@ -89,7 +67,7 @@ def _export_joblens_logs(
     除了默认的 output.log 外，还导出 extra_paths 中配置的
     活动文件、旋转文件和临时文件。
     """
-    test_log_dir = _output_export_dir() / _safe_test_log_name(nodeid)
+    test_log_dir = JOBLENS_OUTPUT_EXPORT_DIR / _safe_test_log_name(nodeid)
     test_log_dir.mkdir(parents=True, exist_ok=True)
 
     _export_remote_command(
