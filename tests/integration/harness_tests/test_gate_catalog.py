@@ -52,7 +52,8 @@ def test_repository_full_gate_selects_only_current_install_vms():
     catalog = module.load_catalog(ROOT / "tests/gate/catalog.yaml", ROOT)
     selected = module.select_checks(catalog, set(catalog["risk_paths"]))
     assert {row["target"] for row in selected if row["kind"] == "vm_preset"} == {
-        "alm9-default", "alm9-manual-trigger", "alm9-rule-engine", "alm9-kernel-attribution",
+        "alm9-default", "alm9-manual-trigger", "alm9-rule-engine",
+        "alm9-kernel-attribution-condor", "alm9-kernel-attribution-slurm",
     }
 
 

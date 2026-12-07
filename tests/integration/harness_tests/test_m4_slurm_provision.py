@@ -22,7 +22,7 @@ def module():
 
 
 @pytest.mark.parametrize("preset,requested", [("alm9-rule-engine", True),
-                                               ("alm9-kernel-attribution", True),
+                                               ("alm9-kernel-attribution-slurm", True),
                                                ("alm9-default", False)])
 def test_preset_controller_output_and_worker_copy(monkeypatch, tmp_path, preset, requested):
     runner = module()

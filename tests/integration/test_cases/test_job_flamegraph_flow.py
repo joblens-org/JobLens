@@ -32,7 +32,10 @@ def _worker_json(worker, program, *args):
 
 @pytest.fixture(scope='module')
 def flamegraph_elf(worker):
-    assert utils.PRESET_NAME == 'alm9-kernel-attribution'
+    assert utils.PRESET_NAME in {
+        'alm9-kernel-attribution',  # Existing standalone physical-node harness.
+        'alm9-kernel-attribution-condor', 'alm9-kernel-attribution-slurm',
+    }
     packages = 'gcc binutils glibc-devel'  # Guest test tools, not RPM dependencies.
     if not worker.run(f'rpm -q {packages}', hide=True, warn=True, timeout=10).ok:
         worker.sudo(f'dnf -y install {packages}', hide=True, timeout=240)

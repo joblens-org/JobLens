@@ -34,7 +34,8 @@ on:
           - alm9-default
           - alm9-manual-trigger
           - alm9-rule-engine
-          - alm9-kernel-attribution
+          - alm9-kernel-attribution-condor
+          - alm9-kernel-attribution-slurm
       strict_gate:
         description: 'Require explicit required_cases and strict evidence'
         required: false

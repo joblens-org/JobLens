@@ -279,6 +279,11 @@ tests:
 `required_cases` 重复列出这些节点。发布门禁从候选配置独立重算相同清单，
 空结果、缺少结果或与声明不匹配的记录都不能通过。
 
+Condor 与 Slurm 分别使用 `alm9-kernel-attribution-condor` 和
+`alm9-kernel-attribution-slurm`，共享候选 RPM 和采集配置，但各自新建 VM
+和 Core。不要在同一 Core 中合并执行两组 Capture 用例：已结束的会话
+仍在保留窗口内占用留存槽位。
+
 ```bash
 python3 tests/integration/run_preset.py alm9-default --gate --report-dir /path/to/reports
 ```

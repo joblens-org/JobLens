@@ -18,7 +18,8 @@ def test_rule_and_kernel_risks_select_distinct_real_environment_checks():
     rules = {row["id"]: row for row in module.select_checks(catalog, {"rules"})}
     kernel = {row["id"]: row for row in module.select_checks(catalog, {"kernel"})}
     assert rules["vm.rules"]["target"] == "alm9-rule-engine"
-    assert kernel["vm.kernel-attribution"]["target"] == "alm9-kernel-attribution"
+    for scheduler in ("condor", "slurm"):
+        assert kernel[f"vm.kernel-attribution-{scheduler}"]["target"] == f"alm9-kernel-attribution-{scheduler}"
     assert kernel["kernel.events"]["capability"] == "bpf"
     assert kernel["kernel.batch-lookup"]["capability"] == "bpf"
     assert kernel["kernel.batch-lookup"]["needs_build"] is False
@@ -32,7 +33,9 @@ def test_attribution_source_and_deployment_changes_select_kernel_risk():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     catalog = module.load_catalog(ROOT / "tests/gate/catalog.yaml", ROOT)
-    paths = ["src/collector/new_capture_example.cpp", "include/collector/capture_preset.hpp",
+    paths = ["src/collector/new_capture_example.cpp",
+             "tests/integration/presets/alm9-kernel-attribution-condor.yaml",
+             "tests/integration/presets/alm9-kernel-attribution-slurm.yaml", "include/collector/capture_preset.hpp",
              "src/core/job_registry.cpp", "src/job_watcher/condor_adapter.cpp",
              "include/job_watcher/slurm_job_watcher.hpp", "src/common/ebpf_common.cpp",
              "include/common/ebpf_common.hpp", "include/core/collector_type.h",
@@ -42,7 +45,8 @@ def test_attribution_source_and_deployment_changes_select_kernel_risk():
         risks = {risk for risk, patterns in catalog["risk_paths"].items()
                  if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)}
         checks = {row["id"] for row in module.select_checks(catalog, risks)}
-        assert {"kernel.events", "kernel.batch-lookup", "kernel.netns", "vm.kernel-attribution"} <= checks, path
+        assert {"kernel.events", "kernel.batch-lookup", "kernel.netns",
+                "vm.kernel-attribution-condor", "vm.kernel-attribution-slurm"} <= checks, path
 
 
 def test_writer_hot_path_runs_file_modes_executable(tmp_path):
