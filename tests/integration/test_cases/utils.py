@@ -770,6 +770,19 @@ else:
     return json.loads(result.stdout)
 
 
+def require_slurm_step_cgroup(job: str, step: str, memberships: dict[int, str]) -> str:
+    """Verify that the test workload actually ran in the expected v2 step scope."""
+    scope = re.compile(rf"^0::(/[^\n]*?/job_{re.escape(job)}/step_{re.escape(step)})(?:/[^\n]*)?$")
+    roots = set()
+    for pid, cgroups in memberships.items():
+        match = scope.search(cgroups.strip())
+        assert match, (f"Slurm test environment requires a cgroup v2 job_{job}/step_{step} "
+                       f"for PID {pid}; /proc cgroup={cgroups.strip()!r}")
+        roots.add(match[1])
+    assert len(roots) == 1, f"Slurm test environment has no single cgroup v2 step scope: {sorted(roots)}"
+    return roots.pop()
+
+
 def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
                         scheduler: str, duration: int = 600, *,
                         workload_script: str = "/vagrant/test_jobs/collection_gate_workload.py",
@@ -943,6 +956,11 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
             identity = {"scheduler_type": "slurm", "clusterName": cluster,
                         "JobNativeID": native, "step_id": step}
             slot = ""
+            pids = (int(data[role]["pid"]) for role in ("parent", "worker"))
+            memberships = {pid: worker.run(f"cat /proc/{pid}/cgroup", hide=True, timeout=10).stdout
+                           for pid in pids}
+            scope = require_slurm_step_cgroup(native, step, memberships)
+            print(f"Slurm test step cgroup v2: {scope}")
             print(f"slurm version: {controller.run('srun --version', hide=True, timeout=10).stdout.strip()}")
         print(f"workload identity={identity} slot={slot} parent={data['parent']} worker={data['worker']}", flush=True)
         return GateWorkload(scheduler, native, evidence, identity, data["parent"], data["worker"], slot)

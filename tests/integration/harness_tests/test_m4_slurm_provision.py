@@ -59,6 +59,7 @@ def test_preset_controller_output_and_worker_copy(monkeypatch, tmp_path, preset,
     command = next(command for node, command in commands if "/slurm/controller.sh" in command)
     assert ("--oversubscribe=2" in command) is requested
     assert (b"OverSubscribe=YES:2" in conf["controller"]) is requested
+    assert b"ProctrackType=proctrack/cgroup" in conf["controller"].splitlines()
     assert next(content for node, path, content in copied if path.endswith("slurm.conf")) == conf["controller"]
 
 

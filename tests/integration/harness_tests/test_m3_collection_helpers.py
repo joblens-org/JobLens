@@ -91,6 +91,28 @@ def test_exact_native_identity_never_selects_another_job_or_step(utils):
         utils.exact_job_record([rows[3], rows[3]], identity)
 
 
+def test_slurm_step_cgroup_accepts_members_in_distinct_leaves(utils):
+    paths = {100: "0::/system.slice/slurmstepd.scope/job_42/step_3/slurm\n",
+             101: "0::/system.slice/slurmstepd.scope/job_42/step_3/user/task_0\n"}
+    assert utils.require_slurm_step_cgroup("42", "3", paths) == (
+        "/system.slice/slurmstepd.scope/job_42/step_3"
+    )
+
+
+@pytest.mark.parametrize("path", [
+    "0::/system.slice/slurmd.service\n",
+    "0::/system.slice/slurmstepd.scope/job_42/step_30/user\n",
+    "0::/system.slice/slurmstepd.scope/job_420/step_3/user\n",
+    "5:cpuset:/system.slice/slurmstepd.scope/job_42/step_3/user\n",
+    "0::/other.scope/job_42/step_3/user\n",
+])
+def test_slurm_step_cgroup_rejects_unscoped_or_mismatched_members(utils, path):
+    with pytest.raises(AssertionError, match="Slurm test environment.*cgroup v2"):
+        utils.require_slurm_step_cgroup("42", "3", {
+            100: "0::/system.slice/slurmstepd.scope/job_42/step_3/slurm\n", 101: path,
+        })
+
+
 def test_incremental_file_read_fails_on_read_error_and_rejects_rotation(utils):
     class Worker:
         def __init__(self, value):
