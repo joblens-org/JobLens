@@ -94,10 +94,13 @@ def test_collectors_status_returns_502_for_core_error_response() -> None:
 
 
 def _serve_once(socket_path: str, response: object) -> threading.Thread:
+    ready = threading.Event()
+
     def server() -> None:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.bind(socket_path)
             listener.listen(1)
+            ready.set()
             connection, _ = listener.accept()
             with connection:
                 while connection.recv(4096):
@@ -106,11 +109,8 @@ def _serve_once(socket_path: str, response: object) -> threading.Thread:
 
     thread = threading.Thread(target=server, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 2
-    while not Path(socket_path).exists():
-        if time.monotonic() > deadline:
-            raise RuntimeError(f"socket 未在超时时间内创建: {socket_path}")
-        time.sleep(0.01)
+    if not ready.wait(timeout=2):
+        raise RuntimeError(f"RPC test server did not start listening: {socket_path}")
     return thread
 
 
