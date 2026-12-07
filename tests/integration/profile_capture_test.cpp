@@ -13,6 +13,7 @@
  * limitations under the License. */
 #include "collector/profile_capture.hpp"
 #include "collector/profile_runtime.hpp"
+#include "common/procfs.hpp"
 #include "common/utils.hpp"
 #include "core/collector_registry.hpp"
 #include "ebpf/profile_observation.h"
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <condition_variable>
 #include <thread>
+#include <unistd.h>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -153,10 +155,10 @@ void testRegistration()
         bool document = false;
         bool text = false;
         for (const auto& ch : handle.channels) {
-            document |= ch.name == "document" && ch.kind == OutputKind::Document;
-            text |= ch.name == "text" && ch.kind == OutputKind::Text;
+            document |= ch.name == "document" && ch.kind == OutputKind::Document && ch.carries_observation_window;
+            text |= ch.name == "text" && ch.kind == OutputKind::Text && !ch.carries_observation_window;
         }
-        check(document && text, "profile collector must advertise both kinds of output");
+        check(document && text, std::string(type) + " must advertise a timed document and unchanged text route");
     }
 }
 
@@ -237,6 +239,24 @@ void testCookieAndWindowEvidence()
           "a nominal report edge must not hide the actual clock bracket");
 }
 
+void testPointRejectsIncompleteMemberBeforeAttach()
+{
+    Job job;
+    job.JobID = 7;
+    const auto manager = read_process_identity("/proc", read_boot_id(), getpid());
+    check(manager.complete(), "test needs a positively identified local process");
+    job.execution.manager = manager;
+    job.execution.pid_identities = {{manager.pid, 0, manager.boot_id}};
+    try {
+        (void)prepareGetrusage(job, 1);
+    } catch (const CaptureError& error) {
+        check(std::string_view(error.what()) == "profile member identity is incomplete",
+              std::string("incomplete saved identity must be refused before BPF load: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("attempted to attach a member without saved birth ticks");
+}
+
 void testStrictRejection()
 {
     for (const auto& value : std::vector<json>{"250ms", "250 ", " 250", "-250", "+250", "0x100",
@@ -285,6 +305,14 @@ int main(int argc, char** argv)
         testRegistration();
         testSupersededBinding();
         testCookieAndWindowEvidence();
+        testPointRejectsIncompleteMemberBeforeAttach();
+        const Window bank{0, 5, 110, 200, 100, 196};
+        const auto event = observation(bank, 90, 180);
+        check(event && event->begin.time_since_epoch() == std::chrono::nanoseconds(90) &&
+              event->end.time_since_epoch() == std::chrono::nanoseconds(200),
+              "aggregate stream envelope must include earlier contributors and late bank boundary");
+        check(!observation(Window{}) && !observation(100, 99) && !observation(0, 99),
+              "absent or inverted observation evidence cannot produce a stream window");
         std::cout << "PASS profile options: vectors, defaults, YAML normalization fail-closed validation, registration and stale binding suppression\n";
         return 0;
     } catch (const std::exception& e) {

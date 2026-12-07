@@ -121,7 +121,8 @@ struct BpfCapture::Impl {
     std::vector<ProcessIdentity> members;
     std::vector<Executable> executables;
     ProcessIdentity manager;
-    uint64_t begin = 0, begin_earliest = 0;
+    uint64_t begin = 0, begin_earliest = 0, armed = 0, armed_earliest = 0, deadline = 0;
+    bool final_sealed = false;
     std::optional<Window> sealing;
     bool read_allowed = false;
 
@@ -191,6 +192,12 @@ BpfCapture::BpfCapture(const Job& job, uint64_t generation, std::string_view fil
         (size_t(bpf_map__value_size(stats)) + 7) / 8 * 8 * impl_->cpus * 2 > max_private_map_bytes) {
         throw CaptureError("unsupported", "profile counter allocation exceeds policy");
     }
+    auto* control = bpf_object__find_map_by_name(object, "profile_ctl");
+    if (!control || bpf_map__type(control) != BPF_MAP_TYPE_ARRAY || bpf_map__key_size(control) != sizeof(u32) ||
+        bpf_map__value_size(control) != sizeof(profile_control) || bpf_map__max_entries(control) != 1 ||
+        !(bpf_map__map_flags(control) & BPF_F_MMAPABLE)) {
+        throw CaptureError("unsupported", "profile control layout mismatch; install matching BPF objects");
+    }
     reuse(object, JOBLENS_PID2JOB_MAP_NAME);
     reuse(object, JOBLENS_CGROUP2JOB_MAP_NAME);
     if (const int err = bpf_object__load(object); err != 0) {
@@ -258,6 +265,62 @@ void BpfCapture::start() noexcept
                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     impl_->begin = monotonicNs();
 }
+bool BpfCapture::armTimed(uint64_t duration_ns) noexcept
+{
+    auto& p = *impl_;
+    p.armed_earliest = p.begin_earliest = monotonicNs();
+    if (!p.begin_earliest || !duration_ns || UINT64_MAX - p.begin_earliest < duration_ns) return false;
+    p.deadline = p.begin_earliest + duration_ns;
+    store(p.control->deadline_ns, p.deadline);
+    u64 expected = 0;
+    if (!__atomic_compare_exchange_n(&p.control->live, &expected, 1, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return false;
+    p.armed = p.begin = monotonicNs();
+    if (!p.begin || p.begin >= p.deadline) { revoke(); return false; }
+    return true;
+}
+
+uint64_t BpfCapture::beginEarliest() const noexcept { return impl_->armed_earliest; }
+uint64_t BpfCapture::beginLatest() const noexcept { return impl_->armed; }
+uint64_t BpfCapture::deadline() const noexcept { return impl_->deadline; }
+
+std::optional<Window> BpfCapture::finalWindow(uint64_t end_ns) noexcept
+{
+    auto& p = *impl_;
+    if (!p.deadline || valid() || !end_ns) return std::nullopt;
+    if (!p.sealing) {
+        if (p.final_sealed) return std::nullopt;
+        const auto seq = load(p.control->seq);
+        const auto end = std::min(end_ns, p.deadline);
+        if (end < p.begin_earliest) return std::nullopt;
+        p.sealing = Window{unsigned(seq & 1), seq, std::min(p.begin, end), end, p.begin_earliest, end};
+        p.final_sealed = true;
+    }
+    // Revoke happened before this load. A racing claimant may still bump the
+    // count but rechecks live before accessing counters, so cannot write here.
+    if (load(p.control->writers[p.sealing->bank])) return std::nullopt;
+    p.read_allowed = true;
+    return p.sealing;
+}
+
+bool BpfCapture::tailRead() const noexcept { return impl_->final_sealed && !impl_->sealing; }
+
+bool BpfCapture::quiet() const noexcept
+{
+    auto& ctl = *impl_->control;
+    return !valid() && !load(ctl.activities) && !load(ctl.writers[0]) && !load(ctl.writers[1]);
+}
+
+bool BpfCapture::detachLinks() noexcept
+{
+    revoke();
+    bool released = true;
+    for (auto it = impl_->links.rbegin(); it != impl_->links.rend(); ++it)
+        if (bpf_link__destroy(*it) != 0) released = false;
+    impl_->links.clear();
+    return released;
+}
+
 void BpfCapture::revoke() noexcept { store(impl_->control->live, 2); }
 void BpfCapture::invalidate() noexcept { revoke(); }
 bool BpfCapture::valid() const noexcept { return load(impl_->control->live) == 1; }
@@ -297,9 +360,10 @@ std::optional<Window> BpfCapture::window()
     if (!impl_->sealing) {
         const auto seq = load(ctrl.seq);
         const auto now = monotonicNs();
-        if (!now || now <= impl_->begin) return std::nullopt;
+        if (!now || now <= impl_->begin || (impl_->deadline && now >= impl_->deadline)) return std::nullopt;
         store(impl_->control->seq, seq + 1);
-        const auto after = monotonicNs();
+        const auto read_after = monotonicNs();
+        const auto after = impl_->deadline ? std::min(impl_->deadline, read_after) : read_after;
         impl_->sealing = Window{unsigned(seq & 1), seq, impl_->begin, after, impl_->begin_earliest, now};
         impl_->begin = after;
         impl_->begin_earliest = now;
@@ -524,9 +588,24 @@ nlohmann::json record(std::string_view schema, std::string_view kind, const Bind
     return data;
 }
 
-void emit(OutputContext& output, const nlohmann::json& data)
+std::optional<ObservationWindow> observation(uint64_t begin_ns, uint64_t end_ns) noexcept
 {
-    if (output.enabled("document")) (void)output.emit("document", Document{data});
+    if (!begin_ns || end_ns < begin_ns || end_ns > uint64_t(INT64_MAX)) return std::nullopt;
+    using Clock = std::chrono::steady_clock;
+    return ObservationWindow{Clock::time_point(std::chrono::nanoseconds(begin_ns)),
+                             Clock::time_point(std::chrono::nanoseconds(end_ns))};
+}
+
+std::optional<ObservationWindow> observation(const Window& w, uint64_t first, uint64_t last) noexcept
+{
+    if (!w.seq || !w.begin_earliest_ns) return std::nullopt;
+    return observation(first ? std::min(w.begin_earliest_ns, first) : w.begin_earliest_ns,
+                       std::max(w.end_ns, last));
+}
+
+void emit(OutputContext& output, const nlohmann::json& data, std::optional<ObservationWindow> observed)
+{
+    if (output.enabled("document")) (void)output.emit("document", Document{data}, observed);
     if (output.enabled("text")) (void)output.emit("text", Text{data.dump() + '\n'});
 }
 } // namespace profile

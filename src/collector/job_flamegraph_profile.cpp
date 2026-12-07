@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -15,6 +16,7 @@ namespace joblens::flamegraph {
 namespace {
 constexpr size_t max_rows = 64;
 constexpr uint64_t locator_grace_ns = 250000000;
+constexpr uint64_t max_observed_ns = std::numeric_limits<std::chrono::nanoseconds::rep>::max();
 
 std::optional<uint64_t> number(std::string_view text, int base = 10)
 {
@@ -233,9 +235,10 @@ void Windows::erase(uint64_t job)
 
 bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
 {
-    if (!bytes || len != sizeof(jf_sample)) return false;
-    jf_sample event;
-    std::memcpy(&event, bytes, sizeof(event)); // allow a byte-aligned source
+    if (!bytes || len != sizeof(jf_ring_sample)) return false;
+    jf_ring_sample record;
+    std::memcpy(&record, bytes, sizeof(record)); // allow a byte-aligned source
+    const auto& event = record.sample;
     if (!event.weight || !event.tgid || event.user_frames > JF_USER_DEPTH ||
         event.kernel_frames > JF_KERNEL_DEPTH) return false;
     auto selected = bindings_.find(event.job_id);
@@ -262,11 +265,24 @@ bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
     if (stack.size() == bare_name) stack += ";[no-stack]";
     if (event.user_frames == JF_USER_DEPTH || event.kernel_frames == JF_KERNEL_DEPTH)
         ++window.stack_at_limit_samples;
-    window.total_weight = add_weight(window.total_weight, event.weight);
     auto found = window.stacks.find(stack);
     if (found != window.stacks.end()) found->second = add_weight(found->second, event.weight);
     else if (window.stacks.size() < max_rows) window.stacks.emplace(std::move(stack), event.weight);
     else window.clipped_weight = add_weight(window.clipped_weight, event.weight);
+
+    // Clipped stacks also contribute to the snapshot. Keep the legacy weight
+    // for unproven times, but never stream a partial observation window.
+    const ObservationBounds observed{record.observed_begin_ns, record.observed_end_ns};
+    if (!observed.begin_ns || observed.end_ns < observed.begin_ns || observed.end_ns > max_observed_ns ||
+        event.weight != (observed.begin_ns == observed.end_ns ? 1 : observed.end_ns - observed.begin_ns)) {
+        window.observed.reset();
+    } else if (!window.total_weight) { // Only an empty snapshot can begin proving bounds.
+        window.observed = observed;
+    } else if (window.observed) {
+        window.observed->begin_ns = std::min(window.observed->begin_ns, observed.begin_ns);
+        window.observed->end_ns = std::max(window.observed->end_ns, observed.end_ns);
+    }
+    window.total_weight = add_weight(window.total_weight, event.weight);
     return true;
 }
 

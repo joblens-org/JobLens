@@ -51,6 +51,7 @@
 // in core/maintenance_config.hpp.
 struct MaintenanceConfig;
 namespace joblens::profile { class StreamWriter; struct Source; enum class Error; }
+namespace joblens::capture { class CaptureSessions; }
 
 // ---------------------------------------------------------------------------
 // Collection selection control (registry-owned)
@@ -257,7 +258,8 @@ public:
     std::optional<std::string> verifiedProfileExecution(const JobRecord& record) const;
     joblens::profile::Error withProfileExecution(
         const joblens::profile::Source& source,
-        const std::function<joblens::profile::Error()>& publish) const;
+        const std::function<joblens::profile::Error()>& publish,
+        const Job* frozen_membership = nullptr) const;
     std::shared_ptr<joblens::profile::StreamWriter> profileWriter() const;
 
     // --- Collection runtime seam ------------------------------------------
@@ -480,6 +482,7 @@ private:
     // a projection or a snapshot copy. Mutations publish under it briefly
     // after their durable commit; reads take it shared.
     mutable std::shared_mutex records_mtx_;
+    std::shared_ptr<joblens::capture::CaptureSessions> profile_sessions_; // guarded by records_mtx_
     std::weak_ptr<joblens::profile::StreamWriter> profile_writer_;  // guarded by records_mtx_
     std::string profile_db_uuid_;  // immutable after open
     static bool sameRecordExecution(const JobRecord& previous, const JobRecord& next);

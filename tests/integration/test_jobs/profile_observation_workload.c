@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -391,6 +392,8 @@ int main(int argc, char **argv)
     pthread_mutex_unlock(&function_mutex);
     ready();
 
+    pid_t child = 0;
+    int child_gate[2] = {-1, -1};
     for (unsigned seq = 1; ; ++seq) {
         char op[32], details[3072] = "", marker[48], report[4096];
         wait_command(seq, op);
@@ -409,7 +412,23 @@ int main(int argc, char **argv)
             run_span(seq, details, sizeof(details));
         } else if (!strcmp(op, "io")) {
             run_io(details, sizeof(details));
+        } else if (!strcmp(op, "fork_member")) {
+            check(!child && pipe2(child_gate, O_CLOEXEC) == 0, "create child gate");
+            check((child = fork()) >= 0, "fork observed child");
+            if (!child) {
+                close(child_gate[1]);
+                char release;
+                _exit(read(child_gate[0], &release, 1) < 0 ? 1 : 0);
+            }
+            close(child_gate[0]);
+            snprintf(details, sizeof(details), ",\"child_pid\":%ld", (long)child);
         } else if (!strcmp(op, "finish")) {
+            if (child) {
+                close(child_gate[1]);
+                int status;
+                check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                      "child exited cleanly");
+            }
             pthread_mutex_lock(&function_mutex);
             function_state = 3;
             pthread_cond_signal(&function_cond);

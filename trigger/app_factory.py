@@ -420,6 +420,10 @@ class AppContext:
         logger.info("阶段5: 创建Flask应用...")
         
         self.flask_app = Flask(__name__)
+        capture_config = self.config.get('point_capture', {})
+        self.flask_app.config['JOBLENS_POINT_CAPTURE_ENABLED'] = (
+            isinstance(capture_config, dict) and capture_config.get('enabled') is True
+        )
         self.flask_app.config['JOBLENS_PROFILE_STREAM_ENABLED'] = (
             self._get_config_value('profile_stream.enabled') is True
         )

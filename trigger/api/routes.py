@@ -31,6 +31,7 @@ from trigger.core import tools as core_tools
 from trigger.core.rpc_client import RPCError
 from trigger.api.auth import install_auth
 from trigger.api.errors import install_error_handlers
+from trigger.api.point_capture import register_point_capture
 from trigger.api.profile_stream import profile_stream_ready, register_profile_stream
 from trigger.utils.hardware_info import hardware_info
 
@@ -553,6 +554,7 @@ def register_routes(app: Flask, rpc_client, config_manager, service_registrar, r
         return core_tools.call_core_rpc(method, params, rpc_client)
 
     register_profile_stream(app, core_rpc)
+    register_point_capture(app, core_rpc)
 
     def forward_core_rpc(method: str, params, response_model, legacy=False, project=None):
         """转发一次 RPC：Core 错误按契约映射，成功则透传 Core payload。

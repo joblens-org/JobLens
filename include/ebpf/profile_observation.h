@@ -23,6 +23,7 @@
 #define PROFILE_ISSUE_EXEC_OR_EXIT (1ull << 2)
 #define PROFILE_ISSUE_ABI (1ull << 3)
 #define PROFILE_ISSUE_OVERFLOW (1ull << 4)
+#define PROFILE_ISSUE_CENSORED (1ull << 5)
 
 struct profile_expected_member {
     u64 job_id;
@@ -39,6 +40,8 @@ struct profile_control {
     u64 seq;
     u64 writers[2];
     u64 issues;
+    u64 deadline_ns;  /* CLOCK_MONOTONIC; zero for regular collectors */
+    u64 activities;   /* timed I/O hooks that can mutate pending outside a bank */
 };
 
 // Distinct TGIDs can share an mm. A per-member perf link also carries its
@@ -90,6 +93,33 @@ static __always_inline struct profile_control *profile_control_get(void)
 static __always_inline u64 profile_load(u64 *p)
 {
     return __sync_fetch_and_add(p, 0);
+}
+
+/* Check the timestamp taken before the last live read. A timed observation
+ * accepted here cannot be newer than the later userspace revoke stamp. */
+static __always_inline bool profile_accepts_time(struct profile_control *c, u64 now)
+{
+    if (!c) return false;
+    const u64 deadline = profile_load(&c->deadline_ns);
+    return !deadline || (now && now < deadline && profile_load(&c->live) == 1);
+}
+
+/* Zero rejects, 1 is the regular collector, 2 owns a timed writer ref.
+ * Rechecking live after taking the ref makes a post-revoke zero stable. */
+static __always_inline unsigned profile_activity_begin(struct profile_control *c)
+{
+    if (!c) return 0;
+    const u64 deadline = profile_load(&c->deadline_ns);
+    if (!deadline) return 1;
+    __sync_fetch_and_add(&c->activities, 1);
+    if (bpf_ktime_get_ns() < deadline && profile_load(&c->live) == 1) return 2;
+    __sync_fetch_and_sub(&c->activities, 1);
+    return 0;
+}
+
+static __always_inline void profile_activity_end(struct profile_control *c, unsigned ticket)
+{
+    if (c && ticket == 2) __sync_fetch_and_sub(&c->activities, 1);
 }
 
 static __always_inline void profile_issue(u64 bit)
@@ -192,7 +222,9 @@ static __always_inline void profile_invalidate_member(void)
         // compare-exchange may only arm an unopened live=0 gate.
         struct profile_control *c = profile_control_get();
         if (c) {
-            __sync_fetch_and_or(&c->issues, PROFILE_ISSUE_EXEC_OR_EXIT);
+            u64 deadline = profile_load(&c->deadline_ns);
+            if (!deadline || bpf_ktime_get_ns() < deadline)
+                __sync_fetch_and_or(&c->issues, PROFILE_ISSUE_EXEC_OR_EXIT);
             __sync_lock_test_and_set(&c->live, 2);
         }
     }

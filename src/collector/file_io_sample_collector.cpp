@@ -17,8 +17,10 @@
 #include "collector/profile_io_ring.hpp"
 #include "collector/profile_io_trace.hpp"
 #include "collector/profile_runtime.hpp"
+#include "collector/profile_session.hpp"
 #include "core/collector_execution_context.hpp"
 #include "core/collector_registry.hpp"
+#include "ebpf/profile_observation.h"
 
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
@@ -60,7 +62,7 @@ unsigned opIndex(Syscall op)
 
 struct IoCapture final : BpfCapture {
     // Load both VFS entry programs only when both directions are requested.
-    IoCapture(const Job& job, uint64_t generation, const FileIOOptions& options, SourceRegistrar& registrar,
+    IoCapture(const Job& job, uint64_t generation, const FileIOOptions& options, SourceRegistrar* registrar,
               std::initializer_list<std::string_view> programs)
         : BpfCapture(job, generation, "profile_file_io.bpf.o", programs),
           ring(mapFd("io_ring"), options.stack == Stack::User), prefix(ring.stride())
@@ -91,8 +93,10 @@ struct IoCapture final : BpfCapture {
         if (object && write) addLink(bpf_program__attach_trace(program("io_vfs_write")));
         // Factory thread: registrar mutex -> poller mutex; the poller releases
         // its mutex before invoking the sink. Register before enabling the gate.
-        registration = registrar.watch_probe({ProbeKind::RingBuffer, ring.epollFd(), "profile-file-io"});
-        if (!registration) throw CaptureError("not_bound", "cannot register private I/O ring");
+        if (registrar) {
+            registration = registrar->watch_probe({ProbeKind::RingBuffer, ring.epollFd(), "profile-file-io"});
+            if (!registration) throw CaptureError("not_bound", "cannot register private I/O ring");
+        }
         object_mode = object;
     }
 
@@ -109,7 +113,7 @@ struct IoCapture final : BpfCapture {
     }
 
     static std::shared_ptr<IoCapture> open(const Job& job, uint64_t generation,
-                                           const FileIOOptions& options, SourceRegistrar& registrar)
+                                           const FileIOOptions& options, SourceRegistrar* registrar)
     {
         const bool stack = options.stack == Stack::User;
         if (stack && libbpf_probe_bpf_helper(BPF_PROG_TYPE_TRACEPOINT, BPF_FUNC_get_stack, nullptr) != 1) {
@@ -250,9 +254,16 @@ json sampleRecord(const IoCapture& probe, const BindingView& view, std::string_v
 }
 
 json summaryRecord(IoCapture& probe, const FileIOOptions& options, const BindingView& view,
-                   std::string_view collector, std::string_view backend, const Window& window)
+                   std::string_view collector, std::string_view backend, const Window& window,
+                   std::optional<ObservationWindow>& observed)
 {
     const auto cpus = probe.readBank<profile_io_stats>(window.bank);
+    uint64_t first = 0, last = 0;
+    for (const auto& cpu : cpus) {
+        if (cpu.first_begin_ns && (!first || cpu.first_begin_ns < first)) first = cpu.first_begin_ns;
+        last = std::max(last, cpu.last_end_ns);
+    }
+    observed = observation(window, first, last);
     auto data = record(schema, "summary", view, collector, backend, window);
     bool overflow = false;
     const auto add = [&](uint64_t a, uint64_t b) -> uint64_t {
@@ -372,6 +383,84 @@ json summaryRecord(IoCapture& probe, const FileIOOptions& options, const Binding
 }
 } // namespace
 
+namespace joblens::capture {
+namespace {
+class IoProducer final : public BankProducer {
+public:
+    IoProducer(std::shared_ptr<IoCapture> probe, const Job& job, const FileIOOptions& options)
+        : BankProducer(probe), io_(*probe), view_{job, io_.generation(), {}, "observed", {}}, options_(options) {}
+
+    Batch read(const std::optional<Window>& window, bool final, bool) override {
+        Batch out;
+        if (window) {
+            const char* backend = io_.object_mode ? "syscall_vfs_fentry" : "syscall_fd_only";
+            std::optional<ObservationWindow> observed;
+            const auto summary = summaryRecord(io_, options_, view_, "file-io", backend, *window, observed);
+            const auto& sample = summary.at("sampling");
+            submitted_ += std::stoull(sample.at("unique_enqueued").get<std::string>());
+            uint64_t matched = 0;
+            for (const auto& entry : summary.at("ops")) matched += std::stoull(entry.at("matched").get<std::string>());
+            // A deliberate sampling ratio reduces coverage but does not imply
+            // the admitted ring prefix was lost. Track those two facts apart.
+            if (matched > std::stoull(sample.at("unique_enqueued").get<std::string>()))
+                out.faults |= producer_loss;
+            if (summary.at("coverage_state") != "observed" ||
+                sample["random"]["selection_truncated"] == true || sample["tail"]["selection_truncated"] == true)
+                out.faults |= producer_loss;
+            if (sample.at("unique_ring_dropped") != "0" || !summary.at("quality").at("counter_conservation").get<bool>())
+                lost_ = true;
+        }
+
+        const auto backend = io_.object_mode ? "syscall_vfs_fentry" : "syscall_fd_only";
+        const bool stable = final && io_.tailRead() && io_.quiet();
+        if (stable && !final_pos_) final_pos_ = io_.ring.producer();
+        if (!io_.prefix.active() &&
+            !io_.prefix.accept(io_.ring.consumer(), final_pos_.value_or(io_.ring.producer())))
+            throw CaptureError("partial", "invalid capture I/O ring prefix");
+        for (size_t count = 0; count < 64; ++count) {
+            const auto remaining = io_.prefix.remaining(io_.ring.consumer());
+            if (!remaining) throw CaptureError("partial", "I/O capture crossed its ring prefix");
+            if (!*remaining) { io_.prefix.reset(); break; }
+            profile_io_stacked_sample item{};
+            const auto rc = io_.ring.readOne(item);
+            if (rc == IoRing::Read::Busy) break;
+            if (rc != IoRing::Read::Item) throw CaptureError("partial", "invalid I/O capture record");
+            ++consumed_;
+            auto record = sampleRecord(io_, view_, "file-io", backend, item);
+            if (record.is_null()) { out.faults |= invalid_observation; lost_ = true; continue; }
+            if (record.at("coverage_state") != "observed") out.faults |= producer_loss;
+            out.records.push_back(std::move(record));
+        }
+
+        if (final_pos_ && io_.ring.consumer() == *final_pos_) {
+            profile_io_thread key{};
+            const int rc = bpf_map_get_next_key(io_.mapFd("io_pending"), nullptr, &key);
+            if (rc == 0 || (io_.issues() & PROFILE_ISSUE_CENSORED)) out.faults |= open_interval;
+            else if (rc != -ENOENT) throw CaptureError("partial", "cannot verify final I/O pending map");
+            if (submitted_ != consumed_) out.faults |= producer_loss;
+            out.finished = true;
+            out.tail_complete = !lost_ && submitted_ == consumed_ && !(out.faults & open_interval);
+        }
+        return out;
+    }
+private:
+    IoCapture& io_;
+    const BindingView view_;
+    const FileIOOptions options_;
+    uint64_t submitted_ = 0, consumed_ = 0;
+    bool lost_ = false;
+    std::optional<unsigned long> final_pos_;
+};
+} // namespace
+
+std::unique_ptr<Producer> makeIoProducer(const Job& job, uint64_t generation, const FileIOOptions& options)
+{
+    auto probe = IoCapture::open(job, generation, options, nullptr);
+    probe->prepare(job);
+    return std::make_unique<IoProducer>(std::move(probe), job, options);
+}
+} // namespace joblens::capture
+
 struct FileIOSampleCollector::Impl {
     ~Impl()
     {
@@ -419,7 +508,7 @@ bool FileIOSampleCollector::init(const json& config, CollectorInitContext& conte
         impl->timer_registration = impl->sources->watch_fd(impl->timer, Interest::Readable);
         if (!impl->timer_registration) return false;
         impl->bindings = std::make_unique<Bindings>([state = impl.get()](const Job& job, uint64_t generation) {
-            return IoCapture::open(job, generation, state->options, *state->sources);
+            return IoCapture::open(job, generation, state->options, state->sources);
         });
         impl_ = std::move(impl);
         return true;
@@ -433,7 +522,7 @@ void FileIOSampleCollector::deinit() noexcept { impl_.reset(); }
 
 std::vector<OutputChannel> FileIOSampleCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document}, {"text", OutputKind::Text}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text}};
 }
 
 void FileIOSampleCollector::on_job_added(const Job& job) { on_job_updated(job); }
@@ -470,9 +559,10 @@ DrainOutcome FileIOSampleCollector::on_ready(const ReadySources& ready, const Wo
     auto matches = [&](SourceHandle handle) {
         return std::any_of(ready.begin(), ready.end(), [&](const auto& item) { return item.source == handle; });
     };
-    auto output = [&](const BindingView& view, const json& data) {
+    auto output = [&](const BindingView& view, const json& data,
+                      std::optional<ObservationWindow> observed = std::nullopt) {
         auto session = context.open_session(view.job);
-        profile::emit(session.context(), data);
+        profile::emit(session.context(), data, observed);
         return !session.had_error();
     };
     const bool continuing = state.summary_cursor < state.summary_due.size() ||
@@ -510,9 +600,10 @@ DrainOutcome FileIOSampleCollector::on_ready(const ReadySources& ready, const Wo
             if (auto* probe = dynamic_cast<IoCapture*>(it->probe.get()); probe && probe->valid()) {
                 try {
                     if (const auto window = probe->window()) {
-                        auto data = summaryRecord(*probe, state.options, *it, collector, backend, *window);
+                        std::optional<ObservationWindow> observed;
+                        auto data = summaryRecord(*probe, state.options, *it, collector, backend, *window, observed);
                         if (!probe->valid()) data["coverage_state"] = "partial";
-                        (void)output(*it, data);
+                        (void)output(*it, data, observed);
                     }
                 } catch (const CaptureError& error) {
                     auto data = record(schema, "status", *it, collector, backend, {});
@@ -596,7 +687,8 @@ DrainOutcome FileIOSampleCollector::on_ready(const ReadySources& ready, const Wo
                 break;
             }
             const auto data = probe->valid() ? sampleRecord(*probe, *view, collector, backend, item) : json(nullptr);
-            if (!data.is_null() && probe->valid() && output(*view, data)) ++probe->routed;
+            if (!data.is_null() && probe->valid() &&
+                output(*view, data, observation(item.sample.begin_ns, item.sample.end_ns))) ++probe->routed;
             else ++probe->rejected;
             if (!probe->valid()) {
                 probe->prefix.reset();

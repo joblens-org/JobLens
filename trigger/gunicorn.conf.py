@@ -56,8 +56,8 @@ def _resolve_loglevel() -> str:
     return str(_trigger_config().get("logging", {}).get("level", "info")).lower()
 
 
-def _profile_stream_enabled():
-    config = _trigger_config().get("profile_stream")
+def _stream_config_enabled(name):
+    config = _trigger_config().get(name)
     return isinstance(config, dict) and config.get("enabled") is True
 
 
@@ -93,7 +93,7 @@ bind = _resolve_bind()
 
 # Worker configuration
 workers = 1
-worker_class = "gthread" if _profile_stream_enabled() else "sync"
+worker_class = "gthread" if any(_stream_config_enabled(name) for name in ("profile_stream", "point_capture")) else "sync"
 threads = 8 if worker_class == "gthread" else 1
 timeout = 120
 keepalive = 5
@@ -132,9 +132,12 @@ def post_worker_init(worker):
     from gunicorn import __version__
     from gunicorn.workers.gthread import ThreadWorker
 
-    if (_profile_stream_enabled() and __version__ == "21.2.0"
-            and type(worker) is ThreadWorker and worker.cfg.workers == 1 and worker.cfg.threads == 8):
-        worker.wsgi.config["JOBLENS_PROFILE_STREAM_WORKER"] = True
+    if (__version__ == "21.2.0" and type(worker) is ThreadWorker
+            and worker.cfg.workers == 1 and worker.cfg.threads == 8):
+        if _stream_config_enabled("profile_stream"):
+            worker.wsgi.config["JOBLENS_PROFILE_STREAM_WORKER"] = True
+        if _stream_config_enabled("point_capture"):
+            worker.wsgi.config["JOBLENS_POINT_CAPTURE_STREAM_WORKER"] = True
 
 
 def worker_exit(server, worker):

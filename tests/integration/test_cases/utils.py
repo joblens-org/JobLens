@@ -272,6 +272,10 @@ class JobLensAPI:
         kwargs.setdefault("timeout", 5)
         return self._session.put(f"{self.base_url}{path}", json=payload, **kwargs)
 
+    def delete(self, path: str, **kwargs: Any) -> requests.Response:
+        kwargs.setdefault("timeout", 5)
+        return self._session.delete(f"{self.base_url}{path}", **kwargs)
+
     def health_check(self) -> requests.Response:
         """GET /joblens/healthy — JobLens systemd 健康状态."""
         return self.get("/joblens/healthy")

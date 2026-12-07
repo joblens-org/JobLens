@@ -78,3 +78,14 @@ config_manager:
   enabled: false
 rule_manager:
   enabled: false
+# Authenticated Agent capture integration; isolated test workloads only.
+point_capture:
+  enabled: true
+  presets:
+    span-wall:
+      mode: function
+      target: {kind: function, module: {basename: profile_observation_workload}, name: profile_span_point}
+      pairing: strict
+    file-io: {ops: [pread64, pwrite64], identity_mode: fd_only, sample_every: 1, tail_us: null}
+    on-cpu: {mode: oncpu, sample_hz: 49}
+    off-cpu: {mode: offcpu, min_block_us: 1000, max_offcpu_per_cpu: 200}

@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License. */
 #include "core/job_registry.hpp"
+#include "core/rpc/point_capture_rpc.hpp"
 #include "writer/stream_writer.hpp"
 
 #include <openssl/sha.h>
@@ -79,7 +80,8 @@ std::optional<std::string> JobRegistry::verifiedProfileExecution(const JobRecord
 
 joblens::profile::Error JobRegistry::withProfileExecution(
     const joblens::profile::Source& source,
-    const std::function<joblens::profile::Error()>& publish) const {
+    const std::function<joblens::profile::Error()>& publish,
+    const Job* frozen_membership) const {
     using joblens::profile::Error;
     // Probe /proc outside the records lock, then fence publication with the
     // same lock that publishes retirement/replacement. Changes to selection
@@ -97,12 +99,20 @@ joblens::profile::Error JobRegistry::withProfileExecution(
     if (current == records_.end() || current->second.state == RecordState::Closing) return Error::Expired;
     if (!sameRecordExecution(*snapshot, current->second)) return Error::ExecutionMismatch;
     if (!may_stream(current->second)) return Error::ExecutionUnverified;
+    if (frozen_membership && pid_identities_of(current->second.job) != pid_identities_of(*frozen_membership))
+        return Error::ExecutionMismatch;
     return publish();
 }
 
 void JobRegistry::retireProfileLocked(const JobRecord& previous, const JobRecord* next) {
-    if (next && may_stream(*next) && sameRecordExecution(previous, *next)) return;
-    if (auto writer = profile_writer_.lock()) writer->retire(previous.job.JobID);
+    const bool same_live_execution = next && may_stream(*next) && sameRecordExecution(previous, *next);
+    // The pilot freezes its verified member set, unlike the v1 inbox. Revoke
+    // admission before publication; never drain or detach on this path.
+    if (profile_sessions_ && (!same_live_execution || pid_identities_of(previous.job) != pid_identities_of(next->job)))
+        joblens::capture::revokeCapture(profile_sessions_, previous.job.JobID);
+    if (!same_live_execution) {
+        if (auto writer = profile_writer_.lock()) writer->retire(previous.job.JobID);
+    }
 }
 
 bool JobRegistry::runtimeRecords(std::vector<JobRecord>& out) const {

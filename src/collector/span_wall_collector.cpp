@@ -13,6 +13,7 @@
  * limitations under the License. */
 #include "collector/span_wall_collector.hpp"
 #include "collector/profile_runtime.hpp"
+#include "collector/profile_session.hpp"
 #include "collector/profile_span.hpp"
 #include "collector/profile_targets.hpp"
 #include "core/collector_registry.hpp"
@@ -59,12 +60,12 @@ std::optional<ResolvedTarget> resolveIfPresent(const ProcessIdentity& member, co
 
 class SpanCapture final : public BpfCapture {
 public:
-    SpanCapture(const Job& job, uint64_t generation, const SpanOptions& options)
+    SpanCapture(const Job& job, uint64_t generation, const SpanOptions& options, bool session = false)
         : BpfCapture(job, generation, "profile_span.bpf.o",
             std::holds_alternative<FunctionTarget>(options.target)
                 ? std::initializer_list<std::string_view>{"profile_span_uprobe_begin", "profile_span_uprobe_end", "profile_span_thread_exit"}
                 : std::initializer_list<std::string_view>{"profile_span_usdt_begin", "profile_span_usdt_end", "profile_span_thread_exit"}),
-          tail_ns_(options.tail_us ? uint64_t(*options.tail_us) * 1000 : 0)
+          tail_ns_(session ? 1 : options.tail_us ? uint64_t(*options.tail_us) * 1000 : 0)
     {
         options_fd_ = arrayMap("profile_span_options", sizeof(profile_span_options), 1);
         fault_fd_ = arrayMap("profile_span_faults", sizeof(u64), 1);
@@ -221,13 +222,14 @@ private:
     std::string build_id_;
 };
 
-std::shared_ptr<BpfCapture> attachSpan(const SpanOptions& options, const Job& job, uint64_t generation)
+std::shared_ptr<SpanCapture> attachSpan(const SpanOptions& options, const Job& job, uint64_t generation,
+                                       bool session = false)
 {
     if (options.pairing != Pairing::Strict) {
         throw CaptureError("unsupported", "x86_lifo8 is disabled pending native return-stack validation");
     }
     try {
-        return std::make_shared<SpanCapture>(job, generation, options);
+        return std::make_shared<SpanCapture>(job, generation, options, session);
     } catch (const TargetError& e) {
         const char* state = e.status() == TargetStatus::Ambiguous ? "ambiguous_target" :
                             e.status() == TargetStatus::Unsupported ? "unsupported" : "not_bound";
@@ -254,6 +256,58 @@ json targetFields(const SpanOptions& options, const SpanCapture* capture)
 }
 } // namespace
 
+namespace joblens::capture {
+namespace {
+class SpanProducer final : public BankProducer {
+public:
+    SpanProducer(std::shared_ptr<SpanCapture> probe, const SpanOptions& options)
+        : BankProducer(probe), span_(*probe), target_(targetFields(options, probe.get())) {}
+
+    Batch read(const std::optional<Window>& window, bool final, bool) override {
+        Batch out;
+        if (window) {
+            auto summary = span_.readSpanWindow(*window);
+            const bool incomplete = summary.partial() || summary.tails.size() != summary.stats.completed;
+            if (incomplete || !span_.completeCoverage()) out.faults |= producer_loss;
+            for (const auto& tail : summary.tails) {
+                const auto& member = span_.members()[tail.member_slot];
+                out.records.push_back({{"schema", schema}, {"kind", "sample"}, {"target", target_},
+                    {"pairing", "strict"}, {"window_seq", std::to_string(window->seq)},
+                    {"member", memberFields(member)}, {"thread_id", tail.tid},
+                    {"thread_birth", std::to_string(tail.birth_ns)},
+                    {"begin_ns", std::to_string(tail.begin_ns)}, {"end_ns", std::to_string(tail.end_ns)},
+                    {"observed_begin_ns", std::to_string(tail.begin_ns)}, {"observed_end_ns", std::to_string(tail.end_ns)},
+                    {"elapsed_ns", std::to_string(tail.end_ns - tail.begin_ns)}});
+            }
+            lost_ |= incomplete;
+        }
+        if (final && span_.tailRead() && span_.quiet()) {
+            profile_span_thread key{};
+            const int fd = span_.mapFd("profile_span_pending");
+            const int rc = bpf_map_get_next_key(fd, nullptr, &key);
+            if (rc == 0) out.faults |= open_interval;
+            else if (rc != -ENOENT) throw CaptureError("partial", "cannot verify final span pending map");
+            out.finished = true;
+            out.tail_complete = !lost_ && !(out.faults & open_interval);
+        }
+        return out;
+    }
+private:
+    SpanCapture& span_;
+    const json target_;
+    bool lost_ = false;
+};
+} // namespace
+
+std::unique_ptr<Producer> makeSpanProducer(const Job& job, uint64_t generation, const SpanOptions& options)
+{
+    auto probe = attachSpan(options, job, generation, true);
+    probe->prepare(job);
+    probe->recheckTargets();
+    return std::make_unique<SpanProducer>(std::move(probe), options);
+}
+} // namespace joblens::capture
+
 AUTO_REGISTER_JOB_COLLECTOR(SpanWallCollector, "Measure strict same-thread job span wall time")
 
 SpanWallCollector::SpanWallCollector() = default;
@@ -278,7 +332,7 @@ bool SpanWallCollector::init(const json& config, CollectorInitContext&)
 void SpanWallCollector::deinit() noexcept { bindings_.reset(); options_.reset(); }
 std::vector<OutputChannel> SpanWallCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document}, {"text", OutputKind::Text}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text}};
 }
 void SpanWallCollector::on_job_added(const Job& job) { if (bindings_) bindings_->update(job); }
 void SpanWallCollector::on_job_updated(const Job& job) { if (bindings_) bindings_->update(job); }
@@ -330,7 +384,7 @@ CollectOutcome SpanWallCollector::collect(const Job& job, OutputContext& output)
             member["coverage_state"] = capture->covers(i) ? "observed" : "target_unavailable";
             data["members"].push_back(std::move(member));
         }
-        emit(output, data);
+        emit(output, data, observation(*window, summary.stats.first_begin_ns, summary.stats.last_end_ns));
         for (const auto& tail : summary.tails) {
             auto sample = envelope("sample", *window);
             sample["member"] = memberFields(capture->members()[tail.member_slot]);
@@ -339,7 +393,7 @@ CollectOutcome SpanWallCollector::collect(const Job& job, OutputContext& output)
             sample["begin_ns"] = sample["observed_begin_ns"] = std::to_string(tail.begin_ns);
             sample["end_ns"] = sample["observed_end_ns"] = std::to_string(tail.end_ns);
             sample["elapsed_ns"] = std::to_string(tail.end_ns - tail.begin_ns);
-            emit(output, sample);
+            emit(output, sample, observation(tail.begin_ns, tail.end_ns));
         }
     } catch (const CaptureError& e) {
         if (!current()) return {CollectState::Skipped, {}};

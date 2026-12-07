@@ -4,8 +4,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -19,9 +21,10 @@ void check(bool ok, const char* why)
     if (!ok) throw std::runtime_error(why);
 }
 
-jf_sample sample(uint64_t job = 10, uint64_t cookie = 20, uint64_t epoch = 1)
+jf_ring_sample sample(uint64_t job = 10, uint64_t cookie = 20, uint64_t epoch = 1)
 {
-    jf_sample s{};
+    jf_ring_sample record{};
+    auto& s = record.sample;
     s.job_id = job;
     s.cookie = cookie;
     s.member_epoch = epoch;
@@ -37,7 +40,23 @@ jf_sample sample(uint64_t job = 10, uint64_t cookie = 20, uint64_t epoch = 1)
     s.user[1].offset = 0x10;
     s.kernel_frames = 1;
     s.kernel[0] = 0xffffffffffff0101ULL;
+    return record;
+}
+
+jf_ring_sample timed_sample(uint64_t begin_ns, uint64_t end_ns, uint64_t job = 10,
+                            uint64_t cookie = 20, uint64_t epoch = 1)
+{
+    auto s = sample(job, cookie, epoch);
+    s.observed_begin_ns = begin_ns;
+    s.observed_end_ns = end_ns;
+    s.sample.weight = begin_ns == end_ns ? 1 : end_ns - begin_ns;
     return s;
+}
+
+void check_observed(const f::Snapshot& snapshot, uint64_t begin_ns, uint64_t end_ns, const char* why)
+{
+    check(snapshot.observed && snapshot.observed->begin_ns == begin_ns &&
+          snapshot.observed->end_ns == end_ns, why);
 }
 
 f::KernelSymbols symbols()
@@ -63,28 +82,61 @@ void format_stack()
     check(snapshot.total_weight == 7 && windows.take(10).folded().empty(), "window replayed a sample");
 }
 
+void folded_observation_window()
+{
+    f::Windows windows;
+    windows.bind(10, 20, 1);
+    auto point = timed_sample(180, 180);
+    auto late = timed_sample(150, 260);
+    auto early = timed_sample(100, 140);
+    std::memcpy(late.sample.comm, "late", 5);
+    for (auto* event : {&point, &late, &early}) {
+        event->sample.user_frames = event->sample.kernel_frames = 0;
+        check(windows.add(event, sizeof(*event), {}), "valid timed sample was not folded");
+    }
+    const auto snapshot = windows.take(10);
+    check(snapshot.folded() == "late;[no-stack] 110\nown;[no-stack] 41\n" && snapshot.total_weight == 151,
+          "adding observation changed mixed point/wait folded weights");
+    check_observed(snapshot, 100, 260, "mixed folded contributions lost their min/max observation");
+    check(!windows.take(10).observed, "take replayed observation bounds");
+}
+
 void window_isolation()
 {
     f::Windows windows;
     windows.bind(10, 20, 1); // A's turn drains B's record first
     windows.bind(11, 21, 1);
-    auto old_b = sample(11, 21);
+    auto old_b = timed_sample(10, 17, 11, 21);
     check(windows.add(&old_b, sizeof(old_b), {}), "B did not accumulate during A's drain");
-    check(windows.take(10).folded().empty(), "A output contains B's data");
+    const auto empty_a = windows.take(10);
+    check(empty_a.folded().empty(), "A output contains B's data");
+    check(!empty_a.observed, "B gave the empty A window observation bounds");
+    const auto a = timed_sample(171, 171);
+    check(windows.add(&a, sizeof(a), {}), "current A was not admitted");
     windows.erase(11);
     windows.bind(11, 22, 1);
     check(!windows.add(&old_b, sizeof(old_b), {}), "queued old attachment was admitted");
-    check(windows.take(11).folded().empty(), "B's old buffered window was replayed");
-    auto b = sample(11, 22);
-    b.weight = 2;
+    const auto new_cookie = windows.take(11);
+    check(new_cookie.folded().empty(), "B's old buffered window was replayed");
+    check(!new_cookie.observed, "B's replaced cookie leaked observation bounds");
+    auto b = timed_sample(200, 202, 11, 22);
     check(windows.add(&b, sizeof(b), {}), "current B was not admitted");
     windows.bind(11, 22, 0); // stale same-PID membership is now disabled
     check(!windows.add(&b, sizeof(b), {}), "disabled membership was admitted");
     windows.bind(11, 22, 2);
     check(!windows.add(&b, sizeof(b), {}), "stale membership epoch was admitted");
-    check(windows.take(11).folded().empty(), "old membership buffer was replayed");
-    b.member_epoch = 2;
-    check(windows.add(&b, sizeof(b), {}) && windows.take(11).total_weight == 2, "new B was not admitted");
+    const auto new_epoch = windows.take(11);
+    check(new_epoch.folded().empty(), "old membership buffer was replayed");
+    check(!new_epoch.observed, "B's replaced epoch leaked observation bounds");
+    const auto new_b = timed_sample(350, 352, 11, 22, 2);
+    check(windows.add(&new_b, sizeof(new_b), {}), "new B was not admitted");
+    old_b.sample.member_epoch = 2;
+    check(!windows.add(&old_b, sizeof(old_b), {}) && !windows.add(&b, sizeof(b), {}),
+          "stale cookie or epoch was admitted into a nonempty window");
+    const auto current_b = windows.take(11);
+    check(current_b.total_weight == 2, "new B's weight changed");
+    check_observed(current_b, 350, 352, "stale cookie or epoch changed B's bounds");
+    check_observed(windows.take(10), 171, 171, "A's point bounds changed during B's rebind and take");
 }
 
 void clips_and_sanitizes()
@@ -92,12 +144,13 @@ void clips_and_sanitizes()
     f::Windows windows;
     windows.bind(10, 20, 1);
     for (uint64_t i = 0; i < 65; ++i) {
-        auto event = sample();
-        std::memcpy(event.comm, "own;bad\n! ", 11);
-        event.user[0].offset = i;
-        event.user[1].status = BPF_STACK_BUILD_ID_IP;
-        event.user[1].ip = 0x4242424242;
-        event.kernel[0] = 0xffffffffffff0308ULL; // never expose a raw/module kernel IP
+        const auto begin = i == 64 ? 30 : 100 + i;
+        auto event = timed_sample(begin, begin + 7);
+        std::memcpy(event.sample.comm, "own;bad\n! ", 11);
+        event.sample.user[0].offset = i;
+        event.sample.user[1].status = BPF_STACK_BUILD_ID_IP;
+        event.sample.user[1].ip = 0x4242424242;
+        event.sample.kernel[0] = 0xffffffffffff0308ULL; // never expose a raw/module kernel IP
         check(windows.add(&event, sizeof(event), symbols()), "valid capped input rejected");
     }
     const auto snap = windows.take(10);
@@ -106,12 +159,13 @@ void clips_and_sanitizes()
           "cardinality cap lost weight or admitted too many rows");
     check(snap.clipped_weight == 7 && folded.find("[other-stacks] 7\n") != std::string::npos,
           "cap did not report overflow weight");
+    check_observed(snap, 30, 170, "clipped contribution did not extend observation bounds");
     check(folded.find("own;bad") == std::string::npos && folded.find("4242424242") == std::string::npos &&
           folded.find("ffff") == std::string::npos && folded.find("[kernel-unresolved]") != std::string::npos,
           "folded output leaked control characters or raw virtual addresses");
     auto event = sample();
-    event.user_frames = 0;
-    event.kernel_frames = 0;
+    event.sample.user_frames = 0;
+    event.sample.kernel_frames = 0;
     check(windows.add(&event, sizeof(event), symbols()), "missing stacks were not observable");
     const auto missing = windows.take(10);
     check(missing.unresolved_samples == 1 && missing.folded() == "own;[no-stack] 7\n",
@@ -124,14 +178,42 @@ void rejects_bad_records()
     windows.bind(10, 20, 1);
     auto event = sample();
     check(!windows.add(&event, sizeof(event) - 1, {}), "truncated record accepted");
-    event.user_frames = 17;
+    check(!windows.add(&event.sample, sizeof(event.sample), {}), "old untimed ring layout accepted");
+    event.sample.user_frames = 17;
     check(!windows.add(&event, sizeof(event), {}), "out-of-bounds depth accepted");
-    event.user_frames = 1;
-    event.weight = 0;
+    event.sample.user_frames = 1;
+    event.sample.weight = 0;
     check(!windows.add(&event, sizeof(event), {}), "zero weight accepted");
     event = sample(99, 20);
     check(!windows.add(&event, sizeof(event), {}), "foreign job accepted");
     check(windows.take(10).folded().empty(), "invalid inputs changed real output");
+}
+
+void unproven_observation_is_not_timed()
+{
+    constexpr auto unrepresentable = std::numeric_limits<uint64_t>::max();
+    const std::pair<uint64_t, uint64_t> bad_bounds[] = {
+        {0, 0}, {0, 7}, {8, 0}, {8, 7}, {unrepresentable - 7, unrepresentable},
+        {8, 8}, {8, 10}, // contradict the recorded weight of seven
+    };
+    const auto point = timed_sample(500, 500);
+    for (const auto& [begin, end] : bad_bounds) {
+        for (const bool good_first : {false, true}) {
+            f::Windows windows;
+            windows.bind(10, 20, 1);
+            if (good_first) check(windows.add(&point, sizeof(point), {}), "valid first sample rejected");
+            auto bad = sample();
+            bad.observed_begin_ns = begin;
+            bad.observed_end_ns = end;
+            check(windows.add(&bad, sizeof(bad), {}), "bad time lost a legacy folded contribution");
+            check(windows.add(&point, sizeof(point), {}), "valid subsequent sample rejected");
+            const auto snapshot = windows.take(10);
+            check(snapshot.total_weight == (good_first ? 9u : 8u) && !snapshot.observed,
+                  "partially proven folded window was reported as timed or lost weight");
+            check(windows.add(&point, sizeof(point), {}), "valid sample in fresh window rejected");
+            check_observed(windows.take(10), 500, 500, "invalid timestamp poisoned a later window");
+        }
+    }
 }
 
 void config()
@@ -204,14 +286,23 @@ void verifies_scope_and_retirement()
     check(!f::reap_pending(old, true, nullptr, 1000) && f::reap_pending(old, true, nullptr, 260000100),
           "pending start publication grace was not respected");
 }
+
+void pending_probe_layout()
+{
+    // The existing OFF-CPU acceptance probe reads the pending map by layout.
+    check(sizeof(jf_sample) == 696 && offsetof(jf_sample, tgid) == 32 &&
+          offsetof(jf_sample, comm) == 40, "timing changed the pending-map value read by the OFF-CPU probe");
+}
 } // namespace
 
 int main()
 {
     struct { const char* name; void (*run)(); } cases[] = {
         {"folded", format_stack}, {"isolation", window_isolation}, {"caps", clips_and_sanitizes},
+        {"folded-observation", folded_observation_window}, {"unproven-observation", unproven_observation_is_not_timed},
         {"validity", rejects_bad_records}, {"config", config}, {"scope", verifies_scope_and_retirement},
         {"kernel-inputs", validates_kernel_stack_inputs}, {"admission-rollback", failed_admission_releases_capacity},
+        {"pending-probe-layout", pending_probe_layout},
     };
     bool failed = false;
     for (const auto& test : cases) {

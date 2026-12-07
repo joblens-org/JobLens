@@ -18,6 +18,7 @@
 #include "core/collector_registry.hpp"
 #include "ebpf/profile_point.h"
 
+#include <algorithm>
 #include <bpf/libbpf.h>
 #include <fstream>
 #include <limits>
@@ -149,6 +150,18 @@ bool add(uint64_t& sum, uint64_t value)
 }
 } // namespace
 
+std::shared_ptr<profile::BpfCapture> profile::prepareGetrusage(const Job& job, uint64_t generation)
+{
+    const auto& members = pid_identities_of(job);
+    if (std::any_of(members.begin(), members.end(), [](const auto& member) { return !member.complete(); }))
+        throw CaptureError("not_bound", "profile member identity is incomplete");
+    PointOptions options;
+    options.target = Syscall::Getrusage;
+    auto probe = attach(options, job, generation);
+    probe->prepare(job);
+    return probe;
+}
+
 PointCountCollector::PointCountCollector() = default;
 PointCountCollector::~PointCountCollector() { deinit(); }
 
@@ -170,7 +183,7 @@ bool PointCountCollector::init(const nlohmann::json& cfg, CollectorInitContext& 
 void PointCountCollector::deinit() noexcept { bindings_.reset(); options_.reset(); }
 std::vector<OutputChannel> PointCountCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document}, {"text", OutputKind::Text}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text}};
 }
 void PointCountCollector::on_job_added(const Job& job) { if (bindings_) bindings_->update(job); }
 void PointCountCollector::on_job_updated(const Job& job) { if (bindings_) bindings_->update(job); }
@@ -211,7 +224,7 @@ CollectOutcome PointCountCollector::collect(const Job& job, OutputContext& outpu
                 if (options_->group_by == GroupBy::Target) data.erase("groups");
             }
         }
-        profile::emit(output, data);
+        profile::emit(output, data, profile::observation(window));
     };
     if (!view->probe) {
         publish({}, {});

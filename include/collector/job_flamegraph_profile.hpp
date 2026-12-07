@@ -58,12 +58,19 @@ private:
     std::vector<std::pair<uint64_t, std::string>> symbols_;
 };
 
+struct ObservationBounds {
+    uint64_t begin_ns;
+    uint64_t end_ns;
+};
+
 struct Snapshot {
     std::map<std::string, uint64_t> stacks;
     uint64_t total_weight = 0;
     uint64_t clipped_weight = 0;
     uint64_t unresolved_samples = 0;
     uint64_t stack_at_limit_samples = 0;
+    // Absent when empty or any folded contribution has unproven bounds.
+    std::optional<ObservationBounds> observed;
 
     std::string folded() const;
 };

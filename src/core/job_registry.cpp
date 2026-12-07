@@ -40,6 +40,7 @@
 #include "core/reentrancy_gate.hpp"
 #include "core/maintenance_config.hpp"
 #include "core/rpc/register_all.hpp"
+#include "core/rpc/point_capture_rpc.hpp"
 #include "core/collector_registry.hpp"
 #include "core/writer_manager.hpp"
 #include "writer/stream_writer.hpp"
@@ -1869,6 +1870,12 @@ bool JobRegistry::applyOneAutoSelection(uint64_t job_id,
 bool JobRegistry::deinit()
 {
     if (deinit_done_) return deinit_ok_;
+    std::shared_ptr<joblens::capture::CaptureSessions> sessions;
+    {
+        std::unique_lock lock(records_mtx_);
+        sessions = std::move(profile_sessions_);
+    }
+    joblens::capture::stopCaptures(sessions);
 
     // Shutdown order: discovery admission stopped first (the service calls
     // stopDiscovery() before draining the scheduler), then the
@@ -2001,6 +2008,8 @@ void JobRegistry::attributionJobAddPid(uint64_t job_id, pid_t pid) {
             pid_identities.begin(), pid_identities.end(),
             [pid](const ProcessIdentity& pid_identity) { return pid_identity.pid == pid; });
         if (!known) {
+            // This in-memory membership update bypasses RecordTxn::publish.
+            joblens::capture::revokeCapture(profile_sessions_, job_id);
             pid_identities.push_back(ProcessIdentity{pid, 0, std::string{}});
             std::sort(pid_identities.begin(), pid_identities.end(),
                       [](const ProcessIdentity& lhs, const ProcessIdentity& rhs) {
@@ -2028,6 +2037,8 @@ void JobRegistry::attributionJobRemovePid(uint64_t job_id, pid_t pid) {
                                             }),
                              pid_identities.end());
         if (pid_identities.size() != before) {
+            // Still under the publication fence; the worker owns final drain.
+            joblens::capture::revokeCapture(profile_sessions_, job_id);
             spdlog::trace("JobRegistry: kernel EXIT removed pid={} from job_id={} (now {} pids)",
                           pid, job_id, pid_identities.size());
             changed = true;
@@ -4044,6 +4055,10 @@ void JobRegistry::wake_runtime() {
 
 void JobRegistry::regRPCHandle() {
     registerJobRpc(*this);
+    // Install the owner under the same lock used by arming and retirement.
+    std::unique_lock lock(records_mtx_);
+    profile_sessions_ = joblens::capture::registerCaptureRpc(*this,
+        Config::instance().getBool("point_capture", "enabled", false));
     RPCServer::instance().register_method("JobRegistry/group_probe_stats",
         [](const nlohmann::json&) -> nlohmann::json {
             return {{"status", "ok"}, {"stats", GroupProbeStats::instance().to_json()}};
