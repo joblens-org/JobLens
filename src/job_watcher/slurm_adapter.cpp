@@ -383,8 +383,8 @@ RefreshResult SlurmSchedulerAdapter::refreshFacts(
     Job& job, const ProcessLivenessProbe& process_probe,
     const CgroupMembershipProbe& cgroup_probe) const
 {
-    // Slurm never sends a leaf to the generic membership/liveness probe. The
-    // bound step root is the only cgroup evidence in every refresh branch.
+    // The bound step root is the membership scope, never its leaf or parent.
+    // The job-level cgroup only corroborates retirement if the step was removed.
     (void)cgroup_probe;
     const DiscoveryEnvironment env = impl_->watcher.discovery_environment();
     const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr);
@@ -464,12 +464,15 @@ RefreshResult SlurmSchedulerAdapter::refreshFacts(
                                          evidence.manager == LivenessState::Dead, previous);
     if (!membership.note.empty())
         spdlog::debug("SlurmSchedulerAdapter: JobID {}: {}", job.JobID, membership.note);
-    if (!membership.scope) return retry_binding();
+    // Teardown evidence can retire an established binding, but must not
+    // publish a new binding from a failed read of a tentative legacy scope.
+    if (!membership.scope && (!already_bound || membership.empty_scope_source.empty())) return retry_binding();
     if (membership.reconciled) execution.pid_identities = std::move(membership.members);
     execution.pid_identities_authoritative = membership.coverage == SlurmJob::StepMembership::Coverage::Complete;
     evidence.membership_reconciled = membership.reconciled;
-    evidence.execution_scope_populated = membership.populated == true;
-    evidence.cgroup_empty_confirmed = membership.populated == false;
+    evidence.execution_scope_populated = membership.populated;
+    evidence.cgroup_empty_confirmed = !membership.empty_scope_source.empty();
+    evidence.cgroup_empty_source = std::move(membership.empty_scope_source);
     if (membership.reconciled) {
         for (const auto& member : execution.pid_identities) {
             const auto state = process_probe ? process_probe(member).state : LivenessState::Unknown;

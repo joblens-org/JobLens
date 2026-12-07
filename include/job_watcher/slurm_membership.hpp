@@ -50,7 +50,8 @@ struct StepMembership {
     std::vector<ProcessIdentity> members;
     std::optional<ExecutionCgroup> scope;  // the original binding survived revalidation
     bool reconciled = false;  // all previous members were considered, even in a partial walk
-    std::optional<bool> populated;  // recursive cgroup.events; not inferred from members
+    bool populated = false;  // positive populated=1 from the bound step, not inferred from members
+    std::string empty_scope_source;  // positive retirement evidence, even if the step itself is gone
     bool inconclusive_member = false;
     std::string note;
 };

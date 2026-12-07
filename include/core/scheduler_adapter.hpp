@@ -119,8 +119,8 @@ using NamespaceFacts = std::vector<std::string>;
 // The registry owns the decision; the adapter only reports evidence:
 //   * manager                — liveness of the execution manager (Unknown is
 //                              never death evidence);
-//   * cgroup_empty_confirmed — positive empty execution-scope evidence (Slurm:
-//                              populated=0 from the bound recursive step root);
+//   * cgroup_empty_confirmed — positive empty execution-scope evidence, not a
+//                              failed read or a missing path on its own;
 //   * any_pid_identity_live        — at least one member process answered Alive;
 //   * pid_identity_inconclusive    — at least one member could not be judged.
 struct RefreshResult {
@@ -132,6 +132,7 @@ struct RefreshResult {
     // The adapter checked both enumerated and previously recorded membership.
     // The resulting vector can replace the old one even when partial/empty.
     bool membership_reconciled = false;
+    std::string cgroup_empty_source;  // optional adapter-specific provenance for the retirement log
 };
 
 // Component-wise compatibility: a component where both sides hold a known,

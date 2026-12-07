@@ -109,11 +109,15 @@ Fd open_mount(const DiscoveryEnvironment& env)
     return mount;
 }
 
-Fd open_step(const DiscoveryEnvironment& env, int mount, const std::string& root)
+Fd open_step(const DiscoveryEnvironment& env, int mount, const std::string& root,
+             int* open_error = nullptr)
 {
+    if (open_error) *open_error = 0;
     const auto step = cgroup_step(env, root);
     if (mount < 0 || !step || step->root != root) return Fd{};
-    return open_checked(mount, *below(root, env.cgroup_root), kDirFlags, kBeneath);
+    auto dir = open_checked(mount, *below(root, env.cgroup_root), kDirFlags, kBeneath);
+    if (!dir && open_error) *open_error = errno;
+    return dir;
 }
 
 bool binding_current(const DiscoveryEnvironment& env, const ExecutionCgroup& binding)
@@ -321,10 +325,9 @@ MembershipCheck check_member(const DiscoveryEnvironment& env, int dir,
     return relative ? MembershipCheck::Inside : MembershipCheck::Outside;
 }
 
-std::optional<bool> read_populated(int dir)
+std::optional<bool> read_populated(int dir, ReadBudget& budget)
 {
     std::string content;
-    ReadBudget budget;
     if (!read_control(dir, "cgroup.events", content, budget, 4096)) return std::nullopt;
     std::istringstream lines(content);
     std::string line;
@@ -338,6 +341,75 @@ std::optional<bool> read_populated(int dir)
         populated = value == "1";
     }
     return populated;
+}
+
+enum class JobCgroupState { Unknown, Missing, Empty, Populated };
+
+struct JobCgroupObservation {
+    JobCgroupState state = JobCgroupState::Unknown;
+    DirectoryId id{};
+};
+
+JobCgroupObservation read_job_cgroup(int mount, const std::string& relative, ReadBudget& budget)
+{
+    const auto job = open_checked(mount, relative, kDirFlags, kBeneath);
+    if (!job) {
+        if (errno == ENOENT) return {JobCgroupState::Missing, {}};
+        return {};
+    }
+    const auto id = directory_id(job.get());
+    if (!id.second) return {};
+    const auto populated = read_populated(job.get(), budget);
+    if (!populated) return {};
+    return {*populated ? JobCgroupState::Populated : JobCgroupState::Empty, id};
+}
+
+// Only for an ENOENT opening a previously bound step on a checked mount, with
+// the original stepd already proven dead. A job cgroup is retirement evidence
+// here, never a source of step membership or attribution.
+StepMembership read_removed_step(const DiscoveryEnvironment& env, int mount,
+                                 const ExecutionCgroup& binding)
+{
+    StepMembership result;
+    const auto mount_id = directory_id(mount);
+    if (!mount_id.second || mount_id.first != binding.device || !binding.inode) {
+        result.note = "cannot verify the cgroup mount of the missing step";
+        return result;
+    }
+    const auto relative = *below(binding.root, env.cgroup_root);
+    // open_step has already validated the job_N/step_* suffix.
+    const auto parent = relative.substr(0, relative.rfind('/'));
+    ReadBudget budget;
+    const auto first = read_job_cgroup(mount, parent, budget);
+    if (first.state == JobCgroupState::Unknown || first.state == JobCgroupState::Populated) {
+        result.note = first.state == JobCgroupState::Populated
+            ? "bound step missing, job cgroup reports populated=1"
+            : "bound step missing, job cgroup population could not be verified";
+        return result;
+    }
+
+    // Confirm within this pass, not a full scan interval later. A job cgroup
+    // may transition from empty to gone, but do not trust a replacement inode.
+    const auto current_mount = open_mount(env);
+    if (!current_mount || directory_id(current_mount.get()) != mount_id) {
+        result.note = "cgroup mount changed while checking the missing step";
+        return result;
+    }
+    const auto step = open_checked(current_mount.get(), relative, kDirFlags, kBeneath);
+    if (step || errno != ENOENT) {
+        result.note = "bound step absence did not survive revalidation";
+        return result;
+    }
+    const auto last = read_job_cgroup(current_mount.get(), parent, budget);
+    const bool empty = last.state == JobCgroupState::Empty && first.id == last.id;
+    if (budget.stop() || (!empty && last.state != JobCgroupState::Missing)) {
+        result.note = "job cgroup emptiness or absence did not survive revalidation";
+        return result;
+    }
+    result.reconciled = true;  // no members remain in the removed execution scope
+    result.empty_scope_source = empty ? "bound step cgroup removed; job cgroup reports populated=0"
+                                      : "bound step cgroup and job cgroup both removed";
+    return result;
 }
 
 } // namespace
@@ -410,15 +482,31 @@ StepMembership read_step(const DiscoveryEnvironment& env, const ExecutionCgroup&
     const StepAnchor& anchor)
 {
     StepMembership result;
-    const auto mount = open_mount(env);
-    const auto dir = open_step(env, mount.get(), binding.root);
-    if (!manager.complete() || manager.boot_id != read_boot_id(env.proc_root) || !dir ||
-        directory_id(dir.get()) != DirectoryId{binding.device, binding.inode}) {
-        result.note = "step directory or boot no longer matches the execution binding";
+    if (!manager.complete() || manager.boot_id != read_boot_id(env.proc_root)) {
+        result.note = "stepd identity or boot no longer matches the execution binding";
         return result;
     }
+    const auto mount = open_mount(env);
+    int step_error = 0;
+    const auto dir = open_step(env, mount.get(), binding.root, &step_error);
     const auto proc_probe = make_proc_liveness_probe(env.proc_root, manager.boot_id);
     const auto dead = [&] { return manager_dead && proc_probe(manager).state == LivenessState::Dead; };
+    if (!dir && step_error == ENOENT) {
+        if (!dead()) {
+            result.note = "bound step missing, stepd death could not be confirmed";
+            return result;
+        }
+        result = read_removed_step(env, mount.get(), binding);
+        if (!result.empty_scope_source.empty() && (!dead() || manager.boot_id != read_boot_id(env.proc_root))) {
+            result = {};
+            result.note = "stepd death or boot could not be reverified after checking the missing step";
+        }
+        return result;
+    }
+    if (!dir || directory_id(dir.get()) != DirectoryId{binding.device, binding.inode}) {
+        result.note = "step directory no longer matches the execution binding";
+        return result;
+    }
     const auto live_path = live_manager_path(env, binding, manager, dir.get());
     const bool manager_is_dead = !live_path && dead();
     if (!live_path && !manager_is_dead) {
@@ -465,7 +553,11 @@ StepMembership read_step(const DiscoveryEnvironment& env, const ExecutionCgroup&
                 break;
         }
     }
-    if (manager_is_dead) result.populated = read_populated(dir.get());
+    std::optional<bool> populated;
+    if (manager_is_dead) {
+        ReadBudget events_budget;
+        populated = read_populated(dir.get(), events_budget);
+    }
     if (!binding_current(env, binding) ||
         (manager_is_dead ? !dead() : live_manager_path(env, binding, manager, dir.get()) != live_path) ||
         (anchor.child.complete() && !direct_anchor_current(env, anchor, manager, binding, dir.get()))) {
@@ -473,9 +565,10 @@ StepMembership read_step(const DiscoveryEnvironment& env, const ExecutionCgroup&
         result.note = "step directory, stepd or discovery anchor changed during membership read";
         return result;
     }
-    if (result.populated == false && !result.members.empty()) {
-        result.populated.reset();
-        walk.budget.incomplete("cgroup.events disagrees with verified step members");
+    result.populated = populated == true;
+    if (populated == false) {
+        if (result.members.empty()) result.empty_scope_source = "bound step cgroup reports populated=0";
+        else walk.budget.incomplete("cgroup.events disagrees with verified step members");
     }
     std::sort(result.members.begin(), result.members.end(),
               [](const ProcessIdentity& a, const ProcessIdentity& b) { return a.pid < b.pid; });

@@ -41,6 +41,7 @@
 #include "job_watcher/slurm_adapter.hpp"
 #include "job_watcher/slurm_job_watcher.hpp"
 #include "common/config.hpp"
+#include "collection_runtime_fixture.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2148,6 +2149,108 @@ void slurm_registry_waits_for_recursive_empty(const Fixture& shared)
           "a dead stepd and populated=0 from the original step root must retire the record");
 }
 
+void slurm_registry_retires_after_step_and_job_cgroups_disappear(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-removed-step");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && initial->state == RecordState::Active && initial->presumed_live &&
+              initial->job.execution.cgroup_scope && pid_identities_of(initial->job) == kStepMembers,
+          "the first scan must bind the populated step");
+    const auto id = initial->job.JobID;
+    const std::vector<std::string> collectors{"new_io_usage"};
+    registry.setCollectorValidator(nullptr);
+    install_deferred_drain(registry);
+    check(registry.applyOneAutoSelection(id, collectors, "fixture") && test_runtime(registry).reconcile(id) &&
+              registry.actualCollection(id).collectors == collectors,
+          "the fixture runtime must hold a collector before teardown");
+
+    // All teardown happens between scans: the step never reports populated=0.
+    fs::remove_all(fixture.proc / "5601");
+    for (const auto& member : kStepMembers) fs::remove_all(fixture.proc / std::to_string(member.pid));
+    fs::remove_all(fixture.proc / "5630");
+    check(fs::remove_all(step_file(fixture, "").parent_path()) > 0, "fixture must delete the job subtree");
+
+    check(registry.reconcileNow(), "teardown pass did not run");
+    const auto closing = registry.jobRecord(id);
+    check(closing && closing->state == RecordState::Closing,
+          "JobRecord did not enter Closing on the first teardown scan (step and job cgroups gone, stepd dead)");
+    check(pid_identities_of(closing->job).empty() && !closing->presumed_live &&
+              registry.actualCollection(id).draining,
+          "retirement must clear stale members and request the normal collector drain");
+    check(test_runtime(registry).completeDrain(id) && !nested_step_record(registry) &&
+              registry.actualCollection(id).collectors.empty(),
+          "the drain acknowledgement must release collectors and remove the active record");
+}
+
+void slurm_registry_missing_step_waits_for_migrated_payload(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-removed-step-migration");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && initial->job.execution.cgroup_scope && pid_identities_of(initial->job) == kStepMembers,
+          "the first scan must bind the step with the future migrated member");
+
+    const auto job_group = step_file(fixture, "").parent_path();
+    const auto job_relative = kNestedStep.substr(0, kNestedStep.rfind('/'));
+    // The former wrapper is now an orphan in another leaf of job_9310, not in step_1.
+    make_process(fixture.proc, 5610, "python3", 1, 8410, {}, job_relative + "/holding");
+    make_cgroup(fixture.cgroup, job_relative + "/holding", {5610});
+    make_cgroup(fixture.cgroup, job_relative, {});  // empty non-recursive file, live subtree
+    write_file(job_group / "cgroup.events", "populated 1\nfrozen 0\n");
+    for (const auto* pid : {"5601", "5611", "5612", "5630"}) fs::remove_all(fixture.proc / pid);
+    fs::remove_all(fixture.cgroup / fs::path(kNeighborStep).relative_path());
+    fs::remove_all(step_file(fixture, ""));
+    for (int pass = 0; pass < 3; ++pass) check(registry.reconcileNow(), "migration pass did not run");
+    const auto kept = nested_step_record(registry);
+    check(kept && kept->state == RecordState::Active && !kept->presumed_live &&
+              !kept->job.execution.pid_identities_authoritative,
+          "a populated job subtree blocks retirement without providing authoritative step membership");
+
+    fs::remove_all(fixture.proc / "5610");
+    fs::remove_all(job_group / "holding");
+    fs::remove(job_group / "cgroup.events");
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "a missing job-level cgroup.events file cannot prove an existing job cgroup empty");
+    write_file(job_group / "cgroup.events", "populated 0\nfrozen 0\n");
+    fs::create_directory_symlink(fixture.root / "not-a-cgroup", step_file(fixture, ""));
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "a symlink at the bound step path is a lookup error, not an absent step");
+    fs::remove(step_file(fixture, ""));
+    check(registry.reconcileNow() && !nested_step_record(registry),
+          "a missing step and recursively empty job must retire on the next scan");
+}
+
+void slurm_registry_missing_step_waits_for_manager_death(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-removed-step-manager");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && initial->job.execution.cgroup_scope, "the first scan must bind the step");
+
+    write_file(fixture.proc / "5601/cgroup", "0::/system.slice/slurmd.service\n");
+    make_cgroup(fixture.cgroup, "/system.slice/slurmd.service", {5601});
+    for (const auto* pid : {"5610", "5611", "5612", "5630"}) fs::remove_all(fixture.proc / pid);
+    fs::remove_all(step_file(fixture, "").parent_path());
+    for (int pass = 0; pass < 3; ++pass) check(registry.reconcileNow(), "live-manager pass did not run");
+    const auto kept = nested_step_record(registry);
+    check(kept && kept->state == RecordState::Active && !kept->presumed_live &&
+              !kept->job.execution.pid_identities_authoritative,
+          "a live stepd with no bound cgroup must stay unverified, not retire");
+    write_file(fixture.proc / "5601/stat", stat_line(5601, "slurmstepd", 1, 0));
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "an unreadable manager identity cannot substitute for a dead manager");
+}
+
 void slurm_registry_restores_bound_scope_after_stepd_exit(const Fixture& shared)
 {
     Fixture fixture;
@@ -2328,6 +2431,10 @@ int main(int argc, char** argv)
             {"slurm_registry_refresh_rechecks_migration_and_reuse", slurm_registry_refresh_rechecks_migration_and_reuse},
             {"slurm_registry_partial_read_keeps_verified_members", slurm_registry_partial_read_keeps_verified_members},
             {"slurm_registry_waits_for_recursive_empty", slurm_registry_waits_for_recursive_empty},
+            {"slurm_registry_retires_after_step_and_job_cgroups_disappear",
+             slurm_registry_retires_after_step_and_job_cgroups_disappear},
+            {"slurm_registry_missing_step_waits_for_migrated_payload", slurm_registry_missing_step_waits_for_migrated_payload},
+            {"slurm_registry_missing_step_waits_for_manager_death", slurm_registry_missing_step_waits_for_manager_death},
             {"slurm_registry_restores_bound_scope_after_stepd_exit", slurm_registry_restores_bound_scope_after_stepd_exit},
             {"slurm_step_walk_budget_is_observable_partial", slurm_step_walk_budget_is_observable_partial},
             {"slurm_batch_step_derived_from_cgroup", slurm_batch_step_derived_from_cgroup},

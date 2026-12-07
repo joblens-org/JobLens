@@ -1108,7 +1108,7 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
                           refreshed->read_order != record.job.execution.read_order)) refreshed = nullptr;
 
         if (requires_empty_scope) {
-            // Manager absence is not step absence. Keep a populated execution
+            // Manager absence is not retirement evidence. Keep a populated execution
             // live and never turn absence counts or dead member PIDs alone
             // into permission to retire it. Idle passes have no new verdict.
             if (refreshed) {
@@ -1118,7 +1118,8 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
                 if (!setExecutionPresumedLive(record, live)) continue;
                 if (!seen_this_pass && verdict.manager == LivenessState::Dead && verdict.cgroup_empty_confirmed &&
                     !live && !verdict.pid_identity_inconclusive) {
-                    removeIfConfirmed(record, "manager ended and the bound step cgroup is recursively empty");
+                    removeIfConfirmed(record, "manager ended and " + (verdict.cgroup_empty_source.empty()
+                        ? "the execution scope is confirmed empty" : verdict.cgroup_empty_source));
                 }
             }
             continue;
