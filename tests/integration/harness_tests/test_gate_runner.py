@@ -143,6 +143,36 @@ def test_real_pytest_gate_passes_parameter_case_with_no_preset_options(gate_setu
     assert ["vagrant", "destroy", "-f"] in [entry[0] for entry in commands]
 
 
+def test_real_nonpackage_ordinary_export_preserves_default_destination(tmp_path):
+    import shutil
+    root = tmp_path / "integration"
+    cases = root / "test_cases"
+    cases.mkdir(parents=True)
+    runtime = root / ".runtime"
+    runtime.mkdir()
+    integration = Path(__file__).resolve().parents[1]
+    for name in ("conftest.py", "utils.py"):
+        shutil.copyfile(integration / "test_cases" / name, cases / name)
+    (runtime / "preset_env.json").write_text(json.dumps({
+        "preset_name": "fixture", "controller": {"host": "controller", "ip": "127.0.0.1"},
+        "worker": {"host": "worker", "ip": "127.0.0.1"}, "trigger_url": "http://127.0.0.1:7592",
+        "schedulers": {},
+    }))
+    (cases / "test_probe.py").write_text(
+        'import pytest\nfrom types import SimpleNamespace\n'
+        '@pytest.fixture(scope="session", autouse=True)\ndef vagrant_environment(): yield\n'
+        'class Worker:\n    def sudo(self, command, **kwargs): return SimpleNamespace(stdout="ordinary-output", stderr="")\n'
+        '@pytest.fixture(scope="session")\ndef worker(): return Worker()\n'
+        'def test_probe(): pass\n')
+    environment = dict(os.environ, PYTHONPATH=os.pathsep.join([str(root), str(integration)]),
+                       PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", "test_cases/test_probe.py::test_probe",
+                             "--skip-vagrant-up", "--skip-vagrant-destroy"], cwd=root, env=environment,
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = list((runtime / "joblens-output-logs").rglob("output.log"))
+    assert len(outputs) == 1 and outputs[0].read_text() == "ordinary-output"
+
 @pytest.mark.parametrize("preflight", [False, "exception"])
 def test_preflight_failure_is_nonzero_and_leaves_verdict_after_cleanup(gate_setup, monkeypatch, preflight):
     _, reports, commands = gate_setup
@@ -283,6 +313,28 @@ def test_gate_rejects_invalid_provenance_instead_of_recording_it(gate_setup, mon
         run_preset.run_preset("fixture", gate=True, report_dir=reports)
     assert verdict(reports)["result"] == "FAIL"
     assert not any(args[:2] == ["vagrant", "up"] for args, _, _ in commands)
+
+
+def test_retired_upgrade_mode_is_rejected_before_package_or_vm_work(gate_setup, monkeypatch):
+    preset, reports, commands = gate_setup
+    data = yaml.safe_load(preset.read_text())
+    data["joblens"].update(mode="upgrade", baseline_tag="ver-0.3.8",
+                           baseline_rpm="joblens-0.3.8-el9.x86_64.rpm", baseline_sha256="a" * 64)
+    preset.write_text(yaml.safe_dump(data))
+    package_checks = []
+
+    def unexpected_package_check(*args):
+        package_checks.append(args)
+        raise AssertionError("retired preset reached candidate RPM verification")
+
+    monkeypatch.setattr(run_preset, "gate_candidate_rpm", unexpected_package_check)
+    with pytest.raises(SystemExit) as failure:
+        run_preset.run_preset("fixture", gate=True, report_dir=reports)
+    assert not package_checks
+    assert not commands
+    assert isinstance(failure.value.__cause__, ValueError)
+    assert verdict(reports)["result"] == "FAIL"
+    assert verdict(reports)["failure_stage"] == "preset"
 
 
 def test_provision_failure_cleans_up_and_records_stage(gate_setup, monkeypatch):

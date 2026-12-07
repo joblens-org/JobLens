@@ -34,7 +34,7 @@ def repo(tmp_path):
         (root / path).mkdir(parents=True)
     for name in ("run_core_test.sh", "run_kernel_test.sh", "run_cpack_test.sh"):
         (root / "tests/integration" / name).write_text("#!/bin/sh\nexit 0\n")
-    for name in ("manual", "auto", "rules", "upgrade", "kernel"):
+    for name in ("manual", "auto", "rules", "kernel"):
         path = root / "tests/integration/presets" / f"{name}.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("name: fixture\n")
@@ -45,12 +45,12 @@ def repo(tmp_path):
         {"id": "kernel.event", "kind": "kernel_runner", "layer": ["module"], "target": "tests/integration/run_kernel_test.sh", "capability": "bpf", "when": ["kernel"]},
     ]
     for name, when in (("manual", "always"), ("auto", "always"), ("rules", "rules"),
-                       ("upgrade", "upgrade"), ("kernel", "kernel")):
+                       ("kernel", "kernel")):
         checks.append({"id": f"vm.{name}", "kind": "vm_preset", "layer": ["vm"], "target": name, "when": [when]})
     catalog = {"schema_version": 1, "risk_paths": {
         "rules": ["config/**", "src/rule_engine/**"],
         "kernel": ["config/**", "src/ebpf/**", "CMakeLists.txt"],
-        "upgrade": ["config/**", "src/core/job_store.cpp", "CMakeLists.txt"],
+        "base_checks": ["src/core/job_store.cpp"],
         "cpack": ["CMakeLists.txt"]}, "checks": checks}
     path = root / "tests/gate/catalog.yaml"
     path.parent.mkdir(parents=True)
@@ -93,11 +93,11 @@ def ids(plan):
     ("doc/configuration.md", set()),
     ("trigger/api/routes.py", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto"}),
     ("src/ebpf/probe.bpf.c", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "kernel.event", "vm.kernel"}),
-    ("src/core/job_store.cpp", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.upgrade"}),
-    ("config/config.example.yaml", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.rules", "vm.upgrade", "vm.kernel", "kernel.event"}),
-    ("CMakeLists.txt", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.upgrade", "vm.kernel", "kernel.event", "core.cpack"}),
-    ("unrecognized.bin", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.rules", "vm.upgrade", "vm.kernel", "kernel.event", "core.cpack"}),
-    (".github/workflows/gate.yml", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.rules", "vm.upgrade", "vm.kernel", "kernel.event", "core.cpack"}),
+    ("src/core/job_store.cpp", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto"}),
+    ("config/config.example.yaml", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.rules", "vm.kernel", "kernel.event"}),
+    ("CMakeLists.txt", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.kernel", "kernel.event", "core.cpack"}),
+    ("unrecognized.bin", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.rules", "vm.kernel", "kernel.event", "core.cpack"}),
+    (".github/workflows/gate.yml", {"python.trigger", "core.unit", "rpm.el9", "vm.manual", "vm.auto", "vm.rules", "vm.kernel", "kernel.event", "core.cpack"}),
 ])
 def test_git_candidate_classification(repo, path, expected):
     sha = candidate(repo, path)
@@ -149,7 +149,7 @@ def test_gate_catalog_change_is_unconditionally_full_scope(repo):
     data["risk_paths"]["rules"].append("tests/gate/**")
     path.write_text(yaml.safe_dump(data))
     plan = classify(repo, commit(root, "catalog change"))
-    assert {"vm.rules", "vm.upgrade", "vm.kernel", "core.cpack", "kernel.event"} <= ids(plan)
+    assert {"vm.rules", "vm.kernel", "core.cpack", "kernel.event"} <= ids(plan)
 
 
 @pytest.mark.parametrize("path", [
@@ -162,7 +162,7 @@ def test_shared_build_vm_and_provisioning_paths_force_all_checks_even_with_risk_
     root, _ = repo
     catalog = root / "tests/gate/catalog.yaml"
     data = yaml.safe_load(catalog.read_text())
-    data["risk_paths"]["upgrade"].append(path)
+    data["risk_paths"]["base_checks"].append(path)
     catalog.write_text(yaml.safe_dump(data))
     base = commit(root, "declare narrow risk")
     sha = candidate((root, base), path)
@@ -179,7 +179,8 @@ def test_actual_repository_risk_paths_cover_cmake_preset_watcher_and_fsmetadata(
         data = yaml.safe_load((ROOT / "tests/gate/catalog.yaml").read_text())
         def hits(path):
             return {risk for risk, patterns in data["risk_paths"].items() if any(matches(p, path) for p in patterns)}
-        assert {"upgrade", "cpack"} <= hits("CMakePresets.json")
+        assert "cpack" in hits("CMakePresets.json")
+        assert hits("src/core/job_store.cpp") == {"base_checks"}
         assert {"rules", "kernel"} <= hits("src/job_watcher/condor_job_watcher.cpp")
         assert "kernel" in hits("src/collector/fs_metadata_collector.cpp")
     finally:
@@ -192,8 +193,6 @@ def test_risk_scoped_catalog_extensions_do_not_require_hardcoded_ids(repo):
     data = yaml.safe_load(catalog_file.read_text())
     data["checks"].append({"id": "vm.extra-rule", "kind": "vm_preset", "layer": ["vm"],
                            "target": "rules", "when": ["rules"]})
-    data["checks"].append({"id": "vm.extra-upgrade", "kind": "vm_preset", "layer": ["vm"],
-                           "target": "upgrade", "when": ["upgrade"]})
     data["checks"].append({"id": "kernel.extra", "kind": "kernel_runner", "layer": ["module"],
                            "target": "tests/integration/run_kernel_test.sh", "capability": "user_netns", "when": ["kernel"]})
     catalog_file.write_text(yaml.safe_dump(data))
@@ -201,10 +200,10 @@ def test_risk_scoped_catalog_extensions_do_not_require_hardcoded_ids(repo):
     sha = candidate((root, new_base), "src/rule_engine/new.cpp")
     selected = ids(classify((root, new_base), sha))
     assert "vm.extra-rule" in selected
-    assert "vm.extra-upgrade" not in selected and "kernel.extra" not in selected
+    assert "kernel.extra" not in selected
     sha2 = candidate((root, sha), "config/config.example.yaml")
     selected = ids(classify((root, sha), sha2))
-    assert {"vm.extra-rule", "vm.extra-upgrade", "kernel.extra"} <= selected
+    assert {"vm.extra-rule", "kernel.extra"} <= selected
 
 
 def test_required_kernel_test_mode_is_carried_through_the_plan(repo):
