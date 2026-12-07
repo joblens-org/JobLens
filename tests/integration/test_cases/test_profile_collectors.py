@@ -40,8 +40,14 @@ def _root(worker, script, **kwargs):
 
 
 def _json_file(worker, path):
-    result = _root(worker, f"cat {shlex.quote(path)}", warn=True)
-    return json.loads(result.stdout) if result.ok else None
+    path = shlex.quote(path)
+    result = _root(worker, f"test -e {path} || test -L {path} || exit 44; cat {path}", warn=True)
+    if result.exited == 44:
+        return None
+    assert result.ok, f"could not read {path}: {result.stderr}"
+    data = json.loads(result.stdout)
+    assert isinstance(data, dict), f"invalid fixture receipt in {path}"
+    return data
 
 
 def _identity(ready):
@@ -63,7 +69,9 @@ class Workload:
 
     def read_ready(self):
         data = _json_file(self.worker, self.directory + "/ready.json")
-        assert data and data["role"] == self.role
+        if data is None:
+            raise utils.PhaseNotReady(f"{self.role} has not published ready.json")
+        assert data["role"] == self.role, data
         assert _alive(self.worker, _identity(data)), f"fixture not alive: {data}"
         self.ready = data
         return data
@@ -79,7 +87,9 @@ class Workload:
 
     def _ack(self, name):
         data = _json_file(self.worker, f"{self.directory}/ack.{self.seq}.json")
-        assert data and data["seq"] == self.seq and data["operation"] == name
+        if data is None:
+            raise utils.PhaseNotReady(f"{self.role} has not acknowledged {self.seq} {name}")
+        assert data["seq"] == self.seq and data["operation"] == name, data
         assert data["role"] == self.role and _identity(data) == _identity(self.ready)
         assert int(data["end_ns"]) >= int(data["begin_ns"]) > int(self.ready["ready_ns"])
         return data
@@ -300,12 +310,14 @@ def _point_hits(rows, collector, target):
 def _check_io(rows, truth):
     samples = [row for row in rows if row["collector"] == FILE_IO and row["kind"] == "sample"]
     calls = truth["calls"]
-    assert len(samples) == len(calls), f"expected {len(calls)} exact samples, got {len(samples)}"
-    assert len({row["call_id"] for row in samples}) == len(calls)
+    assert len(samples) <= len(calls), f"expected {len(calls)} exact samples, got {len(samples)}"
+    assert len({row["call_id"] for row in samples}) == len(samples)
     accounted = set()
     for call in calls:
         matches = [row for row in samples if int(call["begin_ns"]) <= int(row["begin_ns"])
                    <= int(row["end_ns"]) <= int(call["end_ns"])]
+        if not matches:
+            continue  # A ring sample may arrive after its summary.
         assert len(matches) == 1, f"sample not uniquely timed inside fixture call: {call}, {matches}"
         row = matches[0]
         accounted.add(row["call_id"])
@@ -348,6 +360,8 @@ def _check_io(rows, truth):
             published.add(key)
         elif key not in published:
             before_seal = True
+    if len(samples) < len(calls):
+        raise utils.PhaseNotReady(f"expected {len(calls)} exact samples, got {len(samples)}")
     assert before_seal, "all I/O samples arrived after their summary; ring-only delivery unproven"
 
 
@@ -386,6 +400,7 @@ def _phase_rows(log, job_id, neighbour, starts, boundary, capture_ids):
     rows = _observed(log, job_id, neighbour)
     selected = [row for row in rows if row["collector"] in starts and
                 int(row["observed_end_ns"]) > starts[row["collector"]]]
+    pending = {}
     for name, start in starts.items():
         windows = sorted(_summary(selected, name), key=lambda row: int(row["observed_begin_ns"]))
         edge = start
@@ -394,7 +409,10 @@ def _phase_rows(log, job_id, neighbour, starts, boundary, capture_ids):
             begin = int(row["observed_begin_ns"])
             assert begin == edge, f"{name} observation gap/overlap: {edge} -> {begin}"
             edge = int(row["observed_end_ns"])
-        assert edge >= boundary, f"{name} has no complete window through truth end {boundary}; frontier={edge}"
+        if edge < boundary:
+            pending[name] = edge
+    if pending:
+        raise utils.PhaseNotReady(f"waiting for complete windows through {boundary}; frontiers={pending}")
     return selected
 
 
@@ -433,8 +451,9 @@ def _verify_profile_streams(streams, expected_rows, truth_by_collector, span_tai
             assert not positive or body in expected, f"unexpected positive HTTP profile: {row}"
             seen[body] += 1
         missing = [label for row, label in expected.items() if not seen[row]]
-        assert not missing, f"missing workload documents in HTTP stream: {missing}"
-        assert all(seen[row] == 1 for row in expected), "duplicate workload document in HTTP stream"
+        assert all(seen[row] <= 1 for row in expected), "duplicate workload document in HTTP stream"
+        if missing:
+            raise utils.PhaseNotReady(f"missing workload documents in HTTP stream: {missing}")
         return True
 
     utils.wait_phase("all truth-checked profile documents on HTTP v1", delivered, 15)
@@ -482,8 +501,9 @@ print(json.dumps([start, sorted(resources)]))
 
 def _applied(api, resource, collectors):
     status = utils._checked_json(api.get(resource), "profile collection status")
-    assert set(status["desired_collectors"]) == set(status["applied_collectors"]) == set(collectors), status
-    assert not status.get("draining") and not status.get("errors"), status
+    assert set(status["desired_collectors"]) == set(collectors) and not status.get("errors"), status
+    if set(status["applied_collectors"]) != set(collectors) or status.get("draining"):
+        raise utils.PhaseNotReady(f"selection has not finished applying: {status}")
     return status
 
 
@@ -548,7 +568,9 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
         def check_membership():
             detail = utils._checked_json(joblens_api.get(f"/joblens/v2/jobs/{job_id}"), "profile job detail")
             identities = {(int(row["pid"]), int(row["start_ticks"])) for row in detail["pid_identities"]}
-            assert member in identities and foreign not in identities, detail
+            assert foreign not in identities, detail
+            if member not in identities:
+                raise utils.PhaseNotReady(f"target member not yet registered: {detail}")
             return True
 
         utils.wait_phase("target membership actually registered, neighbour excluded", check_membership, 45)
@@ -580,14 +602,13 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
 
         def live_zero():
             rows = _observed(log, job_id, foreign)
-            for name in COLLECTORS:
-                assert any(int(row["observed_begin_ns"]) >= selected_ns for row in _summary(rows, name)), (
-                    f"{name} never produced a valid window after selection; last records={log.records[-8:]}"
-                )
             assert _point_hits(rows, POINT, member) == _point_hits(rows, FUNCTION, member) == 0
             assert all(int(row["completed"]) == 0 and row["min_ns"] is None and row["max_ns"] is None
                        for row in _summary(rows, SPAN)), "not an empty span window"
             assert all(int(op["matched"]) == 0 for row in _summary(rows, FILE_IO) for op in row["ops"])
+            for name in COLLECTORS:
+                if not any(int(row["observed_begin_ns"]) >= selected_ns for row in _summary(rows, name)):
+                    raise utils.PhaseNotReady(f"{name} has no window after selection; last records={log.records[-8:]}")
             return rows
 
         rows = utils.wait_phase("live zero-valued profile windows, not merely applied selection", live_zero, 45)
@@ -685,7 +706,8 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
         def detached():
             post_core, resources = _core_resources(worker)
             assert post_core == core, "Core restarted; process exit is not collector detach evidence"
-            assert not (resources - before_resources), f"additional BPF/perf FDs after detach: {resources - before_resources}"
+            if resources - before_resources:
+                raise utils.PhaseNotReady(f"additional BPF/perf FDs after detach: {resources - before_resources}")
             return True
 
         utils.wait_phase("profile BPF links/maps/perf FDs released on live Core", detached, 30)
@@ -842,8 +864,7 @@ def test_windowed_profiler_lifecycle_without_stream(scheduler, collector, contro
         def private_fds_released():
             actual_core, handles = _core_resources(worker)
             assert actual_core == core
-            assert not handles - baseline_fds, f'new private BPF/perf FDs after detach: {handles - baseline_fds}'
-            return True
+            return not handles - baseline_fds
 
         utils.wait_phase(f'{collector}: private BPF/perf resources released', private_fds_released, 25)
         utils.wait_writer_idle(worker)

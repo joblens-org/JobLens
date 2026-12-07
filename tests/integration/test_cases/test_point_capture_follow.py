@@ -92,8 +92,7 @@ class _FollowReader:
     def read(self):
         text = _root(self.worker, f'tail -c +{self.offset + 1} {self.path}/frames').stdout
         complete = text[:text.rfind('\n') + 1]
-        self.offset += len(complete)  # json.dumps defaults to ASCII escapes.
-        for line in complete.splitlines():
+        for line in complete.splitlines(keepends=True):
             frame = json.loads(line)
             kind = frame['type']
             if kind in ('test_error', 'error'):
@@ -101,22 +100,23 @@ class _FollowReader:
             assert frame['capture_id'] == self.capture and self.ended is None, frame
             if kind == 'meta':
                 assert self.meta is None and frame['version'] == 1 and frame['after_seq'] == str(self.after), frame
-                assert frame['capture']['id'] == self.capture
+                assert frame['capture']['id'] == self.capture, frame
                 self.meta = frame['capture']
             else:
-                assert self.meta is not None
+                assert self.meta is not None, frame
                 if kind == 'record':
                     record = frame['record']
-                    assert record['capture_id'] == self.capture and record['job_id'] == self.meta['JobID']
-                    assert int(record['seq']) == self.after + len(self.records) + 1
+                    assert record['capture_id'] == self.capture and record['job_id'] == self.meta['JobID'], frame
+                    assert int(record['seq']) == self.after + len(self.records) + 1, frame
                     self.records.append(record)
                 elif kind == 'end':
                     end = frame['capture']
-                    assert end['id'] == self.capture and end['phase'] == 'ended'
-                    assert int(end['last_seq']) == self.after + len(self.records)
+                    assert end['id'] == self.capture and end['phase'] == 'ended', frame
+                    assert int(end['last_seq']) == self.after + len(self.records), frame
                     self.ended = end
                 else:
                     assert kind == 'heartbeat', frame
+            self.offset += len(line)  # The worker writes ASCII, including the newline.
         return self.records
 
 
@@ -134,7 +134,10 @@ def test_point_capture_backlog_live_and_resume(scheduler, controller, worker, jo
 
         def counted(total):
             rows = _records(api, cid)
-            assert _count(rows, member) == total, f'expected {total}, found {_count(rows, member)}'
+            hits = _count(rows, member)
+            if hits < total:
+                raise utils.PhaseNotReady(f'expected {total}, found {hits}')
+            assert hits == total, f'expected {total}, found {hits}'
             return rows
 
         def paged_backlog():

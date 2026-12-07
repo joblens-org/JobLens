@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -9,11 +10,31 @@ import sys
 import pytest
 import yaml
 
-from capture_cases import CAPTURE_FILE, CAPTURE_TEST, CaptureCase, validate_records
+from capture_cases import CAPTURE_FILE, CAPTURE_TEST, CaptureCase, capture_cases, validate_records
 from gate_evidence import required_cases
 import run_preset
 
 INTEGRATION = Path(__file__).resolve().parents[1]
+
+
+def test_pilot_example_exposes_the_registered_record_shape_to_the_gate(tmp_path):
+    guide = (INTEGRATION.parents[1] / "doc/point-capture-pilot.md").read_text()
+    section = guide.split("## Adding a preset", 1)[1].split("\n## ", 1)[0]
+    examples = dict(re.findall(r"^```(yaml|cpp)\n(.*?)^```$", section, re.M | re.S))
+    assert {"cpp", "yaml"} <= examples.keys(), "show both the registration and the target Core config"
+
+    # Read the name and ordered {schema, kind} from the C++ declaration.
+    registration = re.search(r"\bPresetRegistration\s+\w+\s*\{([^;]+)\};", examples["cpp"])
+    assert registration, "example must register its producer"
+    name, schema, kind = re.findall(r'"([^"]+)"', registration[1])
+
+    gate = yaml.safe_load((INTEGRATION / "presets/alm9-kernel-attribution.yaml").read_text())
+    core = tmp_path / gate["joblens"]["core_config"]
+    core.parent.mkdir(parents=True)
+    core.write_text(examples["yaml"])
+    assert capture_cases(gate, tmp_path) == [
+        CaptureCase(scheduler, name, schema, kind) for scheduler in ("condor", "slurm")
+    ]
 
 
 def test_collects_exact_new_preset_without_editing_pytest_or_required_cases(tmp_path, monkeypatch):

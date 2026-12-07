@@ -57,7 +57,8 @@ def test_manual_condor_single_seed_expands_and_samples(gate_workloads, worker, j
             return None
         identities = {(item["pid"], item["start_ticks"]) for item in row["pid_identities"]}
         assert (other.worker["pid"], other.worker["start_ticks"]) not in identities, "other job leaked into target"
-        assert (target.worker["pid"], target.worker["start_ticks"]) in identities, "unseeded member missing"
+        if (target.worker["pid"], target.worker["start_ticks"]) not in identities:
+            return None
         return row
 
     wait_phase("single-seed expansion", membership, 60)

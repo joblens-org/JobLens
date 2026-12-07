@@ -26,8 +26,9 @@ def select_profile(api, job_id, names):
     def applied():
         state = utils._checked_json(api.get(resource), 'converged profiler selection')
         assert state['JobID'] == str(job_id) and state['mode'] == 'manual', state
-        assert set(state['desired_collectors']) == set(state['applied_collectors']) == set(names), state
-        assert not state['draining'] and not state['errors'], state
+        assert set(state['desired_collectors']) == set(names) and not state['errors'], state
+        if set(state['applied_collectors']) != set(names) or state['draining']:
+            raise utils.PhaseNotReady(f'selection still applying: {state}')
         assert (state['applied_attach_token'] > 0) == bool(names), state
         return state
 
@@ -68,7 +69,8 @@ def wait_for_retired_execution(api, job_id):
         if response.status_code == 404:
             return True
         record = utils._checked_json(response, 'job after scheduler exit')
-        assert not record.get('execution_id'), record
+        if record.get('execution_id'):
+            return False
         selection = api.get(path + '/collection')
         if selection.status_code == 404:
             return True

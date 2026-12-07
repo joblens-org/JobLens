@@ -107,6 +107,8 @@ def _match_truth(rows, kind, truth):
     if kind == 'span-wall':
         fits = [row for row in rows if int(truth['span_begin_ns']) <= int(row['begin_ns']) <=
                 int(row['end_ns']) <= int(truth['span_end_ns'])]
+        if not fits:
+            raise utils.PhaseNotReady(f'waiting for completed span: {truth}')
         assert len(fits) == 1, (truth, fits)
         [row] = fits
         assert int(row['elapsed_ns']) == int(row['end_ns']) - int(row['begin_ns']) > 0
@@ -116,13 +118,18 @@ def _match_truth(rows, kind, truth):
     for call in truth['calls']:
         pair = [row for row in rows if int(call['begin_ns']) <= int(row['begin_ns']) <=
                 int(row['end_ns']) <= int(call['end_ns'])]
+        if not pair:
+            continue  # Other calls already present in this poll must still be validated.
         assert len(pair) == 1, (call, pair)
         [row] = pair
         assert (row['op'], row['fd'], int(row['ret']), row['errno']) == (call['op'], call['fd'], call['ret'], call['errno'])
         assert (int(row['requested_offset']), int(row['requested_bytes'])) == (call['requested_offset'], call['requested_bytes'])
         assert row['identity_quality'] == 'fd_only'
         fits.append(row)
-    assert len({row['call_id'] for row in fits}) == 7
+    assert len({row['call_id'] for row in fits}) == len(fits)
+    if len(fits) < len(truth['calls']):
+        raise utils.PhaseNotReady(f"matched {len(fits)} of {len(truth['calls'])} calls")
+    assert len(fits) == 7
     return fits
 
 
@@ -295,7 +302,10 @@ def _test_windowed(live, case, controller, worker, api, spool):
         out = _paged(api, other_id_of_capture)
         assert all((row['member']['tgid'], int(row['member']['start_ticks'])) ==
                    (other_job.worker['pid'], other_job.worker['start_ticks']) for row in out)
-        assert len(out) == (4 if preset == 'span-wall' else 28), out
+        expected = 4 if preset == 'span-wall' else 28
+        if len(out) < expected:
+            raise utils.PhaseNotReady(f'{len(out)} of {expected} records')
+        assert len(out) == expected, out
         assert len([row for truth in comparison for row in _match_truth(out, preset, truth)]) == len(out)
         return out
     other_rows = utils.wait_phase('second capture receives only its own four workloads, even after A stopped',
@@ -401,9 +411,9 @@ def _test_flame(case, controller, worker, api, spool, artifact, request):
                         assert int(row['observed_begin_ns']) <= hi and int(row['observed_end_ns']) >= lo
                         if f'u:{a.exe_id}+' in stack or (not on and f'u:{a.libc_id}+' in stack):
                             marked.append((row, weight))
-            if on:
-                assert marked, f'no on-CPU sample of {marker}'
-            else:
+            if not marked:
+                raise utils.PhaseNotReady(f'no stack sample of {marker} yet')
+            if not on:
                 [elapsed] = fixture['elapsed_ns']
                 assert len(marked) == 1 and 160_000_000 <= marked[0][1] <= elapsed + 50_000_000, marked
             return [row for row, _ in marked]

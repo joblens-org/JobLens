@@ -38,6 +38,7 @@ _CAPTURE_ID = re.compile(r"[0-9a-f]{32}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PRESET_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _START_FIELDS = {"JobID", "execution_id", "preset", "duration_ms", "request_id"}
+_MAX_START_BODY_BYTES = 64 * 1024
 _FOLLOW_POLL_SECONDS = 0.25
 _FOLLOW_HEARTBEAT_SECONDS = 4.0
 _FOLLOW_LIFETIME_SECONDS = 75.0
@@ -77,6 +78,19 @@ def _unique_object(pairs):
     if len(payload) != len(pairs):
         raise ValueError("duplicate key in capture request")
     return payload
+
+
+def _read_start_body():
+    if request.content_length is None or request.content_length <= _MAX_START_BODY_BYTES:
+        body = bytearray()
+        # WSGI may return short reads. Probe one extra byte to distinguish a
+        # full-sized JSON document from an oversized body with the same prefix.
+        while len(body) <= _MAX_START_BODY_BYTES:
+            chunk = request.stream.read(_MAX_START_BODY_BYTES + 1 - len(body))
+            if not chunk:
+                return body
+            body.extend(chunk)
+    raise _CaptureError(413, "request_too_large", "Profiler capture request exceeds 64 KiB")
 
 
 def _valid_start(payload):
@@ -173,7 +187,10 @@ def register_point_capture(app, core_rpc):
     @routes.post("")
     def start():
         try:
-            payload = app.json.loads(request.get_data(), object_pairs_hook=_unique_object) if request.is_json else None
+            body = _read_start_body()
+            payload = app.json.loads(body, object_pairs_hook=_unique_object) if request.is_json else None
+        except _CaptureError as e:
+            return _error(e.status, e.code, e.message)
         except (ValueError, RecursionError):
             payload = None
         if not _valid_start(payload):

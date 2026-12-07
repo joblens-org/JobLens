@@ -41,28 +41,77 @@ that a live handle implies a nonzero observation. Each new capture owns a fresh
 verified member set and private kernel state; work from a different job or a
 previous capture is never recovered by changing the cursor.
 
-## Adding a preset
+## Adding a preset（新增一个 preset）
 
-1. Add a producer translation unit under `src/`. Next to its implementation,
-   declare a `const PresetRegistration` with the wire name, supported
-   `{schema, kind}` pairs, and a configuration function (see
-   [the interface](../include/collector/capture_preset.hpp)). That function
-   validates the node parameters and returns a factory bound to them. Only the
-   factory handles a live job. Emit payloads with monotonic observation bounds;
-   the session adds the selected schema, kind, job/capture ID and sequence.
-   A banked probe can derive from `BankProducer`, which rotates under the
-   stop fence and drains outside it. Other producers implement `Producer`.
-2. Add an entry to the Core YAML for the node on which the preset should run.
-   In the kernel gate, edit the deployed Core YAML. Test collection, the strict
-   required node IDs and the verdict all use its enabled record contracts.
-   A configured but unlinked producer fails the native registration test and
-   cannot pass the HTTP record check.
+For a new preset, change two places: the collector's `.cpp` file and the
+Core YAML on the target node. Here is a minimal example for a producer that
+measures completed reads.
 
-CMake directly links all `src/**/*.cpp` objects into `JobLens` and rechecks the
-glob when building. Keep registration units out of unreferenced static archive
-members. A duplicate wire name is a startup error. The generic gate checks
-start, records and stop; existing domain tests also check actual counts, spans,
-I/O or folded stacks against their workload.
+**1. Register the producer in its collector `.cpp`.** Include
+[`collector/capture_preset.hpp`](../include/collector/capture_preset.hpp)
+and put this declaration below your `ReadLatencyProducer` implementation:
+
+```cpp
+namespace joblens::capture {
+namespace {
+ProducerFactory configureReadLatency(const nlohmann::json& params, const RecordShape&) {
+    if (!params.empty()) throw std::invalid_argument("read-latency takes no parameters");
+    return [](const Job& job, uint64_t generation) {
+        return std::make_unique<ReadLatencyProducer>(job, generation);
+    };
+}
+
+const PresetRegistration readLatency{
+    "read-latency", {{"read_latency/v1", "sample"}}, configureReadLatency};
+} // namespace
+} // namespace joblens::capture
+```
+
+The static declaration registers the wire name, supported `{schema, kind}`
+pairs and configure function. [CMake](../CMakeLists.txt) discovers collector
+`.cpp` files under `src/` and links their objects directly into `JobLens`:
+an unreferenced static archive member could otherwise be dropped along with
+its registration. Duplicate names fail at startup. Core calls the configure
+function when reading the node config; validate parameters there and capture
+them by value in the factory if needed. The factory runs for each new capture
+and receives the bound job and generation. See the
+[point producer](../src/collector/point_count_collector.cpp) for a working example.
+
+Emit one payload per observation with decimal-string `observed_begin_ns` and
+`observed_end_ns` from `CLOCK_MONOTONIC`. The session supplies `capture_id`,
+`job_id`, `seq` and the selected record shape. If a payload already has a
+`schema` or `kind`, it must agree; the session drops a conflicting record.
+If samples were lost or a read was still open at stop, report `producer_loss`
+or `open_interval` in [`Batch::faults`](../include/collector/profile_session.hpp)
+and emit only the observations you have. An armed capture can end with
+`coverage_state: partial` even when it drained its remaining tail
+(`tail_complete: true`); an unfinished read has no measured latency to emit.
+A banked producer can use [`BankProducer`](../include/collector/bank_producer.hpp)
+to rotate under the stop fence and drain outside it.
+
+**2. Enable the matching contract in the target Core YAML.** Merge the entry
+under `point_capture.presets.<name>`, alongside any presets the node already
+uses, then restart Core. For the kernel gate the target is
+[this Core YAML](../tests/integration/presets/configs/joblens_core_kernel_attribution.yaml).
+
+```yaml
+point_capture:
+  enabled: true
+  presets:
+    read-latency:
+      params: {}
+      record: {schema: read_latency/v1, kind: sample}
+```
+
+The YAML key must match the registered name and `record` must select one
+whole registered pair. If omitted, Core uses the first pair; the gate needs
+the pair explicitly so it can check real records against it. On a node with
+the capture pilot enabled, Trigger already forwards this name. The kernel
+gate discovers each enabled preset from its deployed Core YAML for each
+enabled scheduler: pytest collection, required test IDs and the verdict use
+that contract without another preset list. Its generic check starts a
+capture, reads records and stops it; a domain test can additionally check
+the measured values against a known workload.
 
 ## Capture without a reader
 
@@ -71,6 +120,8 @@ verified `execution_id` obtained from `GET /jobs/<JobID>?include_stream_identity
 It supplies a decimal-string `JobID`, that `execution_id`, `preset` (a configured name),
 integer `duration_ms` (100–60,000), and a unique `request_id`. Reuse `request_id`
 when retrying the same start request, not when starting another capture.
+The start request body is limited to 64 KiB; a larger body returns HTTP 413
+before the request reaches Core.
 
 | Endpoint | Behavior |
 | --- | --- |

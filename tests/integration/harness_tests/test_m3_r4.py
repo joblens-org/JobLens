@@ -171,7 +171,7 @@ def test_short_caller_timeout_remains_retryable_in_wait_phase(utils):
         except CommandTimedOut:
             if len(attempts) == 2:
                 return True
-            raise RuntimeError("retry requested")
+            raise utils.PhaseNotReady("command timed out; retry requested")
     # Avoid a full-second backoff while preserving the actual command timeout.
     original_sleep = utils.time.sleep
     def short_sleep(value):

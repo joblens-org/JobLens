@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+import requests
 
 
 INTEGRATION = Path(__file__).resolve().parents[1]
@@ -148,12 +149,28 @@ def test_stage_timeout_interrupts_stuck_operation(utils):
     assert time.monotonic() - started < 1
 
 
-def test_nested_timeout_retains_last_pairing_error(utils):
+def test_nested_timeout_retains_last_readiness_evidence(utils):
     def pairing():
-        raise AssertionError("scheduler job 42 held: no starter")
-    with pytest.raises(utils.PhaseTimeout, match="scheduler job 42 held: no starter"):
+        raise utils.PhaseNotReady("scheduler job 42 idle: no starter yet")
+    with pytest.raises(utils.PhaseTimeout, match="scheduler job 42 idle: no starter yet"):
         with utils.phase_deadline("submit/pair", 0.15):
             utils.wait_phase("pair", pairing, 1)
+
+
+@pytest.mark.parametrize("error", [AssertionError, RuntimeError, requests.HTTPError])
+def test_failed_observation_is_not_retried(utils, monkeypatch, error):
+    attempts = []
+
+    def observe():
+        attempts.append(None)
+        if len(attempts) == 1:
+            raise error("bad observation from job 42")
+        return True
+
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    with pytest.raises(error, match="bad observation from job 42"):
+        utils.wait_phase("pair", observe, 1)
+    assert len(attempts) == 1
 
 
 def test_condor_pairing_uses_privileged_identity_read_and_reports_scheduler_hold(utils, monkeypatch):

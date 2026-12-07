@@ -20,13 +20,12 @@ def _process_rows(lines: list[str]):
         yield values
 
 
-def newio_progress(lines: list[str], job_id: int, pid: int) -> list[tuple[int, int, int, int]]:
+def newio_progress(lines: list[str], job_id: int, pid: int, *, missing=AssertionError) -> list[tuple[int, int, int, int]]:
     values = [(int(row["rchar"]), int(row["wchar"]), int(row["syscr"]), int(row["syscw"]))
               for row in _process_rows(lines)
               if row.get("job_id") == str(job_id) and row.get("pid") == str(pid)]
-    assert any(all(b > a for a, b in zip(first, second)) for first, second in zip(values, values[1:])), (
-        f"NewIO counters did not advance for job={job_id} pid={pid}: {values}"
-    )
+    if not any(all(b > a for a, b in zip(first, second)) for first, second in zip(values, values[1:])):
+        raise missing(f"NewIO counters did not advance for job={job_id} pid={pid}: {values}")
     return values
 
 
@@ -67,7 +66,7 @@ def _require_no_foreign_target(worker, offset: int, own_job: int, workload) -> N
     assert_no_foreign_target(lines, own_job, workload.worker["pid"], workload.evidence_path[:-5] + ".io")
 
 
-def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str) -> list[tuple[int, int, int, int]]:
+def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str, *, missing=AssertionError) -> list[tuple[int, int, int, int]]:
     values = []
     for line in lines:
         parts = line.split()
@@ -76,13 +75,12 @@ def newio_file_progress(lines: list[str], job_id: int, pid: int, path: str) -> l
         row = dict(part.split("=", 1) for part in parts[2:] if "=" in part)
         if row.get("job_id") == str(job_id) and row.get("pid") == str(pid) and row.get("path") == path:
             values.append(tuple(int(row[key]) for key in ("rchar", "wchar", "syscr", "syscw")))
-    assert any(all(b > a for a, b in zip(first, second)) for first, second in zip(values, values[1:])), (
-        f"NewIO file counters did not advance for job={job_id} pid={pid} path={path}: {values}"
-    )
+    if not any(all(b > a for a, b in zip(first, second)) for first, second in zip(values, values[1:])):
+        raise missing(f"NewIO file counters did not advance for job={job_id} pid={pid} path={path}: {values}")
     return values
 
 
-def assert_control_probe(lines: list[str], job_id: int, pid: int, path: str):
+def assert_control_probe(lines: list[str], job_id: int, pid: int, path: str, *, missing=AssertionError):
     """Require B summary and probe bytes to grow comparably in two samples.
 
     The job and per-FD maps are separate reads, so this is an observed
@@ -121,7 +119,7 @@ def assert_control_probe(lines: list[str], job_id: int, pid: int, path: str):
         if (all(all(value > 0 for value in delta) for delta in deltas) and
                 all(deltas[0][i] >= max(2048, deltas[2][i] // 2) for i in (0, 1))):
             return matched
-    raise AssertionError(f"control NewIO probe positive missing same-block growth: {matched}")
+    raise missing(f"control NewIO probe positive missing same-block growth: {matched}")
 
 
 def _post_edge_b_sample(journal_json: str, job_id: int) -> bool:
@@ -311,10 +309,11 @@ def _started_io(worker, start_path: str):
         worker.sudo("rm -f " + " ".join(shlex.quote(path) for path in paths), hide=True, timeout=10)
 
 
-def _assert_membership(row: dict, workload) -> bool:
+def _assert_membership(row: dict, workload, *, missing=AssertionError) -> bool:
     members = {(item["pid"], item["start_ticks"]) for item in row["pid_identities"]}
     expected = {(process["pid"], process["start_ticks"]) for process in (workload.parent, workload.worker)}
-    assert expected <= members, f"control job missing process identities: expected={expected} actual={members}"
+    if not expected <= members:
+        raise missing(f"control job missing process identities: expected={expected} actual={members}")
     return True
 
 
@@ -342,11 +341,11 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         status = response.json()
         return "new_io_usage" in status["desired_collectors"] and "new_io_usage" in status["applied_collectors"]
     utils.wait_phase("NewIO attached to both jobs", lambda: attached(target_id) and attached(control_id), 60)
-    def membership():
+    def membership(*, missing=AssertionError):
         response = joblens_api.get(f"/joblens/v2/jobs/{control_id}")
         assert response.status_code == 200
-        return _assert_membership(response.json(), control)
-    utils.wait_phase("control job process identity membership", membership, 60)
+        return _assert_membership(response.json(), control, missing=missing)
+    utils.wait_phase("control job process identity membership", lambda: membership(missing=utils.PhaseNotReady), 60)
     probe_offset = utils.sample_offset(worker)
     control_start = control.evidence_path + ".io-start"
     control_stop = control.evidence_path + ".io-stop"
@@ -354,7 +353,8 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
     with _started_io(worker, control_start):
         def positive_control():
             lines = _read_newio_window(worker, probe_offset)
-            return assert_control_probe(lines, control_id, control.worker["pid"], control.evidence_path[:-5] + ".io")
+            return assert_control_probe(lines, control_id, control.worker["pid"], control.evidence_path[:-5] + ".io",
+                                        missing=utils.PhaseNotReady)
         control_progress = utils.wait_phase("control production NewIO PID/file positive", positive_control, 60)
         assert_no_foreign_target(_read_newio_window(worker, probe_offset), control_id, control.worker["pid"],
                                  control.evidence_path[:-5] + ".io")
@@ -387,11 +387,13 @@ def test_production_probe_attributes_io_to_own_job(scheduler, gate_workloads, co
         return lines
     def evidence():
         lines = read_active_window()
-        progress = newio_progress(lines, target_id, target.worker["pid"])
-        newio_file_progress(lines, target_id, target.worker["pid"], target.evidence_path[:-5] + ".io")
-        assert has_job_snapshot(lines, control_id), "control has no NewIO job snapshot"
-        assert progress[-1][0] - progress[0][0] >= 1024 * 1024
-        assert progress[-1][1] - progress[0][1] >= 1024 * 1024
+        progress = newio_progress(lines, target_id, target.worker["pid"], missing=utils.PhaseNotReady)
+        newio_file_progress(lines, target_id, target.worker["pid"], target.evidence_path[:-5] + ".io",
+                            missing=utils.PhaseNotReady)
+        if not has_job_snapshot(lines, control_id):
+            raise utils.PhaseNotReady("control has no NewIO job snapshot")
+        if any(progress[-1][i] - progress[0][i] < 1024 * 1024 for i in (0, 1)):
+            raise utils.PhaseNotReady(f"waiting for 1 MiB of target reads and writes: {progress}")
         return progress, len(_job_summaries(lines, control_id))
     print(f"NewIO control baseline job={control_id} byte_window=[{offset},{baseline_end}) "
           f"summaries={len(_job_summaries(baseline_lines, control_id))}", flush=True)

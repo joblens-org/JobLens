@@ -3,6 +3,7 @@
 import json
 import socket
 from contextlib import ExitStack
+from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
@@ -112,6 +113,60 @@ def test_start_accepts_the_minimum_duration_and_job_id(node):
     target = dict(TARGET, JobID="1", duration_ms=100, request_id="x")
     assert app.test_client().post(BASE, json=target, headers=AUTH).status_code == 202
     core.assert_called_once_with("captures/start", target, None)
+
+
+@pytest.mark.parametrize("known_length", [True, False], ids=["declared", "streamed"])
+@pytest.mark.parametrize("size,status", [(65536, 202), (65537, 413), (70000, 413)])
+def test_start_body_limit(node, known_length, size, status):
+    app, core = node
+    stream = BytesIO(json.dumps(TARGET).encode().ljust(size))
+    environ = {"wsgi.input": stream}
+    if known_length:
+        environ["CONTENT_LENGTH"] = str(size)
+    else:
+        environ["wsgi.input_terminated"] = True
+    response = app.test_client().post(BASE, content_type="application/json", headers=AUTH,
+                                      environ_overrides=environ)
+    assert response.status_code == status
+    if status == 413:
+        assert stream.tell() <= (0 if known_length else 65537)
+        core.assert_not_called()
+    else:
+        core.assert_called_once_with("captures/start", TARGET, None)
+
+
+def test_streamed_start_waits_for_eof_even_if_a_short_read_contains_valid_json(node):
+    app, core = node
+    prefix = json.dumps(TARGET).encode()
+
+    class ShortReads(BytesIO):
+        def read(self, size=-1):
+            return super().read(min(size, len(prefix)) if size >= 0 else size)
+
+    stream = ShortReads(prefix.ljust(65537))
+    response = app.test_client().post(BASE, headers=AUTH, content_type="application/json",
+                                      environ_overrides={"wsgi.input": stream, "wsgi.input_terminated": True})
+    assert response.status_code == 413
+    core.assert_not_called()
+
+
+def test_start_body_limit_runs_after_authentication(node):
+    app, core = node
+    stream = BytesIO(b" " * 65537)
+    response = app.test_client().post(BASE, content_type="application/json",
+                                      environ_overrides={"wsgi.input": stream, "CONTENT_LENGTH": "65537"})
+    _expect_error(response, 401, "unauthorized")
+    assert stream.tell() == 0
+    core.assert_not_called()
+
+
+def test_start_body_limit_does_not_apply_to_job_creation(node):
+    app, core = node
+    core.return_value = {"status": "success", "JobID": "42"}
+    body = b'{"type":"job.condor","JobPIDs":[1235],"Lens":["cpumem_collector"]}'.ljust(65537)
+    response = app.test_client().post("/joblens/v2/jobs", headers=AUTH, content_type="application/json", data=body)
+    assert response.status_code == 200
+    assert core.call_args.args[0] == "jobs/create"
 
 
 @pytest.mark.parametrize("method,rpc", [("GET", "captures/get"), ("DELETE", "captures/stop")])

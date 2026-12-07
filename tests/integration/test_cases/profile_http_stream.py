@@ -163,9 +163,14 @@ class ProfileStreams:
         writers = [row for row in state["writers"] if row["type"] == "StreamWriter"]
         assert len(writers) == 1, "opt-in HTTP checks require exactly one Core StreamWriter"
         [writer] = writers
-        assert writer["subscriptions"] == writer["active"] == writer["data_fds"] == count, writer
-        if not count:
-            assert writer["pipe_bytes"] == writer["pending_bytes"] == writer["pending_records"] == 0, writer
+        if count:  # Every verified meta receipt is for an already active stream.
+            assert writer["subscriptions"] == writer["active"] == writer["data_fds"] == count, writer
+        else:
+            handles = [writer[key] for key in ("subscriptions", "active", "data_fds")]
+            queued = [writer[key] for key in ("pipe_bytes", "pending_bytes", "pending_records")]
+            assert all(0 <= n <= len(self.targets) for n in handles) and all(n >= 0 for n in queued), writer
+            if any(handles) or any(queued):
+                raise utils.PhaseNotReady(f"HTTP stream resources still in use: {writer}")
         return True
 
     def start(self, add_finalizer):
@@ -178,7 +183,8 @@ class ProfileStreams:
         def ready():
             self.read()
             assert not self.frames, "HTTP stream emitted a profile before collection selection"
-            assert self.targets == self.meta.keys(), f"verified meta for {sorted(self.meta)}"
+            if self.targets != self.meta.keys():
+                raise utils.PhaseNotReady(f"verified meta for {sorted(self.meta)}")
             return self._resources(len(self.targets))
 
         utils.wait_phase("preopened protected HTTP v1 streams", ready, 25)

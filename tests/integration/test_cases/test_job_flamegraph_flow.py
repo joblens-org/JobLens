@@ -169,7 +169,8 @@ def _expect_members(api, probe, boot_id):
         row = utils._checked_json(api.get(f'/joblens/v2/jobs/{probe.job_id}'), 'live exact job')
         assert all(row[key] == value for key, value in probe.workload.identity.items()), row
         actual = {(p['pid'], p['start_ticks'], p['boot_id']) for p in row['pid_identities']}
-        assert expected <= actual, f'job {probe.job_id} missing process generation(s) {expected - actual}'
+        if not expected <= actual:
+            raise utils.PhaseNotReady(f'job {probe.job_id} missing process generation(s) {expected - actual}')
         return True
 
     utils.wait_phase('ELF and wrapper on the exact scheduler record', current, 60)
@@ -181,8 +182,9 @@ def _wait_selection(api, probe, modes, timeout=30):
     def current():
         status = utils._checked_json(api.get(f'/joblens/v2/jobs/{probe.job_id}/collection'), 'collection status')
         assert status['JobID'] == probe.job_id and status['JobNativeID'] == probe.workload.native_id
-        assert (set(status['desired_collectors']) == set(status['applied_collectors']) == expected
-                and not status['draining']), status
+        assert set(status['desired_collectors']) == expected, status
+        if set(status['applied_collectors']) != expected or status['draining']:
+            raise utils.PhaseNotReady(f'selection still applying: {status}')
         return status
 
     return utils.wait_phase(f'job {probe.job_id} applied {sorted(expected)}', current, timeout)
@@ -238,8 +240,6 @@ class GraphLog:
                 record = json.loads(line)
                 self._append(record)
             except (AssertionError, KeyError, TypeError, ValueError) as error:
-                # wait_phase retries assertions for readiness. A crossed or
-                # malformed record is permanent and must not be retried away.
                 pytest.fail(f'invalid flamegraph output ({error}): {line}')
         return len(self.rows)
 
@@ -345,15 +345,21 @@ def _verify_flamegraph_streams(api, worker, streams, graph, a, b):
         stream_graph.read()  # Validate every folded stack against the marker's exact job and mode.
         times = {frame['data']['sample_id']: (int(frame['observed_begin_ns']), int(frame['observed_end_ns']))
                  for frame in streams.frames}
+        pending = []
         for probe, marker in ((a, a_spin), (b, b_spin)):
-            assert any(times[sample][0] <= after and before <= times[sample][1]
-                       for sample, _ in stream_graph.windows(0, probe, ON, marker)), (
-                f'no fresh ON sample of {marker} from job {probe.job_id}'
-            )
+            if not any(times[sample][0] <= after and before <= times[sample][1]
+                       for sample, _ in stream_graph.windows(0, probe, ON, marker)):
+                pending.append((probe.job_id, ON, marker))
         for _, probe, marker, elapsed in graph.one_shot:
-            sample, weight = _measured_weight(stream_graph.windows(0, probe, OFF, marker, require_kernel=True), elapsed)
+            rows = stream_graph.windows(0, probe, OFF, marker, require_kernel=True)
+            if not rows:
+                pending.append((probe.job_id, OFF, marker))
+                continue
+            sample, weight = _measured_weight(rows, elapsed)
             begin, end = times[sample]
             assert end - begin >= weight, f'OFF observation bounds omit blocked time for {marker}'
+        if pending:
+            raise utils.PhaseNotReady(f'waiting for fresh marked stacks: {pending}')
         return True
 
     utils.wait_phase('fresh ON and measured OFF stacks from both HTTP stream targets', delivered, 30)
