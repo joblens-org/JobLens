@@ -10,19 +10,23 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
+
+from test_m3_collection_helpers import utils  # noqa: F401
 
 
 PATH = Path(__file__).resolve().parents[1] / "test_cases/test_08_rule_engine_template.py"
 
 
-def load_rule_module(monkeypatch):
-    fake = SimpleNamespace(JobLensAPI=object, RemoteClient=object, retry_with_backoff=None,
-                           submit_condor_job=None, submit_slurm_job=None)
-    monkeypatch.setitem(sys.modules, "utils", fake)
-    monkeypatch.setitem(sys.modules, "test_cases.utils", fake)
-    for name in ("exact_job_record", "list_v2_jobs", "sample_offset", "wait_gate_attached", "wait_gate_job",
-                 "wait_gate_samples", "wait_phase", "read_sample_increment"):
-        setattr(fake, name, None)
+def load_rule_module(monkeypatch, helpers=None):
+    if helpers is None:
+        helpers = SimpleNamespace(JobLensAPI=object, RemoteClient=object, retry_with_backoff=None,
+                                  submit_condor_job=None, submit_slurm_job=None)
+        for name in ("exact_job_record", "list_v2_jobs", "sample_offset", "wait_gate_attached", "wait_gate_job",
+                     "wait_gate_samples", "wait_phase", "read_sample_increment"):
+            setattr(helpers, name, None)
+    monkeypatch.setitem(sys.modules, "utils", helpers)
+    monkeypatch.setitem(sys.modules, "test_cases.utils", helpers)
     spec = importlib.util.spec_from_file_location("m4_rules", PATH)
     result = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(result)
@@ -49,6 +53,58 @@ def test_rule_gate_rejects_stale_start_but_accepts_completed_scan_fallback(monke
     with pytest.raises(AssertionError, match="pre-existing"):
         rules._assert_unregistered([{"scheduler_type": "slurm", "JobNativeID": "7", "step_id": "batch"}],
                                    {"scheduler_type": "slurm", "JobNativeID": "7", "step_id": "1"})
+
+
+def test_rule_gate_waits_for_trigger_again_after_loading_rule(utils, monkeypatch):
+    rules = load_rule_module(monkeypatch, helpers=utils)
+    monkeypatch.setattr(rules.uuid, "uuid4", lambda: SimpleNamespace(hex="abc123"))
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    restarts = 0
+    ready_polls = 0
+    discovery = {"capture_all": False, "auto_discovery_types": ["slurm"],
+                 "last_scan_complete": True, "sources": [{"name": "slurm", "started": True}]}
+
+    class InventoryReached(Exception):
+        pass
+
+    class Worker:
+        def sudo(self, command, **kwargs):
+            nonlocal restarts
+            if command == "systemctl start joblens-trigger":
+                restarts += 1
+            if "--show-cursor" in command:
+                return SimpleNamespace(stdout="-- cursor: cursor1\n")
+            if "--after-cursor" in command:
+                return SimpleNamespace(stdout="Stored rule 'integration-select-abc123'\n"
+                                       "integration-abc123:42:true\n")
+            if command.startswith("stat "):
+                return SimpleNamespace(stdout="0\n")
+            return SimpleNamespace(stdout="")
+
+    class API:
+        def get(self, path, **kwargs):
+            nonlocal ready_polls
+            if path == "/joblens/v2/status":
+                if restarts == 2:
+                    ready_polls += 1
+                    if ready_polls == 1:
+                        raise requests.ConnectionError("listener not bound") from ConnectionRefusedError()
+                    if ready_polls == 2:
+                        return SimpleNamespace(status_code=503, json=lambda: {"code": "not_ready"})
+                return SimpleNamespace(status_code=200, json=lambda: discovery, text="")
+            assert path == "/joblens/v2/jobs"
+            if restarts == 2:
+                if ready_polls < 3:
+                    raise requests.ConnectionError("inventory queried before Trigger readiness")
+                raise InventoryReached
+            return SimpleNamespace(status_code=200, json=lambda: {"records": [], "next_cursor": None})
+
+    workloads = iter(SimpleNamespace(native_id=job, identity={"JobNativeID": job}) for job in ("42", "43"))
+    controller = SimpleNamespace(run=lambda *args, **kwargs: SimpleNamespace(stdout="PartitionName=debug OverSubscribe=YES:2"))
+    with pytest.raises(InventoryReached):
+        rules.test_rule_routes_only_selected_workloads("slurm", lambda *args, **kwargs: next(workloads),
+                                                       controller, Worker(), API())
+    assert restarts == 2 and ready_polls == 3
 
 
 def test_generated_rule_returns_boolean_and_specific_collector(monkeypatch, tmp_path):

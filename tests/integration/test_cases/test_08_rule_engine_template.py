@@ -472,6 +472,7 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         wait_phase("newly loaded rule", lambda: f"Stored rule '{name}'" in journal(), 45)
         # Both jobs stay live while the restarted discovery evaluates them.
         wait_phase("accepted workload evaluated", lambda: f"integration-{token}:{accepted.native_id}:true" in journal(), 90)
+        wait_phase("authorized status after rule restart", lambda: utils.status_after_restart(joblens_api), 45)
         job = wait_gate_job(joblens_api, accepted)
         job_id = int(job["JobID"])
         wait_gate_attached(joblens_api, job_id)
