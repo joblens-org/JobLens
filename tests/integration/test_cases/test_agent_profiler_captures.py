@@ -198,8 +198,10 @@ def test_agent_profiler_capture(case, controller, worker, joblens_api, integrati
     if case.preset in ('on-cpu', 'off-cpu'):
         _test_flame(case, controller, worker, api, spool, request.getfixturevalue('flamegraph_elf'), request)
     else:
-        with _live_job(case.scheduler, controller, worker, api, integration_root, tmp_path) as live:
-            if case.preset in ('span-wall', 'file-io'):
+        windowed = case.preset in ('span-wall', 'file-io')
+        with _live_job(case.scheduler, controller, worker, api, integration_root, tmp_path,
+                       slurm_oversubscribe=windowed and case.scheduler == 'slurm') as live:
+            if windowed:
                 _test_windowed(live, case, controller, worker, api, spool)
             else:
                 _test_record_contract(live, case, controller, worker, api, spool)

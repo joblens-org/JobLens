@@ -1,8 +1,10 @@
 """Exercise gate readiness without provisioning a scheduler or worker."""
 
 import importlib
+import shlex
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -63,3 +65,65 @@ def test_restart_status_only_waits_for_connection_establishment(utils, monkeypat
     api._session.trust_env = False
     with pytest.raises(utils.PhaseNotReady if retry else requests.ConnectionError):
         utils.status_after_restart(api)
+
+
+@pytest.mark.parametrize("preset", ["span-wall", "file-io"])
+def test_both_windowed_slurm_jobs_request_shared_cpus(utils, monkeypatch, tmp_path, preset):
+    integration = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(integration / "test_cases"))
+    with patch.dict(sys.modules, utils=utils):
+        for name in ("profile_http_stream", "profile_lifecycle", "test_cases.test_job_flamegraph_flow",
+                     "test_cases.test_point_capture_flow", "test_cases.test_point_capture_follow",
+                     "test_cases.test_profile_collectors", "test_cases.test_agent_profiler_captures"):
+            sys.modules.pop(name, None)
+        agent = importlib.import_module("test_cases.test_agent_profiler_captures")
+        point = importlib.import_module("test_cases.test_point_capture_flow")
+
+    submits, scripts = [], []
+
+    class Controller:
+        def run(self, command, *, in_stream=None, **kwargs):
+            args = shlex.split(command)
+            if args[0] == "cat":
+                scripts.append(in_stream.read())
+            elif args[0] == "sbatch":
+                submits.append(args)
+                return SimpleNamespace(stdout=f"{len(submits)}\n")
+            else:
+                assert args[0] in {"scancel", "squeue"}, args
+            return SimpleNamespace(stdout="")
+
+        def sudo(self, *args, **kwargs):
+            pass
+
+    class BothSubmitted(Exception):
+        pass
+
+    def pair(controller, worker, scheduler, native, target):
+        if len(submits) == 2:
+            raise BothSubmitted
+        target.ready = {"uid": 1000, "pid": 123}
+        return SimpleNamespace(worker={"pid": 123, "start_ticks": 45})
+
+    monkeypatch.setattr(point, "_build_fixture", lambda *_: None)
+    monkeypatch.setattr(point, "_root", lambda *_: None)
+    monkeypatch.setattr(point, "_pair", pair)
+    monkeypatch.setattr(agent, "_root", lambda *_: None)
+    monkeypatch.setattr(agent, "_pair", pair)
+    monkeypatch.setattr(agent, "_start_neighbour", lambda *_: {"uid": 1000, "pid": 456})
+    monkeypatch.setattr(agent, "assert_no_profile_readers", lambda *_: None)
+    monkeypatch.setattr(agent, "_protected_scope", lambda *_: "/fixture")
+    monkeypatch.setattr(utils, "wait_gate_job", lambda *_: {"JobID": "42"})
+    worker = SimpleNamespace(put=lambda *_: None)
+    api = SimpleNamespace(get=lambda *args, **kwargs: SimpleNamespace(
+        status_code=200, json=lambda: {"execution_id": "a" * 64}))
+    with pytest.raises(BothSubmitted):
+        agent.test_agent_profiler_capture(SimpleNamespace(scheduler="slurm", preset=preset),
+                                          Controller(), worker, api, integration, tmp_path, None)
+
+    assert len(submits) == len(scripts) == 2
+    assert all("--oversubscribe" in command for command in submits), submits
+    for script in scripts:
+        steps = [shlex.split(line) for line in script.splitlines() if "srun " in line]
+        assert len(steps) == 2
+        assert all("--oversubscribe" in step for step in steps), steps

@@ -52,7 +52,7 @@ def _count(records, member):
 
 
 @contextmanager
-def _live_job(scheduler, controller, worker, joblens_api, integration_root, tmp_path):
+def _live_job(scheduler, controller, worker, joblens_api, integration_root, tmp_path, *, slurm_oversubscribe=False):
     api = joblens_api
     fixture = tmp_path / WORKLOAD
     _build_fixture(integration_root / 'test_jobs' / (WORKLOAD + '.c'), fixture)
@@ -66,7 +66,8 @@ def _live_job(scheduler, controller, worker, joblens_api, integration_root, tmp_
         worker.put(str(fixture), uploaded)
         _root(worker, f'mkdir -p -m 0755 /var/lib/joblens-gate && install -d -m 0755 {root} && '
                       f'install -d -m 1777 {target.directory} && install -m 0755 {uploaded} {binary}')
-        native = _submit(controller, f'/tmp/joblens-capture-{token}', binary, target, scheduler, cleanup)
+        native = _submit(controller, f'/tmp/joblens-capture-{token}', binary, target, scheduler, cleanup,
+                         slurm_oversubscribe=slurm_oversubscribe)
         job = utils.wait_phase('live exact scheduler job and member',
                                lambda: _pair(controller, worker, scheduler, native, target), 90)
         member = (int(job.worker['pid']), int(job.worker['start_ticks']))
