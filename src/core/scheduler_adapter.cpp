@@ -15,6 +15,7 @@
 #include "core/scheduler_adapter.hpp"
 #include "core/collector_type.h"
 #include "common/procfs.hpp"
+#include "common/ebpf_common.hpp"
 
 SubAttrMatcher ISchedulerAdapter::duplicateMatcher(const Job& job) const
 {
@@ -49,6 +50,11 @@ pid_t ISchedulerAdapter::firstPid(const Job& job)
     return 0;
 }
 
+uint64_t ISchedulerAdapter::attributionCgroupId(const Job& job) const
+{
+    return EbpfCommon::cgroup_path_to_id(cgroupPathOf(job)).value_or(0);
+}
+
 RefreshResult ISchedulerAdapter::probeExecutionEvidence(
     const Job& job, const ProcessLivenessProbe& process_probe,
     const CgroupMembershipProbe& cgroup_probe) const
@@ -67,7 +73,7 @@ RefreshResult ISchedulerAdapter::probeExecutionEvidence(
     // The cgroup is the execution scope: "read and empty" is positive evidence,
     // "unreadable" is none. Members are probed by bare pid, because the cgroup
     // names numbers, not saved identities.
-    const std::string cgroup_path = cgroupPathOf(job);
+    const std::string cgroup_path = cgroup_probe ? cgroupPathOf(job) : std::string{};
     if (!cgroup_path.empty() && cgroup_probe) {
         const CgroupMembership membership = cgroup_probe(cgroup_path);
         if (membership.readable) {

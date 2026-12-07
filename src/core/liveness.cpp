@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -68,11 +69,9 @@ StatRead read_start_ticks_raw(const std::string& proc_root, pid_t pid, std::uint
     for (int index = 3; index <= 22; ++index) {
         if (!(fields >> field)) return StatRead::Error;
         if (index == 22) {
-            try {
-                ticks = std::stoull(field);
-            } catch (const std::exception&) {
-                return StatRead::Error;
-            }
+            const auto* end = field.data() + field.size();
+            const auto parsed = std::from_chars(field.data(), end, ticks);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || ticks == 0) return StatRead::Error;
             return StatRead::Ok;
         }
     }

@@ -106,8 +106,7 @@ private:
     // consumer's job (worker thread), never the polling thread's.
     // Handled on the polling thread: resolve, offer to this turn's batch, and
     // remember the pid when the scheduler metadata is not ready yet.
-    // `ppid` comes from the event itself; the observation skips the ppid
-    // read when it is positive.
+    // Event `ppid` is only a hint; the current parent is always rechecked.
     void handle_exec_event(uint32_t pid, uint32_t ppid);
     // One sample ended the turn: libbpf must stop consuming so the tail batch,
     // the due re-reads and the stop check can run.
@@ -121,17 +120,9 @@ private:
     // Builds the discovered Job for one slurmstepd: manager identity from the
     // stepd, job pids from its children and the step cgroup, logical
     // identity from SLURM_* of the job processes.
-    std::optional<Job> observe_stepd(const DiscoveryEnvironment& env, const std::string& boot_id,
-                      pid_t stepd_pid,
-                      const std::map<pid_t, std::vector<pid_t>>& children,
-                      std::vector<std::string>* drop_notes = nullptr, bool read_groups = true);
-
-    // Direct children of one manager, read from
-    // /proc/<pid>/task/<tid>/children. The targeted fallback for observe()
-    // when the pass index does not cover this manager (a fresh adapter, or a
-    // stepd that appeared after the last pass) — one to a few file reads
-    // instead of a process-table pass.
-    static std::vector<pid_t> read_manager_children(const std::string& proc_root, pid_t pid);
+    std::optional<Job> observe_stepd(const DiscoveryEnvironment& env, const ProcessIdentity& manager,
+                      const std::vector<pid_t>& children, const ProcessIdentity& hint = {},
+                      bool read_groups = true);
 
     bool init_event_source();
     // Idempotent counterpart of init_event_source().
@@ -372,42 +363,23 @@ inline std::optional<Job> SlurmJobWatcher::observe(const ProcessIdentity& manage
 {
     if (!manager.complete()) return std::nullopt;
     const auto env = discovery_environment();
-    const std::string boot_id = read_boot_id(env.proc_root);
-    // A reboot or a different proc root invalidates every saved identity.
-    if (boot_id != manager.boot_id) return std::nullopt;
-
-    // The pid must still be a slurmstepd: a manager identity can outlive the
-    // process by a pass, and a recycled pid must never seed a Job. The triple
-    // is re-verified against the built Job below.
-    std::string cmdline;
-    std::string cmdline_error;
-    if (!read_proc_cmdline(env.proc_root, manager.pid, cmdline, cmdline_error) ||
-        cmdline.find("slurmstepd") == std::string::npos) {
-        return std::nullopt;
-    }
-
     // Members come from the index of the pass that reported this manager; a
     // manager that appeared afterwards falls back to the stepd's own
     // /proc/<pid>/task/*/children, never to a process-table pass.
-    std::map<pid_t, std::vector<pid_t>> children;
+    std::vector<pid_t> children;
     bool found_in_index = false;
     {
         std::lock_guard<std::mutex> lock(pass_mutex_);
         if (child_index_valid_ && child_index_root_ == env.proc_root) {
             const auto found = child_index_.find(manager.pid);
             if (found != child_index_.end()) {
-                children[manager.pid] = found->second;
+                children = found->second;
                 found_in_index = true;
             }
         }
     }
-    if (!found_in_index)
-        children[manager.pid] = read_manager_children(env.proc_root, manager.pid);
-
-    auto job = observe_stepd(env, boot_id, manager.pid, children);
-    if (!job) return std::nullopt;
-    if (job->execution.manager != manager) return std::nullopt;
-    return job;
+    if (!found_in_index) children = read_proc_children(env.proc_root, manager.pid);
+    return observe_stepd(env, manager, children);
 }
 
 inline SourceHealth SlurmJobWatcher::health() const
@@ -444,27 +416,13 @@ inline std::optional<Job> SlurmJobWatcher::observeForHint(
 {
     if (hint_pid <= 0) return std::nullopt;
     const auto env = discovery_environment();
-    // The event carries its own ppid (the stepd): use it directly. Events
-    // from old BPF objects carry 0 and fall back to reading the hint's stat.
-    pid_t ppid = hint_ppid;
-    if (ppid <= 0) {
-        const auto read = read_proc_ppid(env.proc_root, hint_pid);
-        if (!read || *read <= 0) return std::nullopt;
-        ppid = *read;
-    }
-    // Real events guarantee the parent is a slurmstepd; the cmdline check
-    // keeps a recycled pid from fabricating a discovery.
-    std::string cmdline;
-    std::string error;
-    if (!read_proc_cmdline(env.proc_root, ppid, cmdline, error) ||
-        cmdline.find("slurmstepd") == std::string::npos)
+    const auto boot = read_boot_id(env.proc_root);
+    const auto hint = read_process_identity(env.proc_root, boot, hint_pid);
+    const auto parent = read_proc_ppid(env.proc_root, hint_pid);
+    if (!hint.complete() || !parent || *parent <= 0 || (hint_ppid > 0 && hint_ppid != *parent))
         return std::nullopt;
-    const std::string boot_id = read_boot_id(env.proc_root);
-    // The exec'd task seeds the identity derivation; the step cgroup members
-    // (merged by observe_stepd) complete the process list.
-    std::map<pid_t, std::vector<pid_t>> children;
-    children[ppid] = {hint_pid};
-    return observe_stepd(env, boot_id, ppid, children, nullptr, read_groups);
+    const auto manager = read_process_identity(env.proc_root, boot, *parent);
+    return observe_stepd(env, manager, {hint_pid}, hint, read_groups);
 }
 
 // ---------------------------------------------------------------------------
@@ -582,39 +540,35 @@ inline void SlurmJobWatcher::finish_pass(ManagerSet& set,
 }
 
 inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironment& env,
-                                          const std::string& boot_id,
-                                          pid_t stepd_pid,
-                                          const std::map<pid_t, std::vector<pid_t>>& children,
-                                          std::vector<std::string>* drop_notes, bool read_groups)
+                                          const ProcessIdentity& manager,
+                                          const std::vector<pid_t>& pids,
+                                          const ProcessIdentity& hint, bool read_groups)
 {
-    // The Job is the registration unit: typed facts (filled here, where the
-    // sources are parsed) plus the execution evidence group. No second
-    // envelope — the registry derives selector/identity on admission.
     Job job;
     ExecutionEvidence& execution = job.execution;
-    std::vector<std::string> notes;
-    // Assigned before the first read so the store can reject an older pass
-    // overwriting newer facts.
     execution.read_order = next_discovery_read_order();
-    std::vector<std::string> reasons;
     job.subtype_name = name_;
     job.jobtype = JobType::Job;
     job.subtype = JobSubType::Slurm;
+    const pid_t stepd_pid = manager.pid;
+    const auto& boot = manager.boot_id;
+    const auto current = [&](const ProcessIdentity& identity) {
+        return identity.complete() &&
+            read_process_identity(env.proc_root, read_boot_id(env.proc_root), identity.pid) == identity;
+    };
+    std::string cmdline, error;
+    if (!current(manager) || !read_proc_cmdline(env.proc_root, stepd_pid, cmdline, error) ||
+        cmdline.find("slurmstepd") == std::string::npos) return std::nullopt;
+    const auto manager_cgroup = SlurmJob::process_cgroup(env, stepd_pid);
+    if (!manager_cgroup || !current(manager)) return std::nullopt;
+    execution.manager = manager;
 
-    const auto manager = read_process_identity(env.proc_root, boot_id, stepd_pid);
-    execution.manager.boot_id = manager.boot_id;
-    execution.manager.pid = stepd_pid;
-    execution.manager.start_ticks = manager.start_ticks;
-
-    // Typed attrs this observation fills from the job pids' environment; the
-    // identity derivations join once the env pass below agrees.
     SlurmJobAttr attributes{};
-    attributes.auto_update_child = false;
     attributes.stepd_pid = stepd_pid;
-
-    std::vector<pid_t> pids;
-    const auto found = children.find(stepd_pid);
-    if (found != children.end()) pids = found->second;
+    auto cgroup_step = manager_cgroup->step;
+    SlurmJob::StepAnchor anchor;
+    std::vector<std::string> reasons;
+    std::vector<pid_t> verified_children;
 
     // Logical identity comes from the job pids' environment — the same keys
     // SlurmJob::parse_job_id()/parse_step_id() decode. One environ read per
@@ -637,14 +591,19 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
     bool saw_job_environment = false;
     bool saw_step_environment = false;
     for (pid_t pid : pids) {
+        const auto child = read_process_identity(env.proc_root, boot, pid);
+        const auto group = SlurmJob::process_cgroup(env, pid);
+        if (!child.complete() || (hint.complete() && hint != child) || !group ||
+            read_proc_ppid(env.proc_root, pid) != stepd_pid) continue;
+        if (manager_cgroup->step && (!group->step || group->step->root != manager_cgroup->step->root))
+            continue;  // real parenthood does not imply current step membership
         std::map<std::string, std::string> env_values;
         std::string env_error;
-        if (!read_proc_env_values(env.proc_root, pid, keys,
-                                  env_values, env_error)) {
-            notes.push_back(fmt::format(
-                "child pid {} environment unreadable: {}", pid, env_error));
-            continue;
-        }
+        if (!read_proc_env_values(env.proc_root, pid, keys, env_values, env_error)) continue;
+        const auto after = SlurmJob::process_cgroup(env, pid);
+        if (!after || after->path != group->path ||
+            read_proc_ppid(env.proc_root, pid) != stepd_pid || !current(child)) continue;
+        verified_children.push_back(pid);
         const auto job_it = env_values.find("SLURM_JOB_ID");
         const std::string job_env = job_it != env_values.end() ? job_it->second
                                                                : std::string{};
@@ -656,12 +615,18 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
             reasons.push_back(fmt::format("child pid {}: {}", pid, parse_error));
             continue;
         }
-        if (job_number && *job_number != *candidate_job_number) {
-            notes.push_back(fmt::format(
-                "slurmstepd {} children disagree on SLURM_JOB_ID; using {}",
-                stepd_pid, *job_number));
+        if (group->step && (group->step->job_id != *candidate_job_number ||
+                           (cgroup_step && cgroup_step->root != group->step->root))) {
+            reasons.push_back(fmt::format("slurmstepd {} has conflicting child step evidence", stepd_pid));
             continue;
         }
+        if (job_number && *job_number != *candidate_job_number) {
+            reasons.push_back(fmt::format("slurmstepd {} children disagree on SLURM_JOB_ID", stepd_pid));
+            continue;
+        }
+        if (!anchor.child.complete() || (!cgroup_step && group->step))
+            anchor = {child, group->path};
+        if (group->step) cgroup_step = group->step;
         job_number = candidate_job_number;
         saw_job_environment = true;
 
@@ -717,9 +682,7 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
             continue;
         }
         if (step_id && *step_id != *candidate_step) {
-            notes.push_back(fmt::format(
-                "slurmstepd {} children disagree on SLURM_STEP_ID; using {}",
-                stepd_pid, SlurmJob::step_id_name(*step_id)));
+            reasons.push_back(fmt::format("slurmstepd {} children disagree on SLURM_STEP_ID", stepd_pid));
             continue;
         }
         step_id = candidate_step;
@@ -733,72 +696,12 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
         attributes.job_id = *job_number;
     }
 
-    // Pids: stepd children plus step-cgroup pids, so a child created before
-    // registration is still attributed. Only a job-scoped step cgroup is an
-    // execution scope: a shared daemon tree (for example
-    // "/system.slice/slurmd.service" on a node without per-job cgroups) lists
-    // every job on the node, so it is never read as this job's membership or
-    // recorded for kernel attribution. A successfully read step cgroup makes
-    // the identity set authoritative; a failed read is never reported as a
-    // confirmed pid identity set. The same path is the step source for the
-    // batch step, which does not export SLURM_STEP_ID.
-    std::string cgroup_path =
-        read_proc_cgroup_path(env.proc_root, stepd_pid, env.cgroup_root);
-    if (cgroup_path.empty() && !pids.empty()) {
-        cgroup_path =
-            read_proc_cgroup_path(env.proc_root, pids.front(), env.cgroup_root);
-        if (!cgroup_path.empty())
-            notes.push_back(fmt::format(
-                "stepd cgroup unknown; used job pid {} cgroup", pids.front()));
-    }
-
-    std::optional<SlurmJob::CgroupJobStep> cgroup_step;
-    if (!cgroup_path.empty()) cgroup_step = SlurmJob::parse_cgroup_job_step(cgroup_path);
-    if ((!cgroup_step || !job_number || cgroup_step->job_id != *job_number) &&
-        !pids.empty()) {
-        // The stepd can sit in a shared daemon cgroup while a member already
-        // lives in the job's own step cgroup; prefer the member's scope then.
-        const std::string member_cgroup =
-            read_proc_cgroup_path(env.proc_root, pids.front(), env.cgroup_root);
-        if (!member_cgroup.empty() && member_cgroup != cgroup_path) {
-            if (const auto member_step = SlurmJob::parse_cgroup_job_step(member_cgroup);
-                member_step && job_number && member_step->job_id == *job_number) {
-                cgroup_path = member_cgroup;
-                cgroup_step = member_step;
-                notes.push_back(fmt::format(
-                    "stepd cgroup is not job-scoped; used job pid {} step cgroup",
-                    pids.front()));
-            }
-        }
-    }
-    if (cgroup_step && job_number && cgroup_step->job_id != *job_number) {
-        notes.push_back(fmt::format(
-            "step cgroup {} belongs to job {}; ignored", cgroup_path,
-            cgroup_step->job_id));
-        cgroup_step.reset();
-    }
-    if (!cgroup_step) {
-        if (!cgroup_path.empty())
-            notes.push_back(fmt::format(
-                "cgroup {} is not a job-scoped step cgroup; execution membership "
-                "stays partial (stepd children only)", cgroup_path));
-        cgroup_path.clear();
-    }
-    attributes.cgroup_path = cgroup_path;
-
     if (cgroup_step && job_number) {
-        if (!step_id) {
+        if (cgroup_step->job_id != *job_number || (step_id && *step_id != cgroup_step->step)) {
+            reasons.push_back(fmt::format("slurmstepd {} environment disagrees with step cgroup {}",
+                                          stepd_pid, cgroup_step->root));
+        } else {
             step_id = cgroup_step->step;
-            notes.push_back(fmt::format(
-                "step identity derived from step cgroup: {}",
-                SlurmJob::step_id_name(cgroup_step->step)));
-        } else if (*step_id != cgroup_step->step) {
-            // Environment and cgroup disagree: neither is silently chosen.
-            reasons.push_back(fmt::format(
-                "slurmstepd {} step {} disagrees with step cgroup {}",
-                stepd_pid, SlurmJob::step_id_name(*step_id),
-                SlurmJob::step_id_name(cgroup_step->step)));
-            step_id.reset();
         }
     }
 
@@ -808,7 +711,6 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
     // names the batch step; an explicit but unparsable value stays unresolved.
     if (!step_id && job_number && saw_job_environment && !saw_step_environment) {
         step_id = SlurmJob::kSlurmBatchStepValue;
-        notes.push_back("batch step inferred from job processes without SLURM_STEP_ID");
     }
 
     if (!step_id) {
@@ -824,70 +726,33 @@ inline std::optional<Job> SlurmJobWatcher::observe_stepd(const DiscoveryEnvironm
         reasons.push_back("slurm cluster namespace unresolved (SLURM_CLUSTER_NAME unavailable)");
     attributes.clusterName = job.clusterName;
 
-    // Pids: a job-scoped step cgroup answers for the whole execution. Without
-    // one the manager's subtree is the scope: the step daemon's descendants
-    // (a wrapper process's child is still this job), never the process table
-    // and never a shared daemon cgroup. Only the readable step cgroup makes
-    // the set authoritative; a subtree read is always partial evidence.
-    std::vector<pid_t> effective_pids =
-        cgroup_path.empty() ? read_proc_descendants(env.proc_root, stepd_pid) : pids;
-    std::vector<pid_t> cgroup_pids;
-    std::string cgroup_error;
-    if (!cgroup_path.empty()) {
-        if (read_cgroup_members(cgroup_path, cgroup_pids, cgroup_error)) {
-            execution.pid_identities_authoritative = true;
-            for (pid_t cgroup_pid : cgroup_pids) {
-                if (std::find(effective_pids.begin(), effective_pids.end(),
-                              cgroup_pid) == effective_pids.end()) {
-                    effective_pids.push_back(cgroup_pid);
-                }
-            }
-        } else {
-            execution.pid_identities_authoritative = false;
-            notes.push_back("step cgroup membership unreadable: " + cgroup_error);
-        }
+    job.sub_attr = std::move(attributes);
+    if (!reasons.empty()) return finalize_discovery(std::move(job), std::move(reasons));
+    // Resolve NSS first, so a slow lookup cannot delay the verified snapshot.
+    if (read_groups && job.group_probed && std::get<SlurmJobAttr>(job.sub_attr).unix_gid >= 0)
+        SlurmJob::probe_groups(job);
+    if (cgroup_step) {
+        const auto binding = SlurmJob::bind_step(env, *cgroup_step, manager, anchor);
+        if (!binding) return std::nullopt;
+        auto membership = SlurmJob::read_step(env, *binding, manager, false, {}, anchor);
+        if (!membership.note.empty())
+            spdlog::debug("SlurmJobWatcher: stepd {}: {}", stepd_pid, membership.note);
+        if (!membership.scope) return std::nullopt;
+        execution.cgroup_scope = membership.scope;
+        execution.pid_identities_authoritative = membership.coverage == SlurmJob::StepMembership::Coverage::Complete;
+        execution.pid_identities = std::move(membership.members);
+        // Keep the exact leaf used for attribution separate from the bound
+        // root that answers membership and retirement.
+        std::get<SlurmJobAttr>(job.sub_attr).cgroup_path = manager_cgroup->step ? manager_cgroup->path : anchor.path;
+    } else {
+        execution.pid_identities = SlurmJob::unscoped_descendants(env, manager, verified_children);
+        if (std::find(execution.pid_identities.begin(), execution.pid_identities.end(), anchor.child) ==
+            execution.pid_identities.end()) return std::nullopt;
     }
-    for (pid_t pid : effective_pids) {
-        if (pid == stepd_pid) continue;
-        const auto pid_identity = read_process_identity(env.proc_root, boot_id, pid);
-        if (!pid_identity.complete()) execution.pid_identities_authoritative = false;
-        execution.pid_identities.push_back(pid_identity);
-    }
+    const auto final_group = SlurmJob::process_cgroup(env, stepd_pid);
+    if (!final_group || final_group->path != manager_cgroup->path || !current(manager)) return std::nullopt;
 
-    job.sub_attr = attributes;
-    // Once the env is read, the existing probe performs only the bounded NSS lookup.
-    if (read_groups && job.group_probed && attributes.unix_gid >= 0) SlurmJob::probe_groups(job);
-    return finalize_discovery(std::move(job), std::move(reasons), drop_notes);
-}
-
-inline std::vector<pid_t> SlurmJobWatcher::read_manager_children(const std::string& proc_root,
-                                                                 pid_t pid)
-{
-    // /proc/<pid>/task/<tid>/children lists the tasks a thread forked; the
-    // union over the stepd's threads is its child set. A handful of small
-    // files, never a process-table pass.
-    std::vector<pid_t> children;
-    const std::filesystem::path task_dir =
-        std::filesystem::path(proc_root) / std::to_string(pid) / "task";
-    std::error_code ec;
-    std::filesystem::directory_iterator iterator(task_dir, ec);
-    const std::filesystem::directory_iterator end;
-    while (!ec && iterator != end) {
-        std::ifstream file(iterator->path() / "children");
-        if (file) {
-            std::string line;
-            std::getline(file, line);
-            std::istringstream values(line);
-            long value = 0;
-            while (values >> value) {
-                if (value > 0) children.push_back(static_cast<pid_t>(value));
-            }
-        }
-        iterator.increment(ec);
-    }
-    std::sort(children.begin(), children.end());
-    children.erase(std::unique(children.begin(), children.end()), children.end());
-    return children;
+    return finalize_discovery(std::move(job));
 }
 
 inline bool SlurmJobWatcher::init_event_source()

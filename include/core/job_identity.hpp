@@ -123,6 +123,22 @@ struct SchedulerKey {
 bool operator==(const SchedulerKey& lhs, const SchedulerKey& rhs);
 bool operator!=(const SchedulerKey& lhs, const SchedulerKey& rhs);
 
+// An opened execution directory, tied to the complete manager identity in
+// the same evidence record (including its boot). A path alone is not a token
+// for the same cgroup after a stepd or directory has been replaced.
+struct ExecutionCgroup {
+    std::string root;
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::string manager_path_at_bind;   // also supports a stepd in the shared daemon tree
+
+    bool operator==(const ExecutionCgroup& other) const
+    {
+        return root == other.root && device == other.device && inode == other.inode;
+    }
+    bool operator!=(const ExecutionCgroup& other) const { return !(*this == other); }
+};
+
 // Which local run produced the facts: the adapter's manager process plus the
 // pid identity set. Evidence, not identity — it is rebuilt from a read and
 // never the thing that names the job. A bare pid is not evidence: the triple
@@ -132,6 +148,7 @@ struct ExecutionEvidence {
     std::vector<ProcessIdentity> pid_identities;
     bool pid_identities_authoritative = false;
     uint64_t read_order = 0;                 // assigned before the read
+    std::optional<ExecutionCgroup> cgroup_scope;
 };
 
 // A verified manager or a shared bound member proves continuity. Different

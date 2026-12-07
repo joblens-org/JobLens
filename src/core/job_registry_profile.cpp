@@ -142,7 +142,9 @@ bool JobRegistry::setExecutionPresumedLive(const JobRecord& observed, bool presu
     std::unique_lock lock(records_mtx_);
     const auto it = records_.find(observed.job.JobID);
     if (it == records_.end() || it->second.state != RecordState::Active ||
-        !sameRecordExecution(observed, it->second)) return false;
+        !sameRecordExecution(observed, it->second) ||
+        (observed.job.execution.cgroup_scope &&
+         observed.job.execution.read_order != it->second.job.execution.read_order)) return false;
     if (it->second.presumed_live && !presumed_live) retireProfileLocked(it->second, nullptr);
     it->second.presumed_live = presumed_live;
     return true;

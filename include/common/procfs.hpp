@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -52,7 +53,14 @@ inline bool read_file(const std::filesystem::path& path, std::string& out,
         error = "cannot read '" + path.string() + "'";
         return false;
     }
-    out.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    try {
+        out.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    } catch (const std::ios_base::failure&) {
+        // filebuf can throw from underflow even with stream exceptions disabled.
+        out.clear();
+        error = "read error on '" + path.string() + "'";
+        return false;
+    }
     if (!file.good() && !file.eof()) {
         error = "read error on '" + path.string() + "'";
         return false;
@@ -212,11 +220,12 @@ inline std::optional<pid_t> read_proc_ppid(const std::string& proc_root, pid_t p
 {
     const auto fields = procfs_detail::read_stat_fields(proc_root, pid);
     if (!fields || fields->size() <= 1) return std::nullopt;
-    try {
-        return static_cast<pid_t>(std::stol(fields->at(1)));
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
+    const auto& value = fields->at(1);
+    pid_t ppid = 0;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, ppid);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || ppid < 0) return std::nullopt;
+    return ppid;
 }
 
 // Direct children of `pid`, from the kernel's per-task "children" file
@@ -234,46 +243,22 @@ inline std::vector<pid_t> read_proc_children(const std::string& proc_root, pid_t
         std::filesystem::path(proc_root) / std::to_string(pid) / "task", ec);
     if (ec) return children;
 
-    for (const auto& entry : iterator) {
+    const std::filesystem::directory_iterator end;
+    for (; !ec && iterator != end; iterator.increment(ec)) {
         std::error_code type_ec;
-        if (!entry.is_directory(type_ec) || type_ec) continue;
+        if (!iterator->is_directory(type_ec) || type_ec) continue;
         std::string content;
         std::string error;
-        if (!procfs_detail::read_file(entry.path() / "children", content, error)) continue;
+        if (!procfs_detail::read_file(iterator->path() / "children", content, error)) continue;
         std::istringstream stream(content);
         pid_t child = 0;
         while (stream >> child) {
-            if (std::find(children.begin(), children.end(), child) == children.end())
-                children.push_back(child);
+            if (child > 0) children.push_back(child);
         }
     }
     std::sort(children.begin(), children.end());
+    children.erase(std::unique(children.begin(), children.end()), children.end());
     return children;
-}
-
-// Every descendant of one process, ascending, root excluded. A job without a
-// job-scoped cgroup is still exactly the manager's subtree: the step daemon and
-// its children/grandchildren. This stays O(job) — only the subtree's own task
-// files are read, never the process table.
-inline std::vector<pid_t> read_proc_descendants(const std::string& proc_root, pid_t root)
-{
-    std::vector<pid_t> descendants;
-    if (root <= 0) return descendants;
-    std::vector<pid_t> pending{root};
-    while (!pending.empty()) {
-        const pid_t pid = pending.back();
-        pending.pop_back();
-        for (const pid_t child : read_proc_children(proc_root, pid)) {
-            if (child <= 0 || child == root) continue;
-            if (std::find(descendants.begin(), descendants.end(), child) !=
-                descendants.end())
-                continue;
-            descendants.push_back(child);
-            pending.push_back(child);
-        }
-    }
-    std::sort(descendants.begin(), descendants.end());
-    return descendants;
 }
 
 inline std::optional<std::uint64_t> read_proc_start_ticks(const std::string& proc_root,
@@ -281,11 +266,12 @@ inline std::optional<std::uint64_t> read_proc_start_ticks(const std::string& pro
 {
     const auto fields = procfs_detail::read_stat_fields(proc_root, pid);
     if (!fields || fields->size() <= 19) return std::nullopt;
-    try {
-        return std::stoull(fields->at(19));
-    } catch (const std::exception&) {
-        return std::nullopt;
-    }
+    const auto& value = fields->at(19);
+    std::uint64_t ticks = 0;
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, ticks);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
+    return ticks;
 }
 
 // Boot identity for the host that owns `proc_root`. Empty when unavailable, in
