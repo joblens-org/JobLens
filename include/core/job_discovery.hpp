@@ -84,6 +84,8 @@ struct DiscoveryEnvironment {
     // source itself".
     // Neither value is ever guessed from a native job number.
     std::string clusterName;
+    // Offline fixtures may use ordinary directories. Production always checks cgroup2.
+    bool fixture_cgroup = false;
 };
 
 // ---------------------------------------------------------------------------

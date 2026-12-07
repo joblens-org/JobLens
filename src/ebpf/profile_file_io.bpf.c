@@ -76,10 +76,8 @@ static __always_inline bool native_member(void *ctx, u32 *member)
 struct io_named_enter { u64 header[2]; u64 args[4]; };
 struct io_named_exit { u64 header[2]; s64 ret; };
 
-static __always_inline int io_enter(struct io_named_enter *ctx, unsigned op)
+static __always_inline int io_enter_verified(struct io_named_enter *ctx, unsigned op, u32 member)
 {
-    u32 member = 0;
-    if (!native_member(ctx, &member)) return 0;
     struct profile_io_thread thread = io_thread();
     if (!thread.birth_ns) {
         profile_issue(PROFILE_ISSUE_ATTRIBUTION);
@@ -114,6 +112,19 @@ static __always_inline int io_enter(struct io_named_enter *ctx, unsigned op)
         else ++stats->pending_full;
     }
     profile_release(bank);
+    return 0;
+}
+
+static __always_inline int io_enter(struct io_named_enter *ctx, unsigned op)
+{
+    u32 member = 0;
+    if (!native_member(ctx, &member)) return 0;
+    struct profile_control *ctl = profile_control_get();
+    unsigned ticket = profile_activity_begin(ctl);
+    if (ticket) {
+        io_enter_verified(ctx, op, member);
+        profile_activity_end(ctl, ticket);
+    }
     return 0;
 }
 
@@ -184,10 +195,8 @@ static __always_inline bool io_sample_with_stack(void *ctx, const struct profile
     return true;
 }
 
-static __always_inline int io_complete(struct io_named_exit *ctx, unsigned op, bool stack)
+static __always_inline int io_complete_verified(struct io_named_exit *ctx, unsigned op, bool stack, u32 member)
 {
-    u32 member = 0;
-    if (!native_member(ctx, &member)) return 0;
     struct profile_io_thread thread = io_thread();
     if (!thread.birth_ns) {
         profile_issue(PROFILE_ISSUE_ATTRIBUTION);
@@ -195,9 +204,15 @@ static __always_inline int io_complete(struct io_named_exit *ctx, unsigned op, b
     }
     struct profile_io_pending *pending = bpf_map_lookup_elem(&io_pending, &thread);
     const u64 end_ns = bpf_ktime_get_ns();
+    if (!profile_accepts_time(profile_control_get(), end_ns)) return 0;
     u64 seq = 0;
     const unsigned bank = profile_claim_seq(&seq);
-    if (bank == PROFILE_NO_BANK) goto remove;
+    if (bank == PROFILE_NO_BANK) {
+        // Keep proof of a censored interval if the session closed during claim.
+        struct profile_control *ctl = profile_control_get();
+        if (ctl && profile_load(&ctl->deadline_ns)) return 0;
+        goto remove;
+    }
     struct profile_io_stats *stats = bpf_map_lookup_elem(&profile_stats, &bank);
     const u32 zero = 0;
     struct profile_io_config *config = bpf_map_lookup_elem(&io_config, &zero);
@@ -217,6 +232,7 @@ static __always_inline int io_complete(struct io_named_exit *ctx, unsigned op, b
     const s64 ret = ctx->ret;
     const u64 elapsed = end_ns - pending->begin_ns;
     profile_io_count(stats, op, pending->requested_bytes, ret, config->tail_ns && elapsed >= config->tail_ns);
+    profile_io_note_interval(stats, pending->begin_ns, end_ns);
     if (pending->identity == PROFILE_IO_AMBIGUOUS) ++stats->ambiguous_vfs;
     if (pending->identity == PROFILE_IO_UNKNOWN) ++stats->unknown_vfs;
     if (ret > 0 && pending->identity == PROFILE_IO_NO_VFS) ++stats->missing_vfs_on_transfer;
@@ -259,6 +275,19 @@ remove:
     return 0;
 }
 
+static __always_inline int io_complete(struct io_named_exit *ctx, unsigned op, bool stack)
+{
+    u32 member = 0;
+    if (!native_member(ctx, &member)) return 0;
+    struct profile_control *ctl = profile_control_get();
+    unsigned ticket = profile_activity_begin(ctl);
+    if (ticket) {
+        io_complete_verified(ctx, op, stack, member);
+        profile_activity_end(ctl, ticket);
+    }
+    return 0;
+}
+
 #define IO_SYSCALL(name, op) \
     SEC("tracepoint/syscalls/sys_enter_" #name) \
     int io_enter_##name(struct io_named_enter *ctx) { return io_enter(ctx, op); } \
@@ -272,10 +301,8 @@ IO_SYSCALL(write, PROFILE_IO_WRITE)
 IO_SYSCALL(pread64, PROFILE_IO_PREAD)
 IO_SYSCALL(pwrite64, PROFILE_IO_PWRITE)
 
-static __always_inline int io_vfs(struct file *file, bool write)
+static __always_inline int io_vfs_verified(struct file *file, bool write, u32 member)
 {
-    u32 member = 0;
-    if (!profile_member(&member)) return 0;
     struct profile_io_thread thread = io_thread();
     if (!thread.birth_ns) return 0;
     struct profile_io_pending *pending = bpf_map_lookup_elem(&io_pending, &thread);
@@ -312,6 +339,19 @@ static __always_inline int io_vfs(struct file *file, bool write)
     return 0;
 }
 
+static __always_inline int io_vfs(struct file *file, bool write)
+{
+    u32 member = 0;
+    if (!profile_member(&member)) return 0;
+    struct profile_control *ctl = profile_control_get();
+    unsigned ticket = profile_activity_begin(ctl);
+    if (ticket) {
+        io_vfs_verified(file, write, member);
+        profile_activity_end(ctl, ticket);
+    }
+    return 0;
+}
+
 SEC("fentry/vfs_read")
 int BPF_PROG(io_vfs_read, struct file *file) { (void)ctx; return io_vfs(file, false); }
 
@@ -325,16 +365,22 @@ int io_thread_exit(void *ctx)
 {
     (void)ctx;
     if (!profile_birth_member(bpf_get_current_pid_tgid() >> 32)) return 0;
+    struct profile_control *ctl = profile_control_get();
+    unsigned ticket = profile_activity_begin(ctl);
+    if (!ticket) return 0;
     const struct profile_io_thread thread = io_thread();
     if (!bpf_map_delete_elem(&io_pending, &thread)) {
+        if (ticket == 2) profile_issue(PROFILE_ISSUE_CENSORED);
         u32 member = 0;
-        if (!profile_member(&member)) return 0;
+        if (!profile_member(&member)) goto out;
         const unsigned bank = profile_claim();
-        if (bank == PROFILE_NO_BANK) return 0;
+        if (bank == PROFILE_NO_BANK) goto out;
         struct profile_io_stats *stats = bpf_map_lookup_elem(&profile_stats, &bank);
         if (stats) ++stats->censored;
         profile_release(bank);
     }
+out:
+    profile_activity_end(ctl, ticket);
     return 0;
 }
 

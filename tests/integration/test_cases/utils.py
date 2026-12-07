@@ -91,6 +91,7 @@ _preset = _load_preset_env()
 # ── 4. 主机常量 (从 .runtime/preset_env.json 加载) ────────────────────────
 
 PRESET_NAME = _preset["preset_name"]
+CAPTURE_CASES = _preset.get("capture_cases", [])
 
 CONTROLLER_HOST = _preset["controller"]["host"]
 WORKER_HOST = _preset["worker"]["host"]
@@ -272,6 +273,10 @@ class JobLensAPI:
         kwargs.setdefault("timeout", 5)
         return self._session.put(f"{self.base_url}{path}", json=payload, **kwargs)
 
+    def delete(self, path: str, **kwargs: Any) -> requests.Response:
+        kwargs.setdefault("timeout", 5)
+        return self._session.delete(f"{self.base_url}{path}", **kwargs)
+
     def health_check(self) -> requests.Response:
         """GET /joblens/healthy — JobLens systemd 健康状态."""
         return self.get("/joblens/healthy")
@@ -419,7 +424,7 @@ def parse_jsonl(path_or_text: Union[str, Path]) -> List[Dict[str, Any]]:
 
 
 def sample_progress(records: List[Dict[str, Any]], job_id: int, pid: int,
-                    start_ticks: int) -> List[tuple[int, int]]:
+                    start_ticks: int, *, missing=AssertionError) -> List[tuple[int, int]]:
     """Require two distinct, advancing CPU samples for exactly this process generation."""
     samples = []
     for record in records:
@@ -429,9 +434,8 @@ def sample_progress(records: List[Dict[str, Any]], job_id: int, pid: int,
             if process.get("pid") == pid and process.get("starttime") == start_ticks:
                 samples.append((int(record["_timestamp"]), int(process["utime"]) + int(process["stime"])))
     samples.sort()
-    assert any(t2 > t1 and cpu2 > cpu1 for t1, cpu1 in samples for t2, cpu2 in samples), (
-        f"sample progress missing for JobID={job_id}, pid={pid}, start_ticks={start_ticks}: {samples}"
-    )
+    if not any(t2 > t1 and cpu2 > cpu1 for t1, cpu1 in samples for t2, cpu2 in samples):
+        raise missing(f"sample progress missing for JobID={job_id}, pid={pid}, start_ticks={start_ticks}: {samples}")
     return samples
 
 
@@ -587,6 +591,10 @@ class PhaseTimeout(Exception):
     pass
 
 
+class PhaseNotReady(Exception):
+    """The observation is valid but incomplete; carry its evidence to the deadline."""
+
+
 class GateWorkloadStartupError(Exception):
     """A submitted workload failed before it could publish live identities."""
 
@@ -677,8 +685,8 @@ def wait_phase(phase: str, check: Callable[[], Any], timeout: float) -> Any:
                     value = check()
                     if value:
                         return value
-                    last = "not ready"
-                except (AssertionError, RuntimeError, requests.RequestException) as exc:
+                    last = f"not ready ({value!r})"
+                except PhaseNotReady as exc:
                     last = str(exc)
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
@@ -686,6 +694,27 @@ def wait_phase(phase: str, check: Callable[[], Any], timeout: float) -> Any:
     except PhaseTimeout as exc:
         raise PhaseTimeout(f"{exc}; last observation: {last}") from None
     raise PhaseTimeout(f"{phase} timed out after {timeout}s: {last}")
+
+
+def status_after_restart(api: JobLensAPI) -> requests.Response:
+    """systemd Type=simple may return before the restarted HTTP listener binds."""
+    try:
+        response = api.get("/joblens/v2/status")
+    except requests.ConnectTimeout as exc:
+        raise PhaseNotReady("waiting for the restarted Trigger to accept connections") from exc
+    except requests.ConnectionError as exc:
+        # requests wraps the OS refusal in urllib3 exceptions. Keep proxy,
+        # TLS, DNS and other transport errors fatal.
+        cause = exc.__cause__ or exc.__context__
+        while type(exc) is requests.ConnectionError and cause is not None:
+            if isinstance(cause, ConnectionRefusedError):
+                raise PhaseNotReady("restarted Trigger is not listening yet") from exc
+            cause = cause.__cause__ or cause.__context__
+        raise
+    if response.status_code == 503 and response.json().get("code") in {"rpc_unavailable", "not_ready"}:
+        raise PhaseNotReady("waiting for the restarted Core RPC")
+    assert response.status_code == 200, f"status after restart: HTTP {response.status_code}: {response.text}"
+    return response
 
 
 def _scheduler_user(command: str) -> str:
@@ -739,6 +768,19 @@ else:
 '''
     result = remote.sudo(shlex.join(['python3', '-c', program, path]), hide=True, timeout=5)
     return json.loads(result.stdout)
+
+
+def require_slurm_step_cgroup(job: str, step: str, memberships: dict[int, str]) -> str:
+    """Verify that the test workload actually ran in the expected v2 step scope."""
+    scope = re.compile(rf"^0::(/[^\n]*?/job_{re.escape(job)}/step_{re.escape(step)})(?:/[^\n]*)?$")
+    roots = set()
+    for pid, cgroups in memberships.items():
+        match = scope.search(cgroups.strip())
+        assert match, (f"Slurm test environment requires a cgroup v2 job_{job}/step_{step} "
+                       f"for PID {pid}; /proc cgroup={cgroups.strip()!r}")
+        roots.add(match[1])
+    assert len(roots) == 1, f"Slurm test environment has no single cgroup v2 step scope: {sorted(roots)}"
+    return roots.pop()
 
 
 def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
@@ -845,15 +887,21 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
                             identity_note = f"; exact starter pid={observed_starter}"
                         except AssertionError as exc:
                             identity_note = f"; {exc}"
-                    raise AssertionError(f"Condor {native} identity evidence unavailable; scheduler={status}{identity_note}")
+                    detail = f"Condor {native} identity evidence unavailable; scheduler={status}{identity_note}"
+                    if (len(rows) == 1 and f"{row.get('ClusterId')}.{row.get('ProcId')}" == native
+                            and row.get('JobStatus') in (1, 2)):
+                        raise PhaseNotReady(detail)
+                    raise AssertionError(detail)
                 history = controller.run(f"condor_history {native} -match 1 -json", hide=True, warn=True, timeout=10)
                 previous = condor_ad_rows(history, f'condor_history {native}')
                 safe = [{key: row.get(key) for key in ("ClusterId", "ProcId", "JobStatus", "HoldReason",
                          "HoldReasonCode", "ExitCode", "ExitBySignal", "ExitSignal")} for row in previous]
                 if is_flamegraph and any(f"{row['ClusterId']}.{row['ProcId']}" == native for row in safe):
                     startup_failure(f'no matching queue ad; history={safe}')
+                if not previous:
+                    raise PhaseNotReady(f"Condor {native}: no queue ad or history yet")
                 raise AssertionError(f"Condor {native} identity evidence unavailable; history={safe}")
-            raise AssertionError(f"{scheduler} {native} identity evidence not yet readable")
+            raise PhaseNotReady(f"{scheduler} {native} identity evidence not yet readable")
         data = json.loads(result.stdout)
         assert worker.run("hostname -s", hide=True, timeout=10).stdout.strip() == WORKER_HOST
         for process in (data["parent"], data["worker"]):
@@ -908,6 +956,11 @@ def start_gate_workload(controller: RemoteClient, worker: RemoteClient,
             identity = {"scheduler_type": "slurm", "clusterName": cluster,
                         "JobNativeID": native, "step_id": step}
             slot = ""
+            pids = (int(data[role]["pid"]) for role in ("parent", "worker"))
+            memberships = {pid: worker.run(f"cat /proc/{pid}/cgroup", hide=True, timeout=10).stdout
+                           for pid in pids}
+            scope = require_slurm_step_cgroup(native, step, memberships)
+            print(f"Slurm test step cgroup v2: {scope}")
             print(f"slurm version: {controller.run('srun --version', hide=True, timeout=10).stdout.strip()}")
         print(f"workload identity={identity} slot={slot} parent={data['parent']} worker={data['worker']}", flush=True)
         return GateWorkload(scheduler, native, evidence, identity, data["parent"], data["worker"], slot)
@@ -967,7 +1020,7 @@ def wait_gate_attached(api: JobLensAPI, job_id: int) -> Dict[str, Any]:
         status = _checked_json(api.get(f"/joblens/v2/jobs/{job_id}/collection"), "collection status")
         if "cpumem_collector" in status["desired_collectors"] and "cpumem_collector" in status["applied_collectors"]:
             return status
-        raise AssertionError(f"desired={status['desired_collectors']} applied={status['applied_collectors']}")
+        raise PhaseNotReady(f"desired={status['desired_collectors']} applied={status['applied_collectors']}")
     return wait_phase("collector attachment", check, 60)
 
 
@@ -1000,7 +1053,7 @@ def wait_gate_samples(worker: RemoteClient, offset: int, job_id: int,
         nonlocal offset
         offset, new = read_sample_increment(worker, offset)
         records.extend(new)
-        sample_progress(records, job_id, process["pid"], process["start_ticks"])
+        sample_progress(records, job_id, process["pid"], process["start_ticks"], missing=PhaseNotReady)
         return records
     found = wait_phase("new process samples", check, 60)
     print(f"sample job={job_id} pid={process['pid']} progress="
@@ -1016,7 +1069,8 @@ def release_gate_workload(worker: RemoteClient, workload: GateWorkload) -> None:
 def verify_natural_completion(controller: RemoteClient, worker: RemoteClient, workload: GateWorkload) -> bool:
     """Require this scheduler job's successful terminal status and independent marker."""
     marker = worker.sudo(f"cat {shlex.quote(workload.evidence_path + '.done')}", hide=True, warn=True, timeout=10)
-    assert marker.ok, f"{workload.native_id}: workload success marker not available"
+    if not marker.ok:
+        raise PhaseNotReady(f"{workload.native_id}: workload success marker not available")
     data = json.loads(marker.stdout)
     assert data.get("result") == "success", f"{workload.native_id}: workload success marker invalid"
     assert data.get("reason") == "released", f"{workload.native_id}: workload did not complete by release"
@@ -1025,7 +1079,9 @@ def verify_natural_completion(controller: RemoteClient, worker: RemoteClient, wo
     if workload.scheduler == "condor":
         result = controller.run(f"condor_history {workload.native_id} -match 1 -json", hide=True, warn=True, timeout=10)
         rows = condor_ad_rows(result, f'condor_history {workload.native_id}')
-        assert len(rows) == 1, f"{workload.native_id}: scheduler completion history missing"
+        if not rows:
+            raise PhaseNotReady(f"{workload.native_id}: scheduler completion history missing")
+        assert len(rows) == 1, f"{workload.native_id}: ambiguous scheduler history: {rows}"
         row = rows[0]
         assert f"{row.get('ClusterId')}.{row.get('ProcId')}" == workload.native_id
         assert row.get("JobStatus") == 4 and row.get("ExitBySignal") is False and row.get("ExitCode") == 0, (
@@ -1035,6 +1091,8 @@ def verify_natural_completion(controller: RemoteClient, worker: RemoteClient, wo
     else:
         result = controller.run(f"scontrol show job {workload.native_id} -o", hide=True, timeout=10)
         fields = dict(field.split("=", 1) for field in result.stdout.split() if "=" in field)
+        if fields.get("JobId") == workload.native_id and fields.get("JobState") in ("RUNNING", "COMPLETING"):
+            raise PhaseNotReady(f"{workload.native_id}: scheduler state={fields['JobState']}")
         assert (fields.get("JobId") == workload.native_id and fields.get("JobState") == "COMPLETED"
                 and fields.get("ExitCode") == "0:0"), (
             f"{workload.native_id}: scheduler completion/exit not successful: "
@@ -1065,9 +1123,9 @@ def wait_writer_idle(worker: RemoteClient) -> bool:
         writers = [writer for writer in status["writers"] if writer.get("name") == "file_writer"]
         assert len(writers) == 1, "file_writer status missing or ambiguous"
         writer = writers[0]
-        assert writer["pending_records"] == 0 and writer["pending_bytes"] == 0, (
-            f"file_writer pending={writer['pending_records']} bytes={writer['pending_bytes']}"
-        )
+        assert writer["pending_records"] >= 0 and writer["pending_bytes"] >= 0, writer
+        if writer["pending_records"] or writer["pending_bytes"]:
+            raise PhaseNotReady(f"file_writer pending={writer['pending_records']} bytes={writer['pending_bytes']}")
         return True
     return wait_phase("writer flush queue", check, 8)
 

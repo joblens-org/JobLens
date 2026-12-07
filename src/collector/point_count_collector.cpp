@@ -13,11 +13,13 @@
  * limitations under the License. */
 #include "collector/point_count_collector.hpp"
 
-#include "collector/profile_runtime.hpp"
+#include "collector/bank_producer.hpp"
+#include "collector/capture_preset.hpp"
 #include "collector/profile_targets.hpp"
 #include "core/collector_registry.hpp"
 #include "ebpf/profile_point.h"
 
+#include <algorithm>
 #include <bpf/libbpf.h>
 #include <fstream>
 #include <limits>
@@ -147,7 +149,68 @@ bool add(uint64_t& sum, uint64_t value)
     sum += value;
     return true;
 }
+
+std::shared_ptr<BpfCapture> prepareGetrusage(const Job& job, uint64_t generation)
+{
+    const auto& members = pid_identities_of(job);
+    if (std::any_of(members.begin(), members.end(), [](const auto& member) { return !member.complete(); }))
+        throw CaptureError("not_bound", "profile member identity is incomplete");
+    PointOptions options;
+    options.target = Syscall::Getrusage;
+    auto probe = attach(options, job, generation);
+    probe->prepare(job);
+    return probe;
+}
 } // namespace
+
+namespace joblens::capture {
+namespace {
+using nlohmann::json;
+using ::profile::Window;
+using ::profile::BpfCapture;
+
+json readCount(BpfCapture& probe, const Window& w) {
+    std::array<uint64_t, PROFILE_MAX_MEMBERS> totals{};
+    for (const auto& cpu : probe.readBank<profile_point_stats>(w.bank)) {
+        for (size_t i = 0; i < probe.members().size(); ++i) {
+            if (UINT64_MAX - totals[i] < cpu.hits[i]) throw std::overflow_error("PointCount overflow");
+            totals[i] += cpu.hits[i];
+        }
+    }
+    auto groups = json::array();
+    for (size_t i = 0; i < probe.members().size(); ++i) {
+        const auto& p = probe.members()[i];
+        groups.push_back({{"member", {{"tgid",p.pid}, {"start_ticks",std::to_string(p.start_ticks)}}},
+                          {"hits",std::to_string(totals[i])}});
+    }
+    return {{"target",{{"kind","syscall"},{"name","getrusage"}}},
+            {"groups", std::move(groups)}, {"window_seq",std::to_string(w.seq)},
+            {"coverage_scope","verified_members_only"},
+            {"kernel_quality_flags",std::to_string(probe.issues())},
+            {"observed_begin_ns",std::to_string(w.begin_earliest_ns)},
+            {"observed_end_ns",std::to_string(w.end_ns)}};
+}
+class PointProducer final : public BankProducer {
+public:
+    using BankProducer::BankProducer;
+    Batch readWindow(const std::optional<Window>& window, bool final) override {
+        Batch out;
+        if (window) out.records.push_back(readCount(*probe_, *window));
+        out.finished = out.tail_complete = final && probe_->tailRead();
+        return out;
+    }
+};
+
+ProducerFactory configurePoint(const json& params, const RecordShape&) {
+    if (!params.empty()) throw std::invalid_argument("point-getrusage takes no parameters");
+    return [](const Job& job, uint64_t generation) {
+        return std::make_unique<PointProducer>(prepareGetrusage(job, generation));
+    };
+}
+
+const PresetRegistration pointPreset{"point-getrusage", {{schema, "summary"}}, configurePoint};
+} // namespace
+} // namespace joblens::capture
 
 PointCountCollector::PointCountCollector() = default;
 PointCountCollector::~PointCountCollector() { deinit(); }
@@ -170,7 +233,7 @@ bool PointCountCollector::init(const nlohmann::json& cfg, CollectorInitContext& 
 void PointCountCollector::deinit() noexcept { bindings_.reset(); options_.reset(); }
 std::vector<OutputChannel> PointCountCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document}, {"text", OutputKind::Text}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text}};
 }
 void PointCountCollector::on_job_added(const Job& job) { if (bindings_) bindings_->update(job); }
 void PointCountCollector::on_job_updated(const Job& job) { if (bindings_) bindings_->update(job); }
@@ -211,7 +274,7 @@ CollectOutcome PointCountCollector::collect(const Job& job, OutputContext& outpu
                 if (options_->group_by == GroupBy::Target) data.erase("groups");
             }
         }
-        profile::emit(output, data);
+        profile::emit(output, data, profile::observation(window));
     };
     if (!view->probe) {
         publish({}, {});

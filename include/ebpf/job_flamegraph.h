@@ -13,7 +13,11 @@
 #define JF_MAX_PENDING 4096
 #define JF_MAX_LOCATORS 8192
 #define JF_RING_BYTES (4 * 1024 * 1024)
+#define JF_SESSION_COOKIE 1
+#define JF_SESSION_EPOCH 1
 
+/* Stack payload used by both scratch and pending maps. Keep this layout for
+ * userspace batch reclamation and the pending-map acceptance probe. */
 struct jf_sample {
     __u64 job_id;
     __u64 cookie;
@@ -25,6 +29,14 @@ struct jf_sample {
     char comm[JF_COMM_LEN];
     struct bpf_stack_build_id user[JF_USER_DEPTH];
     __u64 kernel[JF_KERNEL_DEPTH];
+};
+
+/* Private ring ABI shared by the BPF object and its userspace collector.
+ * The bounds use CLOCK_MONOTONIC and are only needed for emitted samples. */
+struct jf_ring_sample {
+    struct jf_sample sample;
+    __u64 observed_begin_ns;
+    __u64 observed_end_ns;
 };
 
 struct jf_active {
@@ -56,12 +68,23 @@ struct jf_config {
     __u64 block_gap_ns;
 };
 
+/* Zero mode leaves ordinary v1 collector admission unchanged. Timed captures
+ * own this mmap-able element and a single frozen job. A producer increments
+ * writers before rechecking live, so a zero after revoke fences ring/pending. */
+struct jf_session_control {
+    __u64 mode;
+    __u64 live;
+    __u64 deadline_ns;
+    __u64 writers;
+};
+
 struct jf_losses {
     __u64 ring_full;
     __u64 pending_full;
     __u64 locator_error;
     __u64 rate_limited;
     __u64 stack_unavailable;
+    __u64 censored;
 };
 
 /* cgroup identity is a veto, never sufficient for admission. */

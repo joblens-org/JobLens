@@ -40,6 +40,7 @@
 #include "core/reentrancy_gate.hpp"
 #include "core/maintenance_config.hpp"
 #include "core/rpc/register_all.hpp"
+#include "core/rpc/point_capture_rpc.hpp"
 #include "core/collector_registry.hpp"
 #include "core/writer_manager.hpp"
 #include "writer/stream_writer.hpp"
@@ -879,7 +880,7 @@ std::optional<JobRegistry::RefreshedEvidence> JobRegistry::applyRefreshedRecord(
 
         JobRecord updated;
         const auto result = mergeJobUpdate(*current, refreshed, now_us(), updated,
-                                           MergeKind::Refresh);
+                                           MergeKind::Refresh, evidence.membership_reconciled);
         if (!result.ok) {
             {
                 std::lock_guard<std::mutex> lock(hb_mtx_);
@@ -891,6 +892,7 @@ std::optional<JobRegistry::RefreshedEvidence> JobRegistry::applyRefreshedRecord(
         }
         outcome.first_seen_us = updated.first_seen_us;
         outcome.manager = manager_of(updated.job);
+        outcome.read_order = updated.job.execution.read_order;
         if (result.disposition == UpsertDisposition::Unchanged) {
             // Evidence did not move: no revision, no durable write, no wake.
             // Publish the memory image anyway so the read order and
@@ -936,7 +938,6 @@ bool JobRegistry::removeIfConfirmed(const JobRecord& record, const std::string& 
         return false;
     }
 
-    rememberEnded(record);
     if (!removeJobWithEvidence(record.job.JobID, &record)) {
         noteHeartbeatError("job removal failed for JobID " +
                            std::to_string(record.job.JobID));
@@ -1063,6 +1064,8 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
         if (record.job.JobID == 0) continue;
         if (record.state == RecordState::Closing) continue;
 
+        const auto* adapter = namespaceAdapterOf(record.job);
+        const bool requires_empty_scope = adapter && adapter->traits().requires_empty_execution_scope;
         int absences = 0;
         bool seen_this_pass = false;
         {
@@ -1083,7 +1086,7 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
                 entry.complete_absences = 0;
                 entry.last_seen_ms = now;
                 suspect_ids_.erase(record.job.JobID);
-            } else {
+            } else if (!requires_empty_scope) {
                 const auto coverage = source_complete.find(record.job.subtype_name);
                 const bool absence_allowed =
                     coverage != source_complete.end() && coverage->second;
@@ -1096,22 +1099,35 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
             }
         }
 
-        // Absence is liveness evidence, not a lifecycle state: the record
-        // stays Active, and an unverified instance is refused kernel admission
-        // and never removed. A presence observation restores the verdict; the
-        // call is outside hb_mtx_ (records_mtx_ is taken under it, never the
-        // other way) and before the seen/no-evidence short-circuits.
-        if (!setExecutionPresumedLive(record, absences == 0)) continue;
-        if (seen_this_pass) continue;
-
-        // The eager refresh this pass already read is the record's evidence;
-        // re-probing here would read the same facts twice. A record without a
-        // refresh this pass (created now, or one whose refresh lost to newer
-        // facts) has no verdict to apply.
+        // A refresh applies to this exact execution and read order, not to a
+        // newer observation that won after the unlocked filesystem read.
         const auto refreshed_it = pass.refreshed.find(record.job.JobID);
-        if (refreshed_it == pass.refreshed.end()) continue;
-        const RefreshedEvidence& evidence = refreshed_it->second;
-        if (evidence.first_seen_us != record.first_seen_us || evidence.manager != manager_of(record.job)) continue;
+        const RefreshedEvidence* refreshed = refreshed_it == pass.refreshed.end() ? nullptr : &refreshed_it->second;
+        if (refreshed && (refreshed->first_seen_us != record.first_seen_us ||
+                          refreshed->manager != manager_of(record.job) ||
+                          refreshed->read_order != record.job.execution.read_order)) refreshed = nullptr;
+
+        if (requires_empty_scope) {
+            // Manager absence is not retirement evidence. Keep a populated execution
+            // live and never turn absence counts or dead member PIDs alone
+            // into permission to retire it. Idle passes have no new verdict.
+            if (refreshed) {
+                const auto& verdict = refreshed->evidence;
+                const bool live = verdict.manager == LivenessState::Alive ||
+                    verdict.execution_scope_populated || verdict.any_pid_identity_live;
+                if (!setExecutionPresumedLive(record, live)) continue;
+                if (!seen_this_pass && verdict.manager == LivenessState::Dead && verdict.cgroup_empty_confirmed &&
+                    !live && !verdict.pid_identity_inconclusive) {
+                    removeIfConfirmed(record, "manager ended and " + (verdict.cgroup_empty_source.empty()
+                        ? "the execution scope is confirmed empty" : verdict.cgroup_empty_source));
+                }
+            }
+            continue;
+        }
+
+        // Legacy adapters keep their existing absence-based liveness rule.
+        if (!setExecutionPresumedLive(record, absences == 0) || seen_this_pass || !refreshed) continue;
+        const RefreshedEvidence& evidence = *refreshed;
 
         // Records without a complete execution manager (manual
         // registrations, unresolved observations) have no manager to probe.
@@ -1332,7 +1348,8 @@ void JobRegistry::refreshActiveRecords(PassRun& pass) {
             // the scheduler-specific part, the registry passes the probes.
             if (ISchedulerAdapter* const adapter = adapter_for(job); adapter != nullptr) {
                 evidence = adapter->refreshFacts(job, process_probe_, cgroup_probe_);
-                probeSurvivingPidIdentities(record.job, job, evidence);
+                if (!adapter->traits().requires_empty_execution_scope)
+                    probeSurvivingPidIdentities(record.job, job, evidence);
             } else {
                 update_job(job);
                 evidence = probeRecordEvidence(job);
@@ -1869,6 +1886,12 @@ bool JobRegistry::applyOneAutoSelection(uint64_t job_id,
 bool JobRegistry::deinit()
 {
     if (deinit_done_) return deinit_ok_;
+    std::shared_ptr<joblens::capture::CaptureSessions> sessions;
+    {
+        std::unique_lock lock(records_mtx_);
+        sessions = std::move(profile_sessions_);
+    }
+    joblens::capture::stopCaptures(sessions);
 
     // Shutdown order: discovery admission stopped first (the service calls
     // stopDiscovery() before draining the scheduler), then the
@@ -1995,12 +2018,14 @@ void JobRegistry::attributionJobAddPid(uint64_t job_id, pid_t pid) {
     {
         std::unique_lock lg(records_mtx_);
         const auto it = records_.find(job_id);
-        if (it == records_.end()) return;
+        if (it == records_.end() || it->second.job.execution.cgroup_scope) return;
         auto& pid_identities = it->second.job.execution.pid_identities;
         const bool known = std::any_of(
             pid_identities.begin(), pid_identities.end(),
             [pid](const ProcessIdentity& pid_identity) { return pid_identity.pid == pid; });
         if (!known) {
+            // This in-memory membership update bypasses RecordTxn::publish.
+            joblens::capture::revokeCapture(profile_sessions_, job_id);
             pid_identities.push_back(ProcessIdentity{pid, 0, std::string{}});
             std::sort(pid_identities.begin(), pid_identities.end(),
                       [](const ProcessIdentity& lhs, const ProcessIdentity& rhs) {
@@ -2019,7 +2044,7 @@ void JobRegistry::attributionJobRemovePid(uint64_t job_id, pid_t pid) {
     {
         std::unique_lock lg(records_mtx_);
         const auto it = records_.find(job_id);
-        if (it == records_.end()) return;
+        if (it == records_.end() || it->second.job.execution.cgroup_scope) return;
         auto& pid_identities = it->second.job.execution.pid_identities;
         const auto before = pid_identities.size();
         pid_identities.erase(std::remove_if(pid_identities.begin(), pid_identities.end(),
@@ -2028,6 +2053,8 @@ void JobRegistry::attributionJobRemovePid(uint64_t job_id, pid_t pid) {
                                             }),
                              pid_identities.end());
         if (pid_identities.size() != before) {
+            // Still under the publication fence; the worker owns final drain.
+            joblens::capture::revokeCapture(profile_sessions_, job_id);
             spdlog::trace("JobRegistry: kernel EXIT removed pid={} from job_id={} (now {} pids)",
                           pid, job_id, pid_identities.size());
             changed = true;
@@ -2038,10 +2065,8 @@ void JobRegistry::attributionJobRemovePid(uint64_t job_id, pid_t pid) {
 
 void JobRegistry::attributionEnumerateJobs(
     const std::function<void(const Job&)>& fn) {
-    // Active jobs only; snapshots are copies so the callback never sees a
-    // concurrent mutation.
-    for (const auto& record : ownFindActive(
-             [](const Job&) { return true; })) {
+    for (const auto& record : ownFindActive([](const Job&) { return true; })) {
+        if (record.job.execution.cgroup_scope && !record.presumed_live) continue;
         fn(record.job);
     }
 }
@@ -2061,16 +2086,12 @@ void JobRegistry::attributionExitHint(pid_t pid) {
     }
 }
 
-std::string JobRegistry::attributionCgroupPath(uint64_t job_id) {
-    // Adapter-owned: cgroupPathOf is the only place that knows where the
-    // cgroup lives in the typed facts. The adapter answers through the
-    // namespace cache, so a manual registration works on a node that
-    // configures no discovery type (the armed list is empty there).
+uint64_t JobRegistry::attributionCgroupId(uint64_t job_id) {
     const auto record = ownRecord(job_id);
-    if (!record) return {};
+    if (!record) return 0;
     if (const auto* const adapter = namespaceAdapterOf(record->job))
-        return adapter->cgroupPathOf(record->job);
-    return {};
+        return adapter->attributionCgroupId(record->job);
+    return 0;
 }
 
 bool JobRegistry::sync_job_to_kernel(const Job& job) {
@@ -2714,8 +2735,9 @@ bool JobRegistry::removeJobWithEvidence(uint64_t jobID, const JobRecord* expecte
             std::lock_guard<std::mutex> mutation_lock(mutation_mtx_);
             std::shared_lock rl(records_mtx_);
             const auto it = records_.find(jobID);
-            if (expected && (it == records_.end() || !sameRecordExecution(*expected, it->second)))
-                return false;
+            if (expected && (it == records_.end() || !sameRecordExecution(*expected, it->second) ||
+                (expected->job.execution.cgroup_scope &&
+                 expected->job.execution.read_order != it->second.job.execution.read_order))) return false;
             if (it == records_.end() || it->second.state == RecordState::Closing) {
                 // Already archived by a concurrent finalize, or already
                 // Closing: nothing durable left to mark.
@@ -2738,13 +2760,8 @@ bool JobRegistry::removeJobWithEvidence(uint64_t jobID, const JobRecord* expecte
                           "removal refused (the record stays active)", jobID);
             return false;
         }
-        // The heartbeat path (removeIfConfirmed) records the ended manager
-        // before removing; an explicit removal carries no such caller, so
-        // the mark is made here. It is idempotent (a map insert) and uses the
-        // record snapshot taken before the closing write, so the manager
-        // remembered is the one that actually ended. Without it, a late
-        // observation of the same execution would re-register the removed
-        // instance instead of being refused by isObsolete().
+        // A late observation must not re-register the execution. Mark it only
+        // after the Closing write has actually won, including heartbeat removals.
         rememberEnded(*record);
         spdlog::info("JobRegistry: JobID {} is Closing; the collection runtime drains it",
                      jobID);
@@ -3156,7 +3173,7 @@ void JobRegistry::applyRecovered(const std::vector<JobRecord>& adopted,
 // gets the same result.
 UpsertResult JobRegistry::mergeJobUpdate(const JobRecord& stored, const Job& job,
                                          int64_t observed_at, JobRecord& updated_out,
-                                         MergeKind kind) {
+                                         MergeKind kind, bool membership_reconciled) {
     UpsertResult result;
     result.job_id = stored.job.JobID;
     result.revision = stored.revision;
@@ -3164,6 +3181,10 @@ UpsertResult JobRegistry::mergeJobUpdate(const JobRecord& stored, const Job& job
     const ProcessIdentity manager = manager_of(job);
     const std::vector<ProcessIdentity>& processes = pid_identities_of(job);
     const bool pid_identities_authoritative = pid_identities_authoritative_of(job);
+    const auto* adapter = namespaceAdapterOf(stored.job);
+    const bool scoped = adapter && adapter->traits().requires_empty_execution_scope;
+    const auto& scope = job.execution.cgroup_scope;
+    const auto& stored_scope = stored.job.execution.cgroup_scope;
 
     if (stored.state == RecordState::Closing) {
         // A removing instance must never be resurrected into the active set by
@@ -3210,6 +3231,13 @@ UpsertResult JobRegistry::mergeJobUpdate(const JobRecord& stored, const Job& job
         return result;
     }
 
+    if (scoped && !manual && stored_scope && scope != stored_scope) {
+        result.disposition = UpsertDisposition::Conflict;
+        result.fail(RegistrationError::ManagerConflict,
+                    "the observation did not re-establish the bound execution scope");
+        return result;
+    }
+
     JobRecord updated = stored;
     // An observation records who owns the facts (a manual row that first meets
     // its source becomes Discovery) and re-verifies the execution. A periodic
@@ -3223,17 +3251,37 @@ UpsertResult JobRegistry::mergeJobUpdate(const JobRecord& stored, const Job& job
         std::none_of(pid_identities_of(stored.job).begin(), pid_identities_of(stored.job).end(),
                      [](const ProcessIdentity& pid) { return pid.complete(); });
     if (!older && (same_execution(stored.job.execution, job.execution) || binds_known_identity)) {
-        if (ISchedulerAdapter* const adapter = namespaceAdapterOf(updated.job))
-            facts_completed = adapter->mergeMissingFacts(updated.job, job);
+        if (adapter) facts_completed = adapter->mergeMissingFacts(updated.job, job);
     }
     if (!manual) {
         updated.last_seen_us = observed_at;
         ExecutionEvidence& evidence = updated.job.execution;
         if (manager.complete()) evidence.manager = manager;
         evidence.read_order = job.execution.read_order;
-        // Confirmed empty membership clears the set; missing evidence does not.
-        if (!processes.empty() || pid_identities_authoritative)
+        if (scoped) {
+            if (!stored_scope && scope && manager.complete()) evidence.cgroup_scope = scope;
+            // A partial exec event did not check the stored members. Leave the
+            // set alone until refresh reconciles it outside the mutation lock.
+            const bool replace = membership_reconciled || (scope && pid_identities_authoritative) ||
+                (evidence.pid_identities.empty() && !processes.empty());
+            if (replace) {
+                evidence.pid_identities = normalized_pid_identities(processes);
+            } else if (!scope && !stored_scope && same_execution(stored.job.execution, job.execution)) {
+                // Legacy, unscoped evidence can add a PID, but cannot remove or
+                // rebind a prior one. Scoped refresh uses stronger checks above.
+                std::unordered_set<pid_t> known;
+                for (const auto& prior : evidence.pid_identities) known.insert(prior.pid);
+                for (const auto& member : processes) {
+                    if (member.complete() && known.insert(member.pid).second)
+                        evidence.pid_identities.push_back(member);
+                }
+                evidence.pid_identities = normalized_pid_identities(std::move(evidence.pid_identities));
+            }
+            evidence.pid_identities_authoritative = replace && pid_identities_authoritative;
+        } else if (!processes.empty() || pid_identities_authoritative) {
+            // Confirmed empty membership clears the set; missing evidence does not.
             evidence.pid_identities = normalized_pid_identities(processes);
+        }
     } else if (!job.CollectorNames.empty()) {
         auto names = updated.selection.manual.value_or(std::vector<std::string>{});
         names.insert(names.end(), job.CollectorNames.begin(), job.CollectorNames.end());
@@ -3255,6 +3303,7 @@ UpsertResult JobRegistry::mergeJobUpdate(const JobRecord& stored, const Job& job
     const bool changed = recovered || provenance_changed || facts_completed ||
         !(stored.selection == updated.selection) ||
         manager_of(stored.job) != manager_of(updated.job) ||
+        stored_scope != updated.job.execution.cgroup_scope ||
         pid_identities_of(stored.job) != pid_identities_of(updated.job);
     if (!changed) {
         updated.revision = stored.revision;
@@ -3392,7 +3441,8 @@ void JobRegistry::validateRestoredExecutions(std::vector<JobRecord>& rows) {
     for (auto& record : rows) {
         if (record.state == RecordState::Closing) continue;   // the drain owns it
         ExecutionEvidence& execution = record.job.execution;
-        record.presumed_live = true;
+        record.presumed_live = !execution.cgroup_scope;
+        if (execution.cgroup_scope) continue;  // rechecked by the first Slurm refresh
 
         if (execution.manager.complete()) {
             const LivenessResult manager =
@@ -4044,6 +4094,10 @@ void JobRegistry::wake_runtime() {
 
 void JobRegistry::regRPCHandle() {
     registerJobRpc(*this);
+    // Install the owner under the same lock used by arming and retirement.
+    std::unique_lock lock(records_mtx_);
+    profile_sessions_ = joblens::capture::registerCaptureRpc(*this,
+        Config::instance().getBool("point_capture", "enabled", false));
     RPCServer::instance().register_method("JobRegistry/group_probe_stats",
         [](const nlohmann::json&) -> nlohmann::json {
             return {{"status", "ok"}, {"stats", GroupProbeStats::instance().to_json()}};

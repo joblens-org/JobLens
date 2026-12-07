@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import cast
 
 import pytest
+import utils
 from utils import (list_v2_jobs, sample_offset, wait_gate_attached,
                    wait_gate_job, wait_gate_samples, wait_phase, read_sample_increment)
 
@@ -310,15 +311,17 @@ def _assert_no_job_with_sub_attr(api: JobLensAPI, key: str, value: int, timeout:
         time.sleep(2.0)
 
 
-def _discovery_status(api: JobLensAPI, scheduler: str) -> dict[str, object]:
-    response = api.get("/joblens/v2/status")
+def _discovery_status(api: JobLensAPI, scheduler: str, *, after_restart=False) -> dict[str, object]:
+    response = utils.status_after_restart(api) if after_restart else api.get("/joblens/v2/status")
     assert response.status_code == 200, f"discovery status HTTP {response.status_code}: {response.text}"
     status = response.json()
     assert status["capture_all"] is False
     assert scheduler in status["auto_discovery_types"]
     # A failed optional event source still permits complete manager reconciliation.
     assert any(source["name"] == scheduler for source in status["sources"])
-    assert status["last_scan_complete"] is True
+    if status["last_scan_complete"] is False and status["last_scan_start_ms"] == 0:
+        raise utils.PhaseNotReady("waiting for the first discovery scan")
+    assert status["last_scan_complete"] is True, status
     return status
 
 
@@ -436,7 +439,6 @@ def _require_slurm_pair_partition(controller: RemoteClient) -> None:
 @pytest.mark.parametrize("scheduler", ["condor", "slurm"])
 def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controller, worker, joblens_api):
     """The live rejected identity must actually reach this loaded rule, not just be absent."""
-    import utils
     if scheduler == "slurm":
         _require_slurm_pair_partition(controller)
     # Fail on existing rules rather than modifying them: these profiles belong
@@ -448,7 +450,7 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         existing = _existing_gate_rules(worker)
         assert not existing, f"unexpected pre-existing rules: {existing}"
         _restart_joblens_for_rule_engine(worker)
-        wait_phase("rule discovery ready", lambda: _discovery_status(joblens_api, scheduler), 45)
+        wait_phase("rule discovery ready", lambda: _discovery_status(joblens_api, scheduler, after_restart=True), 45)
         # The entire creation/sample history starts before either scheduler job;
         # a short-lived erroneous record cannot disappear before our cursor.
         cursor = worker.sudo("journalctl -u joblens -n 0 --show-cursor --no-pager", hide=True).stdout
@@ -470,6 +472,7 @@ def test_rule_routes_only_selected_workloads(scheduler, gate_workloads, controll
         wait_phase("newly loaded rule", lambda: f"Stored rule '{name}'" in journal(), 45)
         # Both jobs stay live while the restarted discovery evaluates them.
         wait_phase("accepted workload evaluated", lambda: f"integration-{token}:{accepted.native_id}:true" in journal(), 90)
+        wait_phase("authorized status after rule restart", lambda: utils.status_after_restart(joblens_api), 45)
         job = wait_gate_job(joblens_api, accepted)
         job_id = int(job["JobID"])
         wait_gate_attached(joblens_api, job_id)

@@ -60,3 +60,8 @@ email_notifier:
   use_tls: true                    # Whether to enable TLS, overridden by EMAIL_USE_TLS env var
   sender_email: ""                 # Sender email, set by EMAIL_SENDER env var
   recipients: []                   # Recipient list (comma-separated), set by EMAIL_RECIPIENTS env var
+
+# Trusted-node pilot only; never enable with a public listener. Core configures
+# the available presets. Independent of v1 live streaming and persistent selections.
+point_capture:
+  enabled: false

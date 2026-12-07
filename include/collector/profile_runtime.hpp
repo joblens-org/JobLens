@@ -14,6 +14,7 @@
 #pragma once
 
 #include "core/collector_type.h"
+#include "core/output_record.h"
 
 #include <cstdint>
 #include <initializer_list>
@@ -60,6 +61,17 @@ public:
     void invalidate() noexcept;
     uint64_t issues() const noexcept;
     std::optional<Window> window();
+    // Bounded capture producers: prepare off the registry lock, then arm
+    // the already verified attachment under the execution fence.
+    void prepare(const Job&) const;
+    bool armTimed(uint64_t duration_ns) noexcept;
+    uint64_t beginEarliest() const noexcept;
+    uint64_t beginLatest() const noexcept;
+    uint64_t deadline() const noexcept;
+    std::optional<Window> finalWindow(uint64_t end_ns) noexcept;
+    bool tailRead() const noexcept;
+    bool quiet() const noexcept;
+    bool detachLinks() noexcept;
 
     // A bank must be sealed by window() before it is read. Data are copied
     // out and the sealed bank reset, never the currently active bank.
@@ -75,7 +87,6 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     void readBankBytes(unsigned bank, std::string_view map, size_t size, void* data);
-    void prepare(const Job&) const;
     void start() noexcept;
     void revoke() noexcept;
 };
@@ -113,6 +124,8 @@ uint64_t monotonicNs() noexcept;
 bool matchesBinding(const Job&, const BindingView&);
 nlohmann::json record(std::string_view schema, std::string_view kind, const BindingView&,
                       std::string_view collector, std::string_view backend, const Window&);
-void emit(OutputContext&, const nlohmann::json&);
+std::optional<ObservationWindow> observation(uint64_t begin_ns, uint64_t end_ns) noexcept;
+std::optional<ObservationWindow> observation(const Window&, uint64_t first = 0, uint64_t last = 0) noexcept;
+void emit(OutputContext&, const nlohmann::json&, std::optional<ObservationWindow> = std::nullopt);
 
 } // namespace profile

@@ -32,6 +32,13 @@ static __always_inline int hit(u32 slot)
     u32 bank = profile_claim();
     if (bank == PROFILE_NO_BANK)
         return 0;
+    // Charge the deadline after the claim, not on dequeue or on delivery.
+    // A claim still in flight at stop cannot add an event past the deadline.
+    struct profile_control *c = profile_control_get();
+    if (c && profile_load(&c->deadline_ns) && !profile_accepts_time(c, bpf_ktime_get_ns())) {
+        profile_release(bank);
+        return 0;
+    }
     struct profile_point_stats *stats = bpf_map_lookup_elem(&profile_stats, &bank);
     if (!stats || __sync_fetch_and_add(&stats->hits[slot], 1) == ~0ull)
         profile_issue(PROFILE_ISSUE_OVERFLOW);

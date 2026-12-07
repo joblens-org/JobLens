@@ -156,6 +156,8 @@ struct profile_io_stats {
     profile_io_u64 stack_unwind_failed;
     profile_io_u64 stack_no_build_ids;
     profile_io_u64 stack_partial;
+    profile_io_u64 first_begin_ns;  /* all matched calls, before sampling */
+    profile_io_u64 last_end_ns;
 
 };
 
@@ -241,6 +243,13 @@ static __always_inline void profile_io_count(struct profile_io_stats *stats, uns
     const unsigned bin = profile_io_size_bin(requested);
     if (bin < PROFILE_IO_BINS) ++count->requested_size[bin];
     ++count->results[profile_io_result(ret, requested)];
+}
+
+static __always_inline void profile_io_note_interval(struct profile_io_stats *stats,
+                                                      profile_io_u64 begin, profile_io_u64 end)
+{
+    if (!stats->first_begin_ns || begin < stats->first_begin_ns) stats->first_begin_ns = begin;
+    if (end > stats->last_end_ns) stats->last_end_ns = end;
 }
 
 static __always_inline unsigned profile_io_candidates(profile_io_u32 random, unsigned every,

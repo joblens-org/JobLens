@@ -154,6 +154,8 @@ static __always_inline int span_observe(struct pt_regs *ctx, enum profile_span_e
         goto out;
     }
     u64 now = bpf_ktime_get_ns();
+    if (!profile_accepts_time(profile_control_get(), now))
+        goto out;
     u64 sp = 0;
     if (mode == PROFILE_SPAN_FUNCTION_X86_64 && !span_function_sp(ctx, &sp)) {
         __sync_fetch_and_or(faults, PROFILE_SPAN_FAULT_UNSUPPORTED_ABI);

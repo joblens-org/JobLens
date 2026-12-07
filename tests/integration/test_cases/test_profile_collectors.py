@@ -12,6 +12,11 @@ from contextlib import ExitStack
 
 import pytest
 import utils
+from profile_http_stream import start_profile_streams
+from profile_lifecycle import (
+    assert_no_profile_readers, assert_pilot_rejects_preset, select_profile,
+    verified_execution, wait_for_retired_execution,
+)
 
 
 POINT = "profile_syscalls"
@@ -35,8 +40,14 @@ def _root(worker, script, **kwargs):
 
 
 def _json_file(worker, path):
-    result = _root(worker, f"cat {shlex.quote(path)}", warn=True)
-    return json.loads(result.stdout) if result.ok else None
+    path = shlex.quote(path)
+    result = _root(worker, f"test -e {path} || test -L {path} || exit 44; cat {path}", warn=True)
+    if result.exited == 44:
+        return None
+    assert result.ok, f"could not read {path}: {result.stderr}"
+    data = json.loads(result.stdout)
+    assert isinstance(data, dict), f"invalid fixture receipt in {path}"
+    return data
 
 
 def _identity(ready):
@@ -58,7 +69,9 @@ class Workload:
 
     def read_ready(self):
         data = _json_file(self.worker, self.directory + "/ready.json")
-        assert data and data["role"] == self.role
+        if data is None:
+            raise utils.PhaseNotReady(f"{self.role} has not published ready.json")
+        assert data["role"] == self.role, data
         assert _alive(self.worker, _identity(data)), f"fixture not alive: {data}"
         self.ready = data
         return data
@@ -74,7 +87,9 @@ class Workload:
 
     def _ack(self, name):
         data = _json_file(self.worker, f"{self.directory}/ack.{self.seq}.json")
-        assert data and data["seq"] == self.seq and data["operation"] == name
+        if data is None:
+            raise utils.PhaseNotReady(f"{self.role} has not acknowledged {self.seq} {name}")
+        assert data["seq"] == self.seq and data["operation"] == name, data
         assert data["role"] == self.role and _identity(data) == _identity(self.ready)
         assert int(data["end_ns"]) >= int(data["begin_ns"]) > int(self.ready["ready_ns"])
         return data
@@ -87,7 +102,7 @@ class Workload:
         _root(self.worker, f"touch {self.directory}/release.{self.seq}")
 
 
-def _submit(controller, base, binary, workload, scheduler, cleanup):
+def _submit(controller, base, binary, workload, scheduler, cleanup, *, slurm_oversubscribe=False):
     # The common gate helper only accepts its two Python workloads. Reuse its
     # scheduler ownership/deadline conventions rather than swapping those files.
     if scheduler == "condor":
@@ -104,9 +119,10 @@ def _submit(controller, base, binary, workload, scheduler, cleanup):
         owned = utils.OWNED_CONDOR_JOBS
     else:
         path = base + ".sbatch"
-        description = ("#!/bin/bash\nset -e\nsrun --ntasks=1 /bin/true\n"
-                       f"exec srun --ntasks=1 {binary} {workload.directory} target 600\n")
-        submit = f"sbatch --parsable --output={base}.out {path}"
+        step_option = "--oversubscribe " if slurm_oversubscribe else ""
+        description = (f"#!/bin/bash\nset -e\nsrun {step_option}--ntasks=1 /bin/true\n"
+                       f"exec srun {step_option}--ntasks=1 {binary} {workload.directory} target 600\n")
+        submit = f"sbatch {step_option}--parsable --output={base}.out {path}"
         suffixes = (".sbatch", ".out")
         owned = utils.OWNED_SLURM_JOBS
 
@@ -238,9 +254,9 @@ finally:
 class ProfileLog:
     """Consume complete lines after a byte cursor; NewIO shares the text file."""
 
-    def __init__(self, worker):
+    def __init__(self, worker, *, offset=None):
         self.worker = worker
-        self.offset = utils.sample_offset(worker)
+        self.offset = utils.sample_offset(worker) if offset is None else offset
         self.records = []
 
     def read(self):
@@ -294,12 +310,14 @@ def _point_hits(rows, collector, target):
 def _check_io(rows, truth):
     samples = [row for row in rows if row["collector"] == FILE_IO and row["kind"] == "sample"]
     calls = truth["calls"]
-    assert len(samples) == len(calls), f"expected {len(calls)} exact samples, got {len(samples)}"
-    assert len({row["call_id"] for row in samples}) == len(calls)
+    assert len(samples) <= len(calls), f"expected {len(calls)} exact samples, got {len(samples)}"
+    assert len({row["call_id"] for row in samples}) == len(samples)
     accounted = set()
     for call in calls:
         matches = [row for row in samples if int(call["begin_ns"]) <= int(row["begin_ns"])
                    <= int(row["end_ns"]) <= int(call["end_ns"])]
+        if not matches:
+            continue  # A ring sample may arrive after its summary.
         assert len(matches) == 1, f"sample not uniquely timed inside fixture call: {call}, {matches}"
         row = matches[0]
         accounted.add(row["call_id"])
@@ -342,6 +360,8 @@ def _check_io(rows, truth):
             published.add(key)
         elif key not in published:
             before_seal = True
+    if len(samples) < len(calls):
+        raise utils.PhaseNotReady(f"expected {len(calls)} exact samples, got {len(samples)}")
     assert before_seal, "all I/O samples arrived after their summary; ring-only delivery unproven"
 
 
@@ -380,6 +400,7 @@ def _phase_rows(log, job_id, neighbour, starts, boundary, capture_ids):
     rows = _observed(log, job_id, neighbour)
     selected = [row for row in rows if row["collector"] in starts and
                 int(row["observed_end_ns"]) > starts[row["collector"]]]
+    pending = {}
     for name, start in starts.items():
         windows = sorted(_summary(selected, name), key=lambda row: int(row["observed_begin_ns"]))
         edge = start
@@ -388,8 +409,57 @@ def _phase_rows(log, job_id, neighbour, starts, boundary, capture_ids):
             begin = int(row["observed_begin_ns"])
             assert begin == edge, f"{name} observation gap/overlap: {edge} -> {begin}"
             edge = int(row["observed_end_ns"])
-        assert edge >= boundary, f"{name} has no complete window through truth end {boundary}; frontier={edge}"
+        if edge < boundary:
+            pending[name] = edge
+    if pending:
+        raise utils.PhaseNotReady(f"waiting for complete windows through {boundary}; frontiers={pending}")
     return selected
+
+
+def _verify_profile_streams(streams, expected_rows, truth_by_collector, span_tail):
+    # The FileWriter rows have already been reconciled with the workload's
+    # exact counts, members, timings and calls. Require those same documents
+    # (including empty windows and both I/O kinds) over the independent HTTP path.
+    def key(row):
+        return json.dumps(row, sort_keys=True)
+
+    expected = {key(row): (row["collector"], row["kind"], row["window_seq"]) for row in expected_rows}
+
+    def delivered():
+        seen = Counter()
+        for frame in streams.read():
+            row = frame["data"]
+            name = row["collector"]
+            assert row["schema"] == SCHEMAS[name] and row["kind"] in {"sample", "summary", "status"}, row
+            begin, end = int(frame["observed_begin_ns"]), int(frame["observed_end_ns"])
+            positive = False
+            if row["kind"] == "sample":
+                assert (begin, end) == (int(row["begin_ns"]), int(row["end_ns"])), frame
+                positive = True
+            elif row["kind"] == "summary":
+                if name == SPAN and int(row["completed"]):
+                    # The completed span started before its summary's timer
+                    # window, so using only the seal window is not sufficient.
+                    assert begin <= int(span_tail["begin_ns"]) < int(span_tail["end_ns"]) <= end, frame
+                    positive = True
+                elif (any(int(group["hits"]) for group in row.get("groups", []))
+                      or any(int(op["matched"]) for op in row.get("ops", []))):
+                    truth = truth_by_collector[name]
+                    assert begin <= int(truth["end_ns"]) and int(truth["begin_ns"]) <= end, frame
+                    positive = True
+            body = key(row)
+            assert not positive or body in expected, f"unexpected positive HTTP profile: {row}"
+            seen[body] += 1
+        missing = [label for row, label in expected.items() if not seen[row]]
+        assert all(seen[row] <= 1 for row in expected), "duplicate workload document in HTTP stream"
+        if missing:
+            raise utils.PhaseNotReady(f"missing workload documents in HTTP stream: {missing}")
+        return True
+
+    utils.wait_phase("all truth-checked profile documents on HTTP v1", delivered, 15)
+    streams.close()
+    delivered()  # Include anything read while the connections were closing.
+    print(f"HTTP v1 profile documents verified for {sorted(streams.meta)}; streams reclaimed", flush=True)
 
 
 def _core_resources(worker, *, verify_candidate=False):
@@ -431,8 +501,9 @@ print(json.dumps([start, sorted(resources)]))
 
 def _applied(api, resource, collectors):
     status = utils._checked_json(api.get(resource), "profile collection status")
-    assert set(status["desired_collectors"]) == set(status["applied_collectors"]) == set(collectors), status
-    assert not status.get("draining") and not status.get("errors"), status
+    assert set(status["desired_collectors"]) == set(collectors) and not status.get("errors"), status
+    if set(status["applied_collectors"]) != set(collectors) or status.get("draining"):
+        raise utils.PhaseNotReady(f"selection has not finished applying: {status}")
     return status
 
 
@@ -497,7 +568,9 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
         def check_membership():
             detail = utils._checked_json(joblens_api.get(f"/joblens/v2/jobs/{job_id}"), "profile job detail")
             identities = {(int(row["pid"]), int(row["start_ticks"])) for row in detail["pid_identities"]}
-            assert member in identities and foreign not in identities, detail
+            assert foreign not in identities, detail
+            if member not in identities:
+                raise utils.PhaseNotReady(f"target member not yet registered: {detail}")
             return True
 
         utils.wait_phase("target membership actually registered, neighbour excluded", check_membership, 45)
@@ -507,22 +580,35 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
                            for row in tracked.get("pid_identities", [])), tracked
         baseline = utils.wait_phase("unchanged NewIO-only auto selection", lambda: _applied(
             joblens_api, resource, (NEW_IO,)), 45)
+        assert baseline["mode"] == "auto", baseline
         baseline_core, before_resources = _core_resources(worker)
         assert baseline_core == core
         assert not log.read(), "profile records emitted before explicitly selecting profile instances"
+        streams = start_profile_streams(worker, [(str(job_id), name) for name in COLLECTORS], cleanup.callback)
+        if streams:
+            # The live scheduler can publish fresh execution evidence during
+            # the handshake, advancing the shared job revision independently
+            # of selection. Assert the full selection still matches, then
+            # explicitly select against the latest revision. The native RPC
+            # test checks exact revision equality with a static registry.
+            unchanged = _applied(joblens_api, resource, (NEW_IO,))
+            assert unchanged["mode"] == baseline["mode"], unchanged
+            if unchanged["revision"] != baseline["revision"]:
+                print(f"scheduler evidence advanced job {job_id} revision before selection: "
+                      f"{baseline['revision']} → {unchanged['revision']}; selection is unchanged", flush=True)
+            baseline = unchanged
         _select(joblens_api, resource, job_id, (NEW_IO, *COLLECTORS), baseline["revision"])
         selected_ns = _worker_now_ns(worker)
 
         def live_zero():
             rows = _observed(log, job_id, foreign)
-            for name in COLLECTORS:
-                assert any(int(row["observed_begin_ns"]) >= selected_ns for row in _summary(rows, name)), (
-                    f"{name} never produced a valid window after selection; last records={log.records[-8:]}"
-                )
             assert _point_hits(rows, POINT, member) == _point_hits(rows, FUNCTION, member) == 0
             assert all(int(row["completed"]) == 0 and row["min_ns"] is None and row["max_ns"] is None
                        for row in _summary(rows, SPAN)), "not an empty span window"
             assert all(int(op["matched"]) == 0 for row in _summary(rows, FILE_IO) for op in row["ops"])
+            for name in COLLECTORS:
+                if not any(int(row["observed_begin_ns"]) >= selected_ns for row in _summary(rows, name)):
+                    raise utils.PhaseNotReady(f"{name} has no window after selection; last records={log.records[-8:]}")
             return rows
 
         rows = utils.wait_phase("live zero-valued profile windows, not merely applied selection", live_zero, 45)
@@ -607,6 +693,9 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
             return observed
 
         io_rows = utils.wait_phase("production ring samples and summary denominators", exact_io, 30)
+        if streams:
+            _verify_profile_streams(streams, point_rows + function_rows + span_observed + io_rows,
+                                    {POINT: point_truth[0], FUNCTION: function_truth[0], FILE_IO: io_truth[0]}, tail)
         print(json.dumps({"profile_native": job.identity, "job_id": job_id, "target": target.ready,
                           "neighbour": neighbour_ready, "truth": [point_truth, function_truth, span_truth, io_truth],
                           "observations": point_rows + function_rows + span_observed + io_rows}, sort_keys=True), flush=True)
@@ -617,7 +706,8 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
         def detached():
             post_core, resources = _core_resources(worker)
             assert post_core == core, "Core restarted; process exit is not collector detach evidence"
-            assert not (resources - before_resources), f"additional BPF/perf FDs after detach: {resources - before_resources}"
+            if resources - before_resources:
+                raise utils.PhaseNotReady(f"additional BPF/perf FDs after detach: {resources - before_resources}")
             return True
 
         utils.wait_phase("profile BPF links/maps/perf FDs released on live Core", detached, 30)
@@ -650,3 +740,174 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
         utils.wait_writer_idle(worker)
         assert not post.read(), "profile output returned after job exit"
         print(f"profile cleanup verified job={job_id} resources_released={sorted(added)}", flush=True)
+
+
+def _run_lifecycle_span(worker, target, neighbour, through):
+    target.command('span')
+    neighbour.command('span')
+    inside = []
+    for process in (target, neighbour):
+        marker = utils.wait_phase(f'{process.role} entered the span', lambda: _json_file(
+            worker, f'{process.directory}/active.{process.seq}.json'), 15)
+        assert marker['pid'] == process.ready['pid'], marker
+        inside.append(int(marker['inside_ns']))
+    blocked = through(max(inside) + 5_000_000)
+    assert not any(int(row['completed']) for row in _summary(blocked, SPAN)), blocked
+    for process in (target, neighbour):
+        process.release_span()
+    truth = target.ack('span'), neighbour.ack('span')
+    target_truth = truth[0]
+    rows = through(max(int(ack['end_ns']) for ack in truth))
+    summaries = _summary(rows, SPAN)
+    assert [sum(int(row[k]) for row in summaries) for k in ('begins', 'ends', 'completed')] == [1, 1, 1]
+    [summary] = [row for row in summaries if int(row['completed'])]
+    [tail] = [row for row in rows if row['kind'] == 'sample']
+    assert (tail['capture_id'], tail['window_seq']) == (summary['capture_id'], summary['window_seq'])
+    assert _member(tail['member']) == (target_truth['pid'], target_truth['start_ticks'])
+    begin, end = int(tail['begin_ns']), int(tail['end_ns'])
+    assert int(target_truth['span_begin_ns']) <= begin <= inside[0] < _window_ends(blocked, SPAN)[SPAN] <= end
+    assert end <= int(target_truth['span_end_ns'])
+    assert end - begin == int(tail['elapsed_ns']) == int(summary['sum_ns'])
+    assert summary['hist'] == {'unit': 'ns', 'bins': [[(end - begin).bit_length(), '1']]}
+    return rows
+
+
+@pytest.mark.parametrize('scheduler,collector', [(s, c) for s in ('condor', 'slurm') for c in (SPAN, FILE_IO)],
+                         ids=['condor-spanwall', 'condor-fileio', 'slurm-spanwall', 'slurm-fileio'])
+def test_windowed_profiler_lifecycle_without_stream(scheduler, collector, controller, worker, joblens_api,
+                                                    integration_root, tmp_path):
+    api = joblens_api
+    fixture = tmp_path / WORKLOAD
+    _build_fixture(integration_root / 'test_jobs' / (WORKLOAD + '.c'), fixture)
+    core, _ = _core_resources(worker, verify_candidate=True)
+    run_id = assert_no_profile_readers(worker)
+    token = uuid.uuid4().hex
+    root = f'/var/lib/joblens-gate/profile-{token}'
+    uploaded = f'/tmp/joblens-profile-{token}.elf'
+    binary = f'{root}/{WORKLOAD}'
+    target = Workload(worker, root + '/target', 'target')
+    neighbour = Workload(worker, root + '/neighbour', 'neighbour')
+    with ExitStack() as cleanup:
+        cleanup.callback(_root, worker, f'rm -rf -- {root}; rm -f -- {uploaded}; test ! -e {root} && test ! -e {uploaded}')
+        worker.put(str(fixture), uploaded)
+        _root(worker, f'mkdir -p -m 0755 /var/lib/joblens-gate && install -d -m 0755 {root} && '
+                      f'install -d -m 1777 {target.directory} {neighbour.directory} && install -m 0755 {uploaded} {binary}')
+        native = _submit(controller, f'/tmp/joblens-profile-{token}', binary, target, scheduler, cleanup)
+        job = utils.wait_phase('scheduler job and profiler member', lambda: _pair(
+            controller, worker, scheduler, native, target), 90)
+        neighbour_ready = _start_neighbour(worker, binary, neighbour, target.ready, cleanup)
+        foreign = _member({'tgid': neighbour_ready['pid'], 'start_ticks': neighbour_ready['start_ticks']})
+        job_id = int(utils.wait_gate_job(api, job)['JobID'])
+        resource = f'/joblens/v2/jobs/{job_id}/collection'
+        execution = verified_execution(api, job_id)
+        initial = utils.wait_phase('no profiler selected by default', lambda: _applied(api, resource, (NEW_IO,)), 35)
+        assert initial['mode'] == 'auto'
+        assert_pilot_rejects_preset(api, job_id, execution, collector)
+        assert _applied(api, resource, (NEW_IO,))['mode'] == 'auto'
+        _, baseline_fds = _core_resources(worker)
+
+        def both_io():
+            target.command('io')
+            neighbour.command('io')
+            receipts = target.ack('io'), neighbour.ack('io')
+            assert all(row['append_contents'] == 'ABCZ' and len(row['calls']) == 7 for row in receipts)
+            return receipts
+
+        def capture_round(repeats):
+            utils.wait_writer_idle(worker)
+            offset = utils.sample_offset(worker)
+            log = ProfileLog(worker, offset=offset)
+            attached = select_profile(api, job_id, (NEW_IO, collector))
+            assert collector in attached['applied_collectors']
+
+            def arm():
+                rows = _observed(log, job_id, foreign)
+                summaries = _summary(rows, collector)
+                if not summaries:
+                    return None
+                assert all(row['collector'] == collector and row['kind'] == 'summary' for row in rows), rows
+                assert not any(int(r['completed']) if collector == SPAN else any(int(o['matched']) for o in r['ops'])
+                               for r in summaries), summaries
+                return summaries[-1]
+
+            armed = utils.wait_phase(f'{collector}: actual zero window before work', arm, 30)
+            gen = armed['capture_id']
+            assert _core_resources(worker)[1] - baseline_fds, 'no live private BPF resources'
+            retained = []
+            for _ in range(repeats):
+                edge = _window_ends(_observed(log, job_id, foreign), collector)
+
+                def through(boundary):
+                    return utils.wait_phase(f'{collector}: sealed windows through workload receipt', lambda: _phase_rows(
+                        log, job_id, foreign, edge, boundary, {collector: gen}), 30)
+
+                if collector == SPAN:
+                    expected = _run_lifecycle_span(worker, target, neighbour, through)
+                else:
+                    expected_truth, foreign_truth = both_io()
+
+                    def io_complete():
+                        rows = _phase_rows(log, job_id, foreign, edge,
+                                           max(int(row['end_ns']) for row in (expected_truth, foreign_truth)),
+                                           {collector: gen})
+                        _check_io(rows, expected_truth)
+                        return rows
+
+                    expected = utils.wait_phase('exact FileIOSample calls and summary denominator', io_complete, 30)
+                retained.extend(row for row in expected if row['kind'] == 'sample')
+            assert_no_profile_readers(worker, run_id)
+            return offset, gen, retained
+
+        first_offset, first_gen, before = capture_round(1)
+        select_profile(api, job_id, (NEW_IO,))
+
+        def private_fds_released():
+            actual_core, handles = _core_resources(worker)
+            assert actual_core == core
+            return not handles - baseline_fds
+
+        utils.wait_phase(f'{collector}: private BPF/perf resources released', private_fds_released, 25)
+        utils.wait_writer_idle(worker)
+        no_profile = ProfileLog(worker)
+        if collector == SPAN:
+            target.command('span')
+            utils.wait_phase('enter real unselected span', lambda: _json_file(
+                worker, f'{target.directory}/active.{target.seq}.json'), 15)
+            target.release_span()
+        stopped_work = target.ack('span') if collector == SPAN else target.run('io')
+        quiet_until = int(stopped_work['end_ns']) + (IO_SUMMARY_MS + 1000 if collector == FILE_IO else 2000) * 1_000_000
+        utils.wait_phase('cover one full report period after unselected work',
+                         lambda: _worker_now_ns(worker) >= quiet_until, 15)
+        utils.wait_writer_idle(worker)
+        assert not no_profile.read(), no_profile.records
+        assert _alive(worker, job.worker) and verified_execution(api, job_id) == execution
+
+        second_offset, second_gen, after = capture_round(2)
+        assert second_offset > first_offset and second_gen != first_gen
+        assert verified_execution(api, job_id) == execution
+        # End the real job while selected, not via a second explicit detach.
+        target.run('finish')
+        neighbour.run('finish')
+        utils.wait_phase('same-UID neighbour exited', lambda: not _alive(worker, _identity(neighbour_ready)), 15)
+        utils.wait_phase('successful scheduler exit with profiler active', lambda: utils.verify_natural_completion(
+            controller, worker, job), 60)
+        wait_for_retired_execution(api, job_id)
+        utils.wait_writer_idle(worker)
+        utils.wait_phase(f'{collector}: private BPF resources released on job exit', private_fds_released, 25)
+        assert_no_profile_readers(worker, run_id)
+
+        # A new reader (no previous ProfileLog state) opens the durable file
+        # after losing the active execution; both generations must still agree
+        # with their separately measured workload receipts, with no extra data.
+        persisted = _observed(ProfileLog(worker, offset=first_offset), job_id, foreign)
+        assert {row['capture_id'] for row in persisted} == {first_gen, second_gen}
+        assert [row for row in persisted if row['kind'] == 'sample'] == before + after
+        key = 'completed' if collector == SPAN else 'matched'
+        totals = [sum(int(row[key]) if collector == SPAN else sum(int(op[key]) for op in row['ops'])
+                      for row in _summary(persisted, collector) if row['capture_id'] == gen)
+                  for gen in (first_gen, second_gen)]
+        wanted = [1, 2] if collector == SPAN else [7, 14]
+        assert totals == wanted, (totals, wanted)
+        print(json.dumps({'check': 'profiler_lifecycle_filewriter', 'scheduler': scheduler, 'native': native,
+                          'collector': collector, 'job_id': job_id, 'generation_totals': totals,
+                          'reopened_after_exit': True, 'no_stream': True, 'private_fds_released': True}), flush=True)

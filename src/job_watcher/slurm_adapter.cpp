@@ -62,6 +62,7 @@ AdapterTraits SlurmSchedulerAdapter::traits() const
     AdapterTraits traits;
     traits.cgroup_scoped_membership = true;
     traits.kernel_attribution = true;
+    traits.requires_empty_execution_scope = true;
     return traits;
 }
 
@@ -177,11 +178,22 @@ void SlurmSchedulerAdapter::deriveExecutionFacts(Job& job) const
 {
     const Job observed = readMemberFacts(job, nullptr);
     mergeMissingFacts(job, observed);
+    if (!job.execution.manager.complete() && observed.execution.cgroup_scope) {
+        const auto env = impl_->watcher.discovery_environment();
+        auto membership = SlurmJob::read_step(env, *observed.execution.cgroup_scope, observed.execution.manager,
+                                             false, observed.execution.pid_identities);
+        if (membership.scope) {
+            job.execution.manager = observed.execution.manager;
+            job.execution.cgroup_scope = membership.scope;
+            job.execution.pid_identities = std::move(membership.members);
+            job.execution.pid_identities_authoritative = membership.coverage == SlurmJob::StepMembership::Coverage::Complete;
+        }
+    }
     for (auto& pending : job.execution.pid_identities) {
         const auto& verified = pid_identities_of(observed);
         const auto bound = std::find_if(verified.begin(), verified.end(),
             [&pending](const ProcessIdentity& pid) { return pid.pid == pending.pid; });
-        if (bound != verified.end()) pending = *bound;
+        if (!job.execution.cgroup_scope && bound != verified.end()) pending = *bound;
     }
     adoptNamespaceAliases(job, impl_->watcher.discovery_environment().clusterName, {});
     renderNamespace(job);
@@ -232,21 +244,28 @@ Job SlurmSchedulerAdapter::readMemberFacts(const Job& job, const Job* recorded) 
             facts.acct_group = values["SLURM_JOB_ACCOUNT"];
         facts.unix_gid = SlurmJob::parseGroupGid(values["SLURM_JOB_GID"]);
 
-        const auto path = read_proc_cgroup_path(env.proc_root, member.pid, env.cgroup_root);
-        const auto scope = SlurmJob::parse_cgroup_job_step(path);
+        const auto group = SlurmJob::process_cgroup(env, member.pid);
+        const auto* scope = group && group->step ? &*group->step : nullptr;
         const auto step = SlurmJob::parse_step_id(values["SLURM_STEP_ID"], error);
         const bool matching_scope = scope && scope->job_id == facts.job_id &&
             scope->step == facts.step_id && (!step || *step == facts.step_id);
         std::optional<ProcessIdentity> manager;
-        if (matching_scope || (!scope && step && *step == facts.step_id)) {
+        std::optional<ExecutionCgroup> binding;
+        if (matching_scope || (group && !scope && step && *step == facts.step_id)) {
             manager = managerOfPid(member.pid);
-            if (matching_scope) facts.cgroup_path = path;
+            if (manager && matching_scope) {
+                binding = SlurmJob::bind_step(env, *scope, *manager, {identity, group->path});
+                if (!binding) manager.reset();
+                else facts.cgroup_path = group->path;
+            }
             if (manager) facts.stepd_pid = manager->pid;
         }
         if (read_process_identity(env.proc_root, boot, member.pid) != identity) continue;
         if (recorded) {
             const auto& old_members = pid_identities_of(*recorded);
             const auto& old_manager = manager_of(*recorded);
+            if (binding && recorded->execution.cgroup_scope && binding != recorded->execution.cgroup_scope)
+                continue;
             // Verify each contributing member. An overlapping PID elsewhere
             // in the request cannot vouch for this member's metadata.
             if (manager && old_manager.complete()) {
@@ -258,15 +277,18 @@ Job SlurmSchedulerAdapter::readMemberFacts(const Job& job, const Job* recorded) 
         if (facts.clusterName.empty()) facts.clusterName = env.clusterName;
         Job candidate;
         candidate.sub_attr = std::move(facts);
+        candidate.execution.cgroup_scope = binding;
         if (!namespace_facts_compatible(namespaceFacts(job), namespaceFacts(candidate))) continue;
         if (!namespace_facts_compatible(namespaceFacts(observed), namespaceFacts(candidate)) ||
-            (manager && manager_of(observed).complete() && *manager != manager_of(observed))) {
+            (manager && manager_of(observed).complete() && *manager != manager_of(observed)) ||
+            (binding && observed.execution.cgroup_scope && binding != observed.execution.cgroup_scope)) {
             // Do not combine candidate facts across clusters or executions.
             return {};
         }
         mergeMissingFacts(observed, candidate);
         observed.execution.pid_identities.push_back(identity);
         if (manager) observed.execution.manager = *manager;
+        if (binding) observed.execution.cgroup_scope = binding;
     }
 
     auto& result = std::get<SlurmJobAttr>(observed.sub_attr);
@@ -316,8 +338,9 @@ bool SlurmSchedulerAdapter::mergeMissingFacts(Job& target, const Job& observed) 
     changed |= fill_missing_text(to->job_name, from->job_name);
     changed |= fill_missing_text(to->partition, from->partition);
     if (to->cgroup_path.empty()) {
-        const auto scope = SlurmJob::parse_cgroup_job_step(from->cgroup_path);
-        if (scope && scope->job_id == to->job_id && scope->step == to->step_id)
+        // Only a live step binding can introduce a cgroup fact. No I/O here:
+        // the registry calls this merge while holding its mutation lock.
+        if (observed.execution.cgroup_scope)
             changed |= fill_missing_text(to->cgroup_path, from->cgroup_path);
     }
     if (to->stepd_pid <= 0 && from->stepd_pid > 0) {
@@ -343,20 +366,16 @@ std::optional<ProcessIdentity> SlurmSchedulerAdapter::managerOfPid(pid_t job_pid
 {
     if (job_pid <= 0) return std::nullopt;
     const DiscoveryEnvironment env = impl_->watcher.discovery_environment();
+    const auto boot = read_boot_id(env.proc_root);
+    const auto child = read_process_identity(env.proc_root, boot, job_pid);
     const auto parent = read_proc_ppid(env.proc_root, job_pid);
-    if (!parent || *parent <= 0) return std::nullopt;
-
-    // The per-job manager is the step daemon, not slurmd (one per node, shared
-    // by every job): the parent must be a slurmstepd, which also keeps a
-    // recycled pid from fabricating an execution.
-    std::string cmdline;
-    std::string error;
-    if (!read_proc_cmdline(env.proc_root, *parent, cmdline, error)) return std::nullopt;
-    if (cmdline.find("slurmstepd") == std::string::npos) return std::nullopt;
-
-    const ProcessIdentity manager =
-        read_process_identity(env.proc_root, read_boot_id(env.proc_root), *parent);
-    if (!manager.complete()) return std::nullopt;  // a partial identity is no manager
+    if (!child.complete() || !parent || *parent <= 0) return std::nullopt;
+    const auto manager = read_process_identity(env.proc_root, boot, *parent);
+    std::string cmdline, error;
+    if (!manager.complete() || !read_proc_cmdline(env.proc_root, *parent, cmdline, error) ||
+        cmdline.find("slurmstepd") == std::string::npos || read_proc_ppid(env.proc_root, job_pid) != *parent ||
+        read_process_identity(env.proc_root, boot, job_pid) != child ||
+        read_process_identity(env.proc_root, boot, *parent) != manager) return std::nullopt;
     return manager;
 }
 
@@ -364,101 +383,126 @@ RefreshResult SlurmSchedulerAdapter::refreshFacts(
     Job& job, const ProcessLivenessProbe& process_probe,
     const CgroupMembershipProbe& cgroup_probe) const
 {
+    // The bound step root is the membership scope, never its leaf or parent.
+    // The job-level cgroup only corroborates retirement if the step was removed.
+    (void)cgroup_probe;
     const DiscoveryEnvironment env = impl_->watcher.discovery_environment();
+    const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr);
     ExecutionEvidence& execution = job.execution;
-    // Assigned before the first read so the store can reject an older pass
-    // overwriting newer facts.
+    const auto previous = execution.pid_identities;
+    const auto prior_manager = execution.manager;
+    const bool already_bound = execution.cgroup_scope.has_value();
+    const auto retry_binding = [&]() -> RefreshResult {
+        // A tentative legacy binding that did not survive the final read must
+        // not become the record's durable scope or manager.
+        if (!already_bound) {
+            execution.cgroup_scope.reset();
+            execution.manager = prior_manager;
+        }
+        return {};
+    };
     execution.read_order = next_discovery_read_order();
+    execution.pid_identities_authoritative = false;
 
-    const ProcessIdentity recorded_manager = execution.manager;
-    const pid_t member_hint = firstPid(job);
-    if (!execution.manager.complete() && member_hint > 0) {
-        if (const auto manager = managerOfPid(member_hint)) execution.manager = *manager;
-    }
-
-    // Targeted refresh through the watcher. It seeds the member map with the
-    // one hinted pid and merges the step cgroup, so this stays O(job): the
-    // scan's whole-process-table parent map is never rebuilt per record.
-    if (execution.manager.complete() && member_hint > 0) {
-        if (auto observed =
-                impl_->watcher.observeForHint(member_hint, execution.manager.pid,
-                    job.group_probe_attempts < ClassAdValue::kMaxGroupProbeAttempts)) {
-            // Only the record's own execution may replace its evidence. The
-            // hint can live in a different step of the same native job (a
-            // manual record's first pid is often the batch-step srun client),
-            // and adopting that step's narrower scope would drop this step's
-            // members. A different identity leaves the recorded set intact.
-            const bool verified = recorded_manager.complete()
-                ? recorded_manager == observed->execution.manager
-                : shares_bound_member(execution, observed->execution);
-            const bool bootstrap = !verified && !recorded_manager.complete() &&
-                std::none_of(execution.pid_identities.begin(), execution.pid_identities.end(),
-                             [](const ProcessIdentity& pid) { return pid.complete(); }) &&
-                keyOf(job).has_value();
-            if (matchesObservation(job, *observed) &&
-                execution.manager == observed->execution.manager &&
-                (verified || bootstrap)) {
-                if (!observed->group_probed && observed->group_probe_attempts != 0 && !job.group_probed)
-                    observed->group_probe_attempts += job.group_probe_attempts;
-                if (verified) mergeMissingFacts(job, *observed);
-                execution.manager = observed->execution.manager;
-                execution.pid_identities = observed->execution.pid_identities;
-                execution.pid_identities_authoritative =
-                    observed->execution.pid_identities_authoritative;
-                execution.read_order = observed->execution.read_order;
-                if (job.group_probed) SlurmJob::probe_groups(job);   // NSS only
-                return probeExecutionEvidence(job, process_probe, cgroup_probe);
+    if (attr && !execution.cgroup_scope) {
+        const pid_t hint = firstPid(job);
+        // Job-wide facts can still be filled from an old bound member. Only
+        // the record's own step and generation can introduce execution facts.
+        const auto member_facts = readMemberFacts(job, &job);
+        mergeMissingFacts(job, member_facts);
+        if (member_facts.execution.cgroup_scope && same_execution(execution, member_facts.execution)) {
+            execution.manager = member_facts.execution.manager;
+            execution.cgroup_scope = member_facts.execution.cgroup_scope;
+        }
+        if (hint > 0 && !execution.cgroup_scope) {
+            auto observed = impl_->watcher.observeForHint(hint, prior_manager.pid,
+                job.group_probe_attempts < ClassAdValue::kMaxGroupProbeAttempts);
+            if (observed && matchesObservation(job, *observed)) {
+                const bool verified = prior_manager.complete()
+                    ? prior_manager == observed->execution.manager
+                    : shares_bound_member(execution, observed->execution);
+                const bool bootstrap = !verified && !prior_manager.complete() && keyOf(job) &&
+                    std::none_of(previous.begin(), previous.end(),
+                                 [](const ProcessIdentity& p) { return p.complete(); });
+                if (verified || bootstrap) {
+                    if (!observed->group_probed && observed->group_probe_attempts != 0 && !job.group_probed)
+                        observed->group_probe_attempts += job.group_probe_attempts;
+                    if (verified) mergeMissingFacts(job, *observed);
+                    execution.manager = observed->execution.manager;
+                    execution.cgroup_scope = observed->execution.cgroup_scope;
+                    if (!execution.cgroup_scope) execution.pid_identities = observed->execution.pid_identities;
+                }
             }
-            spdlog::debug("SlurmSchedulerAdapter: hint {} resolved to another step of '{}'; "
-                          "keeping the recorded execution evidence", member_hint,
-                          job.JobNativeID);
-            execution.manager = recorded_manager;
+        }
+        // A legacy record with no hint can still bind the manager's own
+        // cgroup. A dead manager cannot vouch for a directory at an old path.
+        if (!execution.cgroup_scope && execution.manager.complete()) {
+            const auto group = SlurmJob::process_cgroup(env, execution.manager.pid);
+            std::string cmdline, error;
+            if (group && group->step && group->step->job_id == attr->job_id && group->step->step == attr->step_id &&
+                read_proc_cmdline(env.proc_root, execution.manager.pid, cmdline, error) &&
+                cmdline.find("slurmstepd") != std::string::npos) {
+                const auto recorded = SlurmJob::cgroup_step(env, attr->cgroup_path);
+                if (!recorded || recorded->root == group->step->root) {
+                    execution.cgroup_scope = SlurmJob::bind_step(env, *group->step, execution.manager);
+                    if (execution.cgroup_scope && attr->cgroup_path.empty())
+                        std::get<SlurmJobAttr>(job.sub_attr).cgroup_path = group->path;
+                }
+            }
         }
     }
 
-    // A legacy step-0 record may have a live batch member but no step-0
-    // cgroup. The verified member supplies job-wide facts, never another
-    // step's membership or cgroup.
-    // Keep the existing membership if the targeted read did not confirm its
-    // step. A bound member still supplies job-wide facts; never re-root the
-    // member set at a second stepd selected from the legacy PID list.
-    execution.manager = recorded_manager;
-    const auto member_facts = readMemberFacts(job, &job);
-    mergeMissingFacts(job, member_facts);
-    if (!cgroupPathOf(job).empty() && manager_of(member_facts).complete())
-        execution.manager = manager_of(member_facts);
-
-    // No targeted read: the stepd is gone or the record has no member pid to
-    // anchor on. Without a manager there is no execution scope to read, so the
-    // recorded member identities are the only evidence; with one, keep the
-    // membership current from the job-scoped step cgroup or the stepd's whole
-    // subtree — never a process-table scan.
-    if (!execution.manager.complete() ||
-        execution.manager != read_process_identity(env.proc_root, read_boot_id(env.proc_root),
-                                                    execution.manager.pid))
-        return probeExecutionEvidence(job, process_probe, cgroup_probe);
-    const std::string scoped_cgroup = cgroupPathOf(job);
-    if (!scoped_cgroup.empty())
-        return refreshPidIdentities(
-            job, env.proc_root, env.cgroup_root, scoped_cgroup,
-            process_probe, cgroup_probe);
-    applyPidIdentityEvidence(job, env.proc_root,
-                             read_proc_descendants(env.proc_root, execution.manager.pid),
-                             /*authoritative=*/false);
-    return probeExecutionEvidence(job, process_probe, cgroup_probe);
+    if (!execution.cgroup_scope) return probeExecutionEvidence(job, process_probe, {});
+    const auto step = SlurmJob::cgroup_step(env, execution.cgroup_scope->root);
+    RefreshResult evidence;
+    if (execution.manager.complete() && process_probe)
+        evidence.manager = process_probe(execution.manager).state;
+    if (!attr || !step || step->job_id != attr->job_id || step->step != attr->step_id)
+        return retry_binding();
+    if (job.group_probed) SlurmJob::probe_groups(job);  // NSS only, before final scope read
+    auto membership = SlurmJob::read_step(env, *execution.cgroup_scope, execution.manager,
+                                         evidence.manager == LivenessState::Dead, previous);
+    if (!membership.note.empty())
+        spdlog::debug("SlurmSchedulerAdapter: JobID {}: {}", job.JobID, membership.note);
+    // Teardown evidence can retire an established binding, but must not
+    // publish a new binding from a failed read of a tentative legacy scope.
+    if (!membership.scope && (!already_bound || membership.empty_scope_source.empty())) return retry_binding();
+    if (membership.reconciled) execution.pid_identities = std::move(membership.members);
+    execution.pid_identities_authoritative = membership.coverage == SlurmJob::StepMembership::Coverage::Complete;
+    evidence.membership_reconciled = membership.reconciled;
+    evidence.execution_scope_populated = membership.populated;
+    evidence.cgroup_empty_confirmed = !membership.empty_scope_source.empty();
+    evidence.cgroup_empty_source = std::move(membership.empty_scope_source);
+    if (membership.reconciled) {
+        for (const auto& member : execution.pid_identities) {
+            const auto state = process_probe ? process_probe(member).state : LivenessState::Unknown;
+            evidence.any_pid_identity_live |= state == LivenessState::Alive;
+            evidence.pid_identity_inconclusive |= state == LivenessState::Unknown;
+            if (evidence.any_pid_identity_live) break;
+        }
+    }
+    evidence.pid_identity_inconclusive |= membership.inconclusive_member;
+    return evidence;
 }
 
 std::string SlurmSchedulerAdapter::cgroupPathOf(const Job& job) const
 {
     const auto* attr = std::get_if<SlurmJobAttr>(&job.sub_attr);
-    if (attr == nullptr || attr->cgroup_path.empty()) return {};
-    // Only a job-scoped step cgroup names this execution. A row written by an
-    // older build could still carry a shared daemon tree (slurmd.service);
-    // that path answers for every job on the node, so it is never this job's
-    // scope — not for membership, and not for kernel attribution.
-    const auto step = SlurmJob::parse_cgroup_job_step(attr->cgroup_path);
-    if (!step || step->job_id != attr->job_id) return {};
+    if (!attr) return {};
+    const auto env = impl_->watcher.discovery_environment();
+    const auto step = SlurmJob::cgroup_step(env, attr->cgroup_path);
+    if (!step || step->job_id != attr->job_id || step->step != attr->step_id) return {};
     return attr->cgroup_path;
+}
+
+uint64_t SlurmSchedulerAdapter::attributionCgroupId(const Job& job) const
+{
+    const auto& scope = job.execution.cgroup_scope;
+    const auto env = impl_->watcher.discovery_environment();
+    const auto path = cgroupPathOf(job);
+    const auto& manager = manager_of(job);
+    if (path.empty() || !scope || !manager.complete() || manager.boot_id != read_boot_id(env.proc_root)) return 0;
+    return SlurmJob::step_leaf_inode(env, *scope, path).value_or(0);
 }
 
 NamespaceFacts SlurmSchedulerAdapter::namespaceFacts(const Job& job) const

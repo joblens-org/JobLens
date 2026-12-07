@@ -6,11 +6,15 @@
 #include "collector/job_flamegraph_bpf.hpp"
 
 #include "common/ebpf_common.hpp"
+#include "common/procfs.hpp"
+#include "core/collector_type.h"
 #include "ebpf/job_pid_track.h"
 
 #include <bpf/bpf.h>
+#include <bpf/libbpf_version.h>
 #include <linux/perf_event.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -18,6 +22,12 @@
 #include <fstream>
 #include <stdexcept>
 #include <system_error>
+
+#if LIBBPF_MAJOR_VERSION > 1 || (LIBBPF_MAJOR_VERSION == 1 && LIBBPF_MINOR_VERSION >= 5)
+#define JF_RING_POSITIONS 1
+#else
+#define JF_RING_POSITIONS 0
+#endif
 
 namespace joblens::flamegraph {
 namespace {
@@ -83,12 +93,13 @@ void reuse_attribution(bpf_object* obj, const char* name)
 
 // CPU-clock loop derived from the upstream BSD-2-Clause profile loader, with
 // exact online CPU enumeration, typed rollback and close-on-exec added here.
-std::vector<Link> attach_cpu_clock(bpf_program* prog, uint32_t hz)
+std::vector<Link> attach_cpu_clock(bpf_program* prog, uint32_t hz, bool timed)
 {
     std::ifstream online("/sys/devices/system/cpu/online");
     std::string online_text;
     if (!std::getline(online, online_text)) fail(errno, "read online CPU list");
     const auto cpus = online_cpus(online_text);
+    if (timed && cpus.size() > 512) throw std::runtime_error("CPU-clock capture exceeds CPU budget");
     perf_event_attr attr{};
     attr.size = sizeof(attr);
     attr.type = PERF_TYPE_SOFTWARE;
@@ -130,13 +141,23 @@ struct KernelCapture::Impl {
     bool cursor_set = false;
     std::vector<jf_pending_key> keys;
     std::vector<jf_sample> values;
+    jf_session_control* ctl = nullptr;
+    size_t mapping_size = 0;
+    int pid_job = -1, cgroup_job = -1;
+    ~Impl() {
+        if (ctl) {
+            __atomic_store_n(&ctl->live, 2, __ATOMIC_SEQ_CST);
+            munmap(ctl, mapping_size);
+        }
+    }
 };
 
 KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
-                             ring_buffer_sample_fn callback, void* context)
+                             ring_buffer_sample_fn callback, void* context, bool timed)
     : impl_(std::make_unique<Impl>())
 {
     auto& p = *impl_;
+    if (timed && !JF_RING_POSITIONS) throw std::runtime_error("timed flamegraph requires libbpf >= 1.5");
     const bool oncpu = options.mode == Mode::OnCpu;
     const auto path = EbpfCommon::resolve_bpf_obj("job_flamegraph.bpf.o");
     if (path.empty()) throw std::runtime_error("job_flamegraph.bpf.o not found");
@@ -148,7 +169,8 @@ KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
     bpf_program* prog = nullptr;
     bpf_object__for_each_program(prog, obj) {
         const std::string_view name(bpf_program__name(prog));
-        const bool load = oncpu ? name == "jf_oncpu" : name == "jf_switch" || name == "jf_exit";
+        const bool regular = oncpu ? name == "jf_oncpu" : name == "jf_switch" || name == "jf_exit";
+        const bool load = regular || (timed && (name == "jf_session_exec" || name == "jf_session_exit"));
         check(bpf_program__set_autoload(prog, load), "select flamegraph BPF hooks");
     }
     if (oncpu) {
@@ -177,6 +199,24 @@ KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
         p.locator = map_fd("jf_locator");
     }
     const uint32_t zero = 0;
+    if (timed) {
+        p.pid_job = map_fd(JOBLENS_PID2JOB_MAP_NAME);
+        p.cgroup_job = map_fd(JOBLENS_CGROUP2JOB_MAP_NAME);
+        const auto* control = map_required(obj, "jf_session_ctl");
+        if (bpf_map__type(control) != BPF_MAP_TYPE_ARRAY || bpf_map__key_size(control) != sizeof(zero) ||
+            bpf_map__value_size(control) != sizeof(jf_session_control) || bpf_map__max_entries(control) != 1 ||
+            !(bpf_map__map_flags(control) & BPF_F_MMAPABLE))
+            throw std::runtime_error("incompatible flamegraph capture control layout");
+        const jf_session_control closed{1, 0, 0, 0};
+        const int fd = map_fd("jf_session_ctl");
+        check(bpf_map_update_elem(fd, &zero, &closed, BPF_EXIST), "initialize timed flamegraph gate");
+        const long page = sysconf(_SC_PAGESIZE);
+        if (page < long(sizeof(jf_session_control))) throw std::runtime_error("invalid control page size");
+        p.mapping_size = static_cast<size_t>(page);
+        void* address = mmap(nullptr, p.mapping_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (address == MAP_FAILED) fail(errno, "map timed flamegraph gate");
+        p.ctl = static_cast<jf_session_control*>(address);
+    }
     const jf_config cfg{ns_per_tick, options.min_block_us * 1000ULL,
                         1000000000ULL / options.max_offcpu_per_cpu};
     check(bpf_map_update_elem(map_fd("jf_cfg"), &zero, &cfg, BPF_ANY), "set sampler config");
@@ -189,13 +229,17 @@ KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
         return target;
     };
     if (oncpu) {
-        p.links = attach_cpu_clock(required_program("jf_oncpu"), options.sample_hz);
+        p.links = attach_cpu_clock(required_program("jf_oncpu"), options.sample_hz, timed);
     } else {
         p.links.reserve(2);
         for (const char* name : {"jf_exit", "jf_switch"}) {
             const auto operation = std::string("attach flamegraph tracepoint ") + name;
             p.links.push_back(link_for(bpf_program__attach(required_program(name)), operation));
         }
+    }
+    if (timed) {
+        for (const char* name : {"jf_session_exec", "jf_session_exit"})
+            p.links.push_back(link_for(bpf_program__attach(required_program(name)), "attach capture lifecycle hook"));
     }
 }
 
@@ -236,6 +280,78 @@ int KernelCapture::consume()
     // record. libbpf publishes the consumed cursor before it returns this
     // status; works on libbpf 1.0+ without consume_n.
     return ring_buffer__consume(impl_->ring.get());
+}
+
+bool KernelCapture::arm(uint64_t deadline_ns) noexcept
+{
+    auto* ctl = impl_->ctl;
+    if (!ctl || !deadline_ns) return false;
+    __atomic_store_n(&ctl->deadline_ns, deadline_ns, __ATOMIC_SEQ_CST);
+    __u64 expected = 0;
+    return __atomic_compare_exchange_n(&ctl->live, &expected, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+void KernelCapture::revoke() noexcept
+{
+    if (auto* ctl = impl_->ctl) __atomic_store_n(&ctl->live, 2, __ATOMIC_SEQ_CST);
+}
+
+bool KernelCapture::live() const noexcept
+{
+    auto* ctl = impl_->ctl;
+    return ctl && __atomic_load_n(&ctl->live, __ATOMIC_SEQ_CST) == 1;
+}
+
+bool KernelCapture::quiet() const noexcept
+{
+    auto* ctl = impl_->ctl;
+    return ctl && !live() && !__atomic_load_n(&ctl->writers, __ATOMIC_SEQ_CST);
+}
+
+bool KernelCapture::verified(const Job& job) const
+{
+    if (!impl_->ctl) return false;
+    for (const auto& member : pid_identities_of(job)) {
+        const uint32_t pid = member.pid;
+        uint64_t owner = 0;
+        if (bpf_map_lookup_elem(impl_->pid_job, &pid, &owner) != 0 || owner != job.JobID) return false;
+        const auto cgroup = read_proc_cgroup_path("/proc", member.pid, "/sys/fs/cgroup");
+        if (cgroup.empty()) continue;
+        const auto id = EbpfCommon::cgroup_path_to_id(cgroup);
+        if (!id) return false;
+        if (bpf_map_lookup_elem(impl_->cgroup_job, &*id, &owner) == 0 && owner != job.JobID) return false;
+    }
+    return true;
+}
+
+bool KernelCapture::pending() const
+{
+    if (impl_->pending < 0) return false;
+    jf_pending_key key{};
+    const int rc = bpf_map_get_next_key(impl_->pending, nullptr, &key);
+    if (rc == -ENOENT) return false;
+    check(rc, "inspect timed flamegraph pending map");
+    return true;
+}
+
+bool KernelCapture::ring_empty() const noexcept
+{
+#if JF_RING_POSITIONS
+    const auto ring = ring_buffer__ring(impl_->ring.get(), 0);
+    return ring && ring__consumer_pos(ring) == ring__producer_pos(ring);
+#else
+    return false;
+#endif
+}
+
+bool KernelCapture::release_links() noexcept
+{
+    revoke();
+    bool released = true;
+    for (auto it = impl_->links.rbegin(); it != impl_->links.rend(); ++it)
+        if (bpf_link__destroy(it->release()) != 0) released = false;
+    impl_->links.clear();
+    return released;
 }
 
 size_t KernelCapture::reclaim_pending(const std::function<bool(const jf_sample&)>& admitted)

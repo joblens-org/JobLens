@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from utils import (phase_deadline, release_gate_workload, sample_offset, verify_natural_completion, wait_gate_attached,
+from utils import (phase_deadline, release_gate_workload, sample_offset, status_after_restart, verify_natural_completion, wait_gate_attached,
                    wait_gate_job, wait_natural_quiet, wait_gate_samples, wait_phase)
 
 
@@ -31,7 +31,7 @@ def test_services_stop_restart_and_collect_new_job(gate_workloads, worker, joble
         worker.sudo(f"systemctl {action} {service}", hide=True, timeout=30)
         assert time.monotonic() - started < 30, f"{service} {action} exceeded 30s"
     print("Core and Trigger stopped and restarted within their individual 30s bounds", flush=True)
-    wait_phase("authorized status after restart", lambda: joblens_api.get("/joblens/v2/status").status_code == 200, 30)
+    wait_phase("authorized status after restart", lambda: status_after_restart(joblens_api), 30)
     offset = sample_offset(worker)
     workload = gate_workloads("condor")
     job = wait_gate_job(joblens_api, workload)

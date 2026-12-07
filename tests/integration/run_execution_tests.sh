@@ -147,7 +147,8 @@ run_observations() {
         (cd "$build"; bash -c "$command")
         gate_run_test 60 "$work/$name" "$@"
     }
-    run_profile_case profile_capture_test "$root/docs/superpowers/specs/profile-v1/vectors.json" "$work/profile.yaml"
+    run_profile_case profile_capture_test "$root/docs/superpowers/specs/profile-v1/vectors.json" "$work/profile.yaml" \
+        "$root/tests/integration/presets/configs/joblens_core_kernel_attribution.yaml"
     run_profile_case profile_span_test
     run_profile_case profile_io_test
     mkdir "$work/dso-1" "$work/dso-2"

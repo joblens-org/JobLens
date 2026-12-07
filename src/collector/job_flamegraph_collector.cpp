@@ -2,19 +2,25 @@
 #include "collector/job_flamegraph_collector.hpp"
 
 #include "collector/job_flamegraph_bpf.hpp"
+#include "collector/capture_preset.hpp"
+#include "collector/profile_runtime.hpp"
+#include "common/procfs.hpp"
 #include "core/collector_registry.hpp"
 #include "core/liveness.hpp"
 #include "core/output_context.hpp"
+#include "ebpf/profile_observation.h"
 
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 
@@ -78,6 +84,126 @@ std::shared_ptr<const f::KernelSymbols> core_symbols()
     return result;
 }
 } // namespace
+
+namespace joblens::capture {
+namespace {
+class FlameProducer final : public Producer {
+public:
+    FlameProducer(const Job& job, const f::Options& options)
+        : job_id_(job.JobID), oncpu_(options.mode == f::Mode::OnCpu), symbols_(core_symbols()) {
+        const auto boot = read_boot_id();
+        const auto liveness = make_proc_liveness_probe("/proc", boot);
+        const auto live = [&](const ProcessIdentity& p) {
+            return p.complete() && verify_process_identity(p, boot, liveness).state == LivenessState::Alive;
+        };
+        const auto& ids = pid_identities_of(job);
+        if (ids.empty() || ids.size() > PROFILE_MAX_MEMBERS || !live(manager_of(job)))
+            throw std::runtime_error("flamegraph target has no bounded verified membership");
+        for (const auto& process : ids) {
+            if (!live(process) || !members_.emplace(process.pid, process.start_ticks).second)
+                throw std::runtime_error("flamegraph member is not verified");
+        }
+        kernel_ = std::make_unique<f::KernelCapture>(options, tick_ns(), consume, this, true);
+        require_map_result(kernel_->add_counters(cookie), "allocate capture flamegraph counters");
+        for (const auto& [pid, start] : members_)
+            require_map_result(kernel_->publish_member({cookie, pid, 0}, {epoch, start}), "install capture member");
+        windows_.bind(job_id_, cookie, epoch);
+        require_map_result(kernel_->publish_job(job_id_, {cookie, epoch}), "install closed capture membership");
+        if (!live(manager_of(job)) || !std::all_of(ids.begin(), ids.end(), live) || !kernel_->verified(job))
+            throw std::runtime_error("flamegraph membership changed during attach");
+    }
+
+    bool arm(uint64_t duration) noexcept override {
+        const auto start = ::profile::monotonicNs();
+        if (!start || !duration || UINT64_MAX - start < duration || !kernel_->arm(start + duration)) return false;
+        bounds_ = {start, ::profile::monotonicNs(), start + duration};
+        if (!bounds_.latest || bounds_.latest >= bounds_.deadline) { revoke(); return false; }
+        return true;
+    }
+    Bounds bounds() const noexcept override { return bounds_; }
+    bool valid() const noexcept override { return kernel_->live(); }
+    void revoke() noexcept override { kernel_->revoke(); }
+    bool release() noexcept override { return kernel_->release_links(); }
+    uint64_t issues() const noexcept override { return faults_; }
+
+    Batch drain(bool final, bool periodic) override {
+        seen_ = 0;
+        const int result = kernel_->consume();
+        if (callback_failed_) throw std::runtime_error("capture flamegraph ring callback failed");
+        if (result != -ECANCELED || seen_ != record_budget) require_map_result(result, "consume capture flamegraph ring");
+        Batch out;
+        const bool sealed = final && kernel_->quiet() && kernel_->ring_empty();
+        if (!periodic && !sealed) return out;
+        if (final && !sealed) return out;
+        out.report_flushed = true;
+        jf_losses stats{};
+        require_map_result(kernel_->read_counters(cookie, stats), "read capture flamegraph loss counters");
+        if (stats.ring_full || stats.pending_full || stats.locator_error || stats.rate_limited || stats.stack_unavailable)
+            faults_ |= producer_loss;
+        if (stats.censored || (sealed && kernel_->pending())) faults_ |= open_interval;
+        auto snapshot = windows_.take(job_id_);
+        if (snapshot.unresolved_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight)
+            faults_ |= producer_loss;
+        if (snapshot.total_weight && snapshot.observed) {
+            out.records.push_back({{"mode", oncpu_ ? "oncpu" : "offcpu"}, {"unit", oncpu_ ? "samples" : "nanoseconds"},
+                {"folded", snapshot.folded()}, {"total_weight", snapshot.total_weight},
+                {"observed_begin_ns", std::to_string(snapshot.observed->begin_ns)},
+                {"observed_end_ns", std::to_string(snapshot.observed->end_ns)},
+                {"diagnostics", {{"ring_full", stats.ring_full}, {"pending_full", stats.pending_full},
+                                 {"locator_error", stats.locator_error}, {"rate_limited", stats.rate_limited},
+                                 {"stack_unavailable", stats.stack_unavailable},
+                                 {"unresolved_samples", snapshot.unresolved_samples},
+                                 {"stack_at_limit_samples", snapshot.stack_at_limit_samples},
+                                 {"clipped_weight", snapshot.clipped_weight}}}});
+        } else if (snapshot.total_weight) faults_ |= invalid_observation;
+        out.faults = faults_;
+        out.finished = sealed;
+        out.tail_complete = sealed && !stats.ring_full && !stats.pending_full && !stats.locator_error &&
+            !(faults_ & (open_interval | invalid_observation));
+        return out;
+    }
+
+private:
+    static int consume(void* arg, void* bytes, size_t size) noexcept {
+        auto& self = *static_cast<FlameProducer*>(arg);
+        try {
+            jf_ring_sample item{};
+            if (size != sizeof(item)) self.faults_ |= invalid_observation;
+            else {
+                std::memcpy(&item, bytes, size);
+                if (!self.members_.count(item.sample.tgid) || item.observed_begin_ns < self.bounds_.earliest ||
+                    item.observed_end_ns >= self.bounds_.deadline ||
+                    !self.windows_.add(bytes, size, *self.symbols_)) self.faults_ |= invalid_observation;
+            }
+        } catch (...) { self.callback_failed_ = true; return -ECANCELED; }
+        return ++self.seen_ >= record_budget ? -ECANCELED : 0;
+    }
+
+    // Each timed capture owns fresh maps, never re-armed.
+    static constexpr uint64_t cookie = JF_SESSION_COOKIE, epoch = JF_SESSION_EPOCH;
+    const uint64_t job_id_;
+    const bool oncpu_;
+    const std::shared_ptr<const f::KernelSymbols> symbols_;
+    Members members_;
+    Bounds bounds_;
+    f::Windows windows_;
+    size_t seen_ = 0;
+    bool callback_failed_ = false;
+    uint64_t faults_ = 0;
+    std::unique_ptr<f::KernelCapture> kernel_;
+};
+
+template<f::Mode mode>
+ProducerFactory configureFlame(const json& params, const RecordShape&) {
+    const auto options = f::Options::parse(params);
+    if (options.mode != mode) throw std::invalid_argument("preset does not match flamegraph mode");
+    return [options](const Job& job, uint64_t) { return std::make_unique<FlameProducer>(job, options); };
+}
+
+const PresetRegistration onCpu{"on-cpu", {{"job_cpu_flamegraph/v1", "sample"}}, configureFlame<f::Mode::OnCpu>, LegacyOptions::Flat};
+const PresetRegistration offCpu{"off-cpu", {{"job_cpu_flamegraph/v1", "sample"}}, configureFlame<f::Mode::OffCpu>, LegacyOptions::Flat};
+} // namespace
+} // namespace joblens::capture
 
 struct JobFlamegraphCollector::State {
     struct JobBinding {
@@ -269,7 +395,7 @@ void JobFlamegraphCollector::on_job_updated(const Job& job)
 
 std::vector<OutputChannel> JobFlamegraphCollector::output_channels() const
 {
-    return {{"text", OutputKind::Text}, {"document", OutputKind::Document}};
+    return {{"text", OutputKind::Text}, {"document", OutputKind::Document, true}};
 }
 
 CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& output)
@@ -317,6 +443,16 @@ CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& ou
     // Native writer admission records failures. Never retry a snapshot which
     // might already have been accepted by another destination.
     if (text) (void)output.emit("text", Text{profile.dump(-1, ' ', false, json::error_handler_t::replace) + '\n'});
-    if (document) (void)output.emit("document", Document{std::move(profile)});
+    if (document) {
+        std::optional<ObservationWindow> observed;
+        if (snapshot.observed) {
+            const auto& [begin_ns, end_ns] = *snapshot.observed;
+            // bpf_ktime_get_ns() and Linux steady_clock share CLOCK_MONOTONIC.
+            observed = ObservationWindow{steady_clock::time_point{nanoseconds{begin_ns}},
+                                         steady_clock::time_point{nanoseconds{end_ns}}};
+        }
+        // Untimed diagnostics remain available to persistent writers only.
+        (void)output.emit("document", Document{std::move(profile)}, observed);
+    }
     return {};
 }

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+import requests
 
 
 INTEGRATION = Path(__file__).resolve().parents[1]
@@ -90,6 +91,28 @@ def test_exact_native_identity_never_selects_another_job_or_step(utils):
         utils.exact_job_record([rows[3], rows[3]], identity)
 
 
+def test_slurm_step_cgroup_accepts_members_in_distinct_leaves(utils):
+    paths = {100: "0::/system.slice/slurmstepd.scope/job_42/step_3/slurm\n",
+             101: "0::/system.slice/slurmstepd.scope/job_42/step_3/user/task_0\n"}
+    assert utils.require_slurm_step_cgroup("42", "3", paths) == (
+        "/system.slice/slurmstepd.scope/job_42/step_3"
+    )
+
+
+@pytest.mark.parametrize("path", [
+    "0::/system.slice/slurmd.service\n",
+    "0::/system.slice/slurmstepd.scope/job_42/step_30/user\n",
+    "0::/system.slice/slurmstepd.scope/job_420/step_3/user\n",
+    "5:cpuset:/system.slice/slurmstepd.scope/job_42/step_3/user\n",
+    "0::/other.scope/job_42/step_3/user\n",
+])
+def test_slurm_step_cgroup_rejects_unscoped_or_mismatched_members(utils, path):
+    with pytest.raises(AssertionError, match="Slurm test environment.*cgroup v2"):
+        utils.require_slurm_step_cgroup("42", "3", {
+            100: "0::/system.slice/slurmstepd.scope/job_42/step_3/slurm\n", 101: path,
+        })
+
+
 def test_incremental_file_read_fails_on_read_error_and_rejects_rotation(utils):
     class Worker:
         def __init__(self, value):
@@ -148,12 +171,28 @@ def test_stage_timeout_interrupts_stuck_operation(utils):
     assert time.monotonic() - started < 1
 
 
-def test_nested_timeout_retains_last_pairing_error(utils):
+def test_nested_timeout_retains_last_readiness_evidence(utils):
     def pairing():
-        raise AssertionError("scheduler job 42 held: no starter")
-    with pytest.raises(utils.PhaseTimeout, match="scheduler job 42 held: no starter"):
+        raise utils.PhaseNotReady("scheduler job 42 idle: no starter yet")
+    with pytest.raises(utils.PhaseTimeout, match="scheduler job 42 idle: no starter yet"):
         with utils.phase_deadline("submit/pair", 0.15):
             utils.wait_phase("pair", pairing, 1)
+
+
+@pytest.mark.parametrize("error", [AssertionError, RuntimeError, requests.HTTPError])
+def test_failed_observation_is_not_retried(utils, monkeypatch, error):
+    attempts = []
+
+    def observe():
+        attempts.append(None)
+        if len(attempts) == 1:
+            raise error("bad observation from job 42")
+        return True
+
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    with pytest.raises(error, match="bad observation from job 42"):
+        utils.wait_phase("pair", observe, 1)
+    assert len(attempts) == 1
 
 
 def test_condor_pairing_uses_privileged_identity_read_and_reports_scheduler_hold(utils, monkeypatch):

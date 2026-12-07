@@ -694,6 +694,9 @@ def validate_preset(yaml_path: Path) -> bool:
 
 def extract_preset_env(preset_data: dict[str, Any]) -> dict[str, Any]:
     """从预设 YAML 解析后的数据中提取环境变量和运行时配置。"""
+    from dataclasses import asdict
+    from capture_cases import capture_cases
+
     preset_name = preset_data["name"]
     topo = preset_data["topology"]
     sched = preset_data["schedulers"]
@@ -761,6 +764,7 @@ def extract_preset_env(preset_data: dict[str, Any]) -> dict[str, Any]:
         "env_exports": env_exports,
         "preset_env_json": {
             "preset_name": preset_name,
+            "capture_cases": [asdict(case) for case in capture_cases(preset_data, SCRIPT_DIR)],
             "controller": {"host": "controller", "ip": ctrl_ip},
             "worker": {"host": "worker", "ip": wrk_ip},
             "nodes": nodes,
@@ -2059,7 +2063,7 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                skip_vagrant_destroy: bool = False, gate: bool = False,
                report_dir: Path | None = None) -> None:
     """Run one preset, clean it up, and publish a terminal gate verdict."""
-    from gate_evidence import validate_required_cases
+    from gate_evidence import required_cases
 
     if not validate_name(preset_name):
         fatal("无效 preset 名称")
@@ -2128,8 +2132,7 @@ def run_preset(preset_name: str, skip_vagrant_up: bool = False,
                 raise ValueError("DRY_RUN cannot produce gate evidence")
             if skip_vagrant_up or skip_vagrant_destroy or os.environ.get("KEEP_VMS", "0") == "1":
                 raise ValueError("gate requires isolated, disposable VMs")
-            required = data.get("tests", {}).get("required_cases")
-            validate_required_cases(required)
+            required = required_cases(data, SCRIPT_DIR)
             state["required_cases"] = required
             secrets = [value for key, value in os.environ.items()
                        if value and re.search(r"TOKEN|PASSWORD|SECRET|PRIVATE_KEY|CREDENTIAL", key, re.I)]

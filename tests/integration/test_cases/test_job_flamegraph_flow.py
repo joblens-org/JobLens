@@ -7,6 +7,11 @@ import shlex
 
 import pytest
 import utils
+from profile_http_stream import start_profile_streams
+from profile_lifecycle import (
+    assert_no_profile_readers, assert_pilot_rejects_preset, select_profile,
+    verified_execution, wait_for_retired_execution,
+)
 
 
 ON = 'oncpu_flamegraph'
@@ -25,9 +30,12 @@ def _worker_json(worker, program, *args):
     return json.loads(worker.sudo(command, hide=True, timeout=10).stdout)
 
 
-@pytest.fixture(scope='session')
+@pytest.fixture(scope='module')
 def flamegraph_elf(worker):
-    assert utils.PRESET_NAME == 'alm9-kernel-attribution'
+    assert utils.PRESET_NAME in {
+        'alm9-kernel-attribution',  # Existing standalone physical-node harness.
+        'alm9-kernel-attribution-condor', 'alm9-kernel-attribution-slurm',
+    }
     packages = 'gcc binutils glibc-devel'  # Guest test tools, not RPM dependencies.
     if not worker.run(f'rpm -q {packages}', hide=True, warn=True, timeout=10).ok:
         worker.sudo(f'dnf -y install {packages}', hide=True, timeout=240)
@@ -164,7 +172,8 @@ def _expect_members(api, probe, boot_id):
         row = utils._checked_json(api.get(f'/joblens/v2/jobs/{probe.job_id}'), 'live exact job')
         assert all(row[key] == value for key, value in probe.workload.identity.items()), row
         actual = {(p['pid'], p['start_ticks'], p['boot_id']) for p in row['pid_identities']}
-        assert expected <= actual, f'job {probe.job_id} missing process generation(s) {expected - actual}'
+        if not expected <= actual:
+            raise utils.PhaseNotReady(f'job {probe.job_id} missing process generation(s) {expected - actual}')
         return True
 
     utils.wait_phase('ELF and wrapper on the exact scheduler record', current, 60)
@@ -176,8 +185,9 @@ def _wait_selection(api, probe, modes, timeout=30):
     def current():
         status = utils._checked_json(api.get(f'/joblens/v2/jobs/{probe.job_id}/collection'), 'collection status')
         assert status['JobID'] == probe.job_id and status['JobNativeID'] == probe.workload.native_id
-        assert (set(status['desired_collectors']) == set(status['applied_collectors']) == expected
-                and not status['draining']), status
+        assert set(status['desired_collectors']) == expected, status
+        if set(status['applied_collectors']) != expected or status['draining']:
+            raise utils.PhaseNotReady(f'selection still applying: {status}')
         return status
 
     return utils.wait_phase(f'job {probe.job_id} applied {sorted(expected)}', current, timeout)
@@ -199,9 +209,10 @@ def _select(api, probe, *modes):
 
 
 class GraphLog:
-    def __init__(self, worker, *probes):
+    def __init__(self, worker, *probes, streams=None, offset=None):
         self.worker = worker
-        self.offset = utils.sample_offset(worker)
+        self.streams = streams
+        self.offset = (utils.sample_offset(worker) if offset is None else offset) if streams is None else 0
         self.probes = {p.job_id: p for p in probes}
         self.rows = []
         self.sample_ids = set()
@@ -217,21 +228,26 @@ class GraphLog:
         return prefix
 
     def read(self):
+        if self.streams is not None:
+            for frame in self.streams.read()[len(self.rows):]:
+                try:
+                    self._append(frame['data'])
+                except (AssertionError, KeyError, TypeError, ValueError) as error:
+                    pytest.fail(f'invalid HTTP flamegraph output ({error}): {frame}')
+            return len(self.rows)
         self.offset, lines = utils.read_filewriter_increment(self.worker, self.offset)
         for line in lines:
             if not line or (line.startswith('NewIOUsageCollector ') and SCHEMA not in line):
                 continue  # NewIO plaintext shares this FileWriter.
             try:
                 record = json.loads(line)
-                assert record['schema'] == SCHEMA, record
                 self._append(record)
             except (AssertionError, KeyError, TypeError, ValueError) as error:
-                # wait_phase retries assertions for readiness. A crossed or
-                # malformed record is permanent and must not be retried away.
                 pytest.fail(f'invalid flamegraph output ({error}): {line}')
         return len(self.rows)
 
     def _append(self, record):
+        assert record['schema'] == SCHEMA, record
         job_id = record['job_id']
         assert isinstance(job_id, str) and job_id in self.probes, record
         job = self.probes[job_id].job
@@ -316,8 +332,49 @@ def _writer_health(worker):
     return state['process_run_id'], tuple(writer[field] for field in fields)
 
 
+def _verify_flamegraph_streams(api, worker, streams, graph, a, b):
+    stream_graph = GraphLog(worker, a, b, streams=streams)
+    stream_graph.allowed_markers = graph.allowed_markers
+    # Preserve B's durable OFF-only check first, then exercise both ON
+    # subscriptions with simultaneous, independently marked spin workloads.
+    _select(api, b, ON, OFF)
+    a_spin, b_spin = (graph.marker(probe, 'str', ON, OFF) for probe in (a, b))
+    clock = "python3 -c 'import time; print(time.monotonic_ns())'"
+    before = int(worker.run(clock, hide=True, timeout=10).stdout)
+    _probe_pair(a, b, f'spin {a_spin}', f'spin {b_spin}')
+    after = int(worker.run(clock, hide=True, timeout=10).stdout)
+
+    def delivered():
+        stream_graph.read()  # Validate every folded stack against the marker's exact job and mode.
+        times = {frame['data']['sample_id']: (int(frame['observed_begin_ns']), int(frame['observed_end_ns']))
+                 for frame in streams.frames}
+        pending = []
+        for probe, marker in ((a, a_spin), (b, b_spin)):
+            if not any(times[sample][0] <= after and before <= times[sample][1]
+                       for sample, _ in stream_graph.windows(0, probe, ON, marker)):
+                pending.append((probe.job_id, ON, marker))
+        for _, probe, marker, elapsed in graph.one_shot:
+            rows = stream_graph.windows(0, probe, OFF, marker, require_kernel=True)
+            if not rows:
+                pending.append((probe.job_id, OFF, marker))
+                continue
+            sample, weight = _measured_weight(rows, elapsed)
+            begin, end = times[sample]
+            assert end - begin >= weight, f'OFF observation bounds omit blocked time for {marker}'
+        if pending:
+            raise utils.PhaseNotReady(f'waiting for fresh marked stacks: {pending}')
+        return True
+
+    utils.wait_phase('fresh ON and measured OFF stacks from both HTTP stream targets', delivered, 30)
+    streams.close()
+    delivered()
+    for probe in (a, b):
+        _wait_selection(api, probe, (ON, OFF))  # Closing HTTP does not stop collection.
+    print(f'HTTP v1 flamegraphs: verified ON/OFF stacks for jobs {a.job_id}, {b.job_id}; streams reclaimed', flush=True)
+
+
 @pytest.mark.parametrize('scheduler', ['condor', 'slurm'])
-def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controller, worker, joblens_api):
+def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controller, worker, joblens_api, request):
     script = '/vagrant/test_jobs/job_flamegraph_gate_workload.py'
     workloads = [gate_workloads(scheduler, duration=600, workload_script=script,
                                 slurm_oversubscribe=scheduler == 'slurm') for _ in range(2)]
@@ -334,6 +391,10 @@ def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controll
     utils.wait_writer_idle(worker)
     health = _writer_health(worker)
     graph = GraphLog(worker, a, b)
+    streams = start_profile_streams(worker, [(p.job_id, mode) for p in (a, b) for mode in MODES], request.addfinalizer)
+    if streams:
+        for probe in (a, b):
+            assert _wait_selection(api, probe, ())['mode'] == 'auto'
 
     # A is ON-only and actively blocks as well as spins; B is unselected and
     # runs the same requests. None of B's phase markers may ever appear.
@@ -365,6 +426,8 @@ def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controll
     _known_sleep(graph, edge, b, b_sleep)
     assert graph.windows(edge, a, ON, a_current), 'no A ELF spin sample while both modes enabled'
     graph.only(edge, len(graph.rows), {a.job_id: {ON, OFF}, b.job_id: {OFF}})
+    if streams:
+        _verify_flamegraph_streams(api, worker, streams, graph, a, b)
 
     # Establish that this exact FIFO read site produces a valid OFF stack
     # before provoking an old-cookie wait at the same call site.
@@ -478,3 +541,112 @@ def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controll
     for probe in (a, b):
         utils.wait_phase('owned workload successful scheduler exit',
                          lambda: utils.verify_natural_completion(controller, worker, probe.workload), 60)
+
+
+@pytest.mark.parametrize('scheduler,mode', [(s, m) for s in ('condor', 'slurm') for m in MODES],
+                         ids=['condor-oncpu', 'condor-offcpu', 'slurm-oncpu', 'slurm-offcpu'])
+def test_flamegraph_lifecycle_without_stream(scheduler, mode, flamegraph_elf, gate_workloads, controller,
+                                            worker, joblens_api):
+    api = joblens_api
+    run_id = assert_no_profile_readers(worker)
+    script = '/vagrant/test_jobs/job_flamegraph_gate_workload.py'
+    jobs = [gate_workloads(scheduler, duration=600, workload_script=script,
+                           slurm_oversubscribe=scheduler == 'slurm') for _ in range(2)]
+    a, b = [Probe(worker, job, utils.wait_gate_job(api, job), flamegraph_elf) for job in jobs]
+    assert a.job_id != b.job_id and a.prefix != b.prefix
+    if scheduler == 'condor':
+        assert jobs[0].slot and jobs[0].slot != jobs[1].slot
+    boot_id = worker.run('cat /proc/sys/kernel/random/boot_id', hide=True, timeout=10).stdout.strip()
+    for probe in (a, b):
+        _expect_members(api, probe, boot_id)
+        assert _wait_selection(api, probe, ())['mode'] == 'auto'
+    execution = verified_execution(api, a.job_id)
+    assert_pilot_rejects_preset(api, a.job_id, execution, mode)
+    utils.wait_writer_idle(worker)
+    health = _writer_health(worker)
+    offset = utils.sample_offset(worker)
+    graph = GraphLog(worker, a, b, offset=offset)
+    assert graph.read() == 0, 'flamegraph data before selection'
+    first = select_profile(api, a.job_id, (mode,))
+    control = select_profile(api, b.job_id, (mode,))
+
+    def prime(probe, name):
+        marker = graph.marker(probe, name, mode)
+        edge = graph.read()
+        probe.run(f'spin {marker}' if mode == ON else f'sleep {marker} 8')
+        utils.wait_phase('actual kernel sampling, not only applied selection',
+                         lambda: graph.observe(edge, probe, mode, marker), 25)
+
+    def measured(probe, name):
+        marker = graph.marker(probe, name, mode)
+        edge = graph.read()
+        if mode == ON:
+            probe.run(f'spin {marker}')
+            utils.wait_phase(f'on-CPU ELF samples for {marker}',
+                             lambda: graph.observe(edge, probe, mode, marker), 25)
+        else:
+            _known_sleep(graph, edge, probe, marker)
+        return marker
+
+    prime(a, 'p1')
+    old_marker = measured(a, 'r1')
+    wait_prefix = graph.marker(a, 'old', count=1) if mode == OFF else None
+    if wait_prefix:
+        # Confirm an old pre-detach interval in the real kernel. Its completion
+        # after reattach must not be admitted as a new off-CPU wait.
+        old_wait, waiters = a.hold(wait_prefix, 1, 'old.fifo', 1)
+        pending = a.pending_wait(old_wait)
+        assert pending['comm'] == wait_prefix + '00' and a.waiting(old_wait, 'old.fifo') == waiters
+
+    select_profile(api, a.job_id, ())
+    utils.wait_writer_idle(worker)
+    quiet_edge = graph.read()
+    stopped = graph.marker(a, 'gap')
+    a.run(f'spin {stopped}' if mode == ON else f'sleep {stopped} 1')
+    measured(b, 'live')  # The other job remains bound to the same shared instance.
+    utils.wait_writer_idle(worker)
+    resume_edge = graph.read()
+    graph.only(quiet_edge, resume_edge, {a.job_id: set(), b.job_id: {mode}})
+    assert verified_execution(api, a.job_id) == execution
+    second = select_profile(api, a.job_id, (mode,))
+    assert second['applied_attach_token'] > first['applied_attach_token']
+    prime(a, 'p2')
+    if wait_prefix:
+        assert a.waiting(old_wait, 'old.fifo') == waiters
+        a.run('release fifo 1')
+    new_markers = [measured(a, phase) for phase in ('r2a', 'r2b')]
+    assert_no_profile_readers(worker, run_id)
+    neighbour = utils._checked_json(api.get(f'/joblens/v2/jobs/{b.job_id}/collection'), 'uninterrupted neighbour')
+    assert neighbour['applied_collectors'] == [mode] and neighbour['applied_attach_token'] == control['applied_attach_token']
+    assert verified_execution(api, a.job_id) == execution
+
+    for job in jobs:
+        utils.release_gate_workload(worker, job)
+    for probe in (a, b):
+        utils.wait_phase('successful scheduler exit with flamegraph selected', lambda: utils.verify_natural_completion(
+            controller, worker, probe.workload), 60)
+        wait_for_retired_execution(api, probe.job_id)
+    utils.wait_writer_idle(worker)
+    assert_no_profile_readers(worker, run_id)
+    assert _writer_health(worker) == health, 'writer restarted or rejected profiler output'
+
+    # Read back from disk with an independent cursor, after the execution is
+    # retired. Attach tokens fence control; phase markers fence actual data.
+    final = GraphLog(worker, a, b, offset=offset)
+    final.allowed_markers = graph.allowed_markers
+    final.read()
+    final.only(quiet_edge, resume_edge, {a.job_id: set(), b.job_id: {mode}})
+    assert final.windows(0, a, mode, old_marker) and not final.windows(resume_edge, a, mode, old_marker)
+    for marker in new_markers:
+        assert final.windows(resume_edge, a, mode, marker)
+        assert not any(comm == marker for _, stacks in final.rows[:resume_edge] for comm, _, _ in stacks)
+    for start, probe, marker, elapsed in graph.one_shot:
+        _measured_weight(final.windows(start, probe, OFF, marker, require_kernel=True), elapsed)
+    assert final.rows[:len(graph.rows)] == graph.rows, 'already published records changed'
+    print(json.dumps({'check': 'profiler_lifecycle_filewriter', 'scheduler': scheduler,
+                      'native': a.workload.native_id, 'neighbour_native': b.workload.native_id,
+                      'collector': mode, 'job_id': a.job_id, 'attach_tokens': [first['applied_attach_token'],
+                                                                              second['applied_attach_token']],
+                      'reopened_after_exit': True, 'no_stream': True, 'old_wait_filtered': bool(wait_prefix),
+                      'marked_weights': {marker: sum(value for _, value in final.windows(0, a, mode, marker))
+                                         for marker in [old_marker, *new_markers]}, 'unit': MODES[mode][1]}), flush=True)

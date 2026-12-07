@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 
+struct Job;
 namespace joblens::flamegraph {
 
 // Owns one loaded mode. All methods are called by one collector lane. Map
@@ -14,7 +15,7 @@ namespace joblens::flamegraph {
 // perf/tracepoint links and map resources.
 class KernelCapture {
 public:
-    KernelCapture(const Options&, uint64_t ns_per_tick, ring_buffer_sample_fn, void* context);
+    KernelCapture(const Options&, uint64_t ns_per_tick, ring_buffer_sample_fn, void* context, bool timed = false);
     ~KernelCapture();
     KernelCapture(const KernelCapture&) = delete;
     KernelCapture& operator=(const KernelCapture&) = delete;
@@ -27,6 +28,14 @@ public:
     int remove_counters(uint64_t cookie);
     int read_counters(uint64_t cookie, jf_losses& out) const;
     int consume();
+    bool arm(uint64_t deadline_ns) noexcept;
+    void revoke() noexcept;
+    bool live() const noexcept;
+    bool quiet() const noexcept;
+    bool verified(const Job&) const;
+    bool pending() const;
+    bool ring_empty() const noexcept;
+    bool release_links() noexcept;
     size_t reclaim_pending(const std::function<bool(const jf_sample&)>& admitted);
 
 private:

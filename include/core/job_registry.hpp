@@ -51,6 +51,7 @@
 // in core/maintenance_config.hpp.
 struct MaintenanceConfig;
 namespace joblens::profile { class StreamWriter; struct Source; enum class Error; }
+namespace joblens::capture { class CaptureSessions; }
 
 // ---------------------------------------------------------------------------
 // Collection selection control (registry-owned)
@@ -257,7 +258,8 @@ public:
     std::optional<std::string> verifiedProfileExecution(const JobRecord& record) const;
     joblens::profile::Error withProfileExecution(
         const joblens::profile::Source& source,
-        const std::function<joblens::profile::Error()>& publish) const;
+        const std::function<joblens::profile::Error()>& publish,
+        const Job* frozen_membership = nullptr) const;
     std::shared_ptr<joblens::profile::StreamWriter> profileWriter() const;
 
     // --- Collection runtime seam ------------------------------------------
@@ -480,6 +482,7 @@ private:
     // a projection or a snapshot copy. Mutations publish under it briefly
     // after their durable commit; reads take it shared.
     mutable std::shared_mutex records_mtx_;
+    std::shared_ptr<joblens::capture::CaptureSessions> profile_sessions_; // guarded by records_mtx_
     std::weak_ptr<joblens::profile::StreamWriter> profile_writer_;  // guarded by records_mtx_
     std::string profile_db_uuid_;  // immutable after open
     static bool sameRecordExecution(const JobRecord& previous, const JobRecord& next);
@@ -533,7 +536,7 @@ private:
     enum class MergeKind { Observation, Refresh, Manual };
     UpsertResult mergeJobUpdate(const JobRecord& stored, const Job& observed,
                                 int64_t observed_at, JobRecord& updated_out,
-                                MergeKind kind);
+                                MergeKind kind, bool membership_reconciled = false);
     // Interpretation-only adapter access. Production assembles the complete
     // adapter set in buildAdapters(), so this resolves through adapters_; the
     // lazy cached build is the test-wiring / late-registration fallback only
@@ -697,6 +700,7 @@ private:
         RefreshResult evidence;
         int64_t first_seen_us = 0;
         ProcessIdentity manager;
+        uint64_t read_order = 0;
         bool has_pid_identity_evidence = false;
     };
     // Stable map key for one manager identity: the triple is what makes a pid
@@ -864,5 +868,5 @@ private:
     void attributionJobRemovePid(uint64_t job_id, pid_t pid) override;
     void attributionEnumerateJobs(const std::function<void(const Job&)>& fn) override;
     void attributionExitHint(pid_t pid) override;
-    std::string attributionCgroupPath(uint64_t job_id) override;
+    uint64_t attributionCgroupId(uint64_t job_id) override;
 };

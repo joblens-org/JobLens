@@ -227,6 +227,8 @@ add_custom_target(ebpf_objects ALL DEPENDS ${BPF_O_LIST})
 file(GLOB_RECURSE PROFILER_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/*.cpp")
 list(FILTER PROFILER_SOURCES EXCLUDE REGEX ".*/ebpf/.*")
 
+# Self-registering capture presets must be linked as object files: an archive
+# linker may discard a TU whose only entry point is its static initializer.
 add_executable(JobLens ${PROFILER_SOURCES})
 add_dependencies(JobLens ebpf_objects)
 foreach(feature UPROBE_LINK UPROBE_PERF USDT)

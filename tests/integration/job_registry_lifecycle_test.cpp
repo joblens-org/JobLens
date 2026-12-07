@@ -86,11 +86,9 @@ struct JobRegistryNamespaceTestAccess {
             throw std::runtime_error("namespace adoption: expected an update target");
         return target.record;
     }
-    // The path kernel attribution resolves for a record (KernelAttribution's
-    // Host seam): a non-empty answer is exactly what reaches cgroup2job.
-    static std::string attributionCgroupPath(JobRegistry& registry, uint64_t id)
+    static uint64_t attributionCgroupId(JobRegistry& registry, uint64_t id)
     {
-        return registry.attributionCgroupPath(id);
+        return registry.attributionCgroupId(id);
     }
     static nlohmann::json update(JobRegistry& registry, const JobRecord& target, const Job& job)
     {
@@ -322,10 +320,11 @@ void manual_condor_create_derives_execution_facts(const std::string& base)
     check(facts.starter_pid == 4801,
           "a manual create must derive the starter pid from the member's parent, got " +
               std::to_string(facts.starter_pid));
-    check(JobRegistryNamespaceTestAccess::attributionCgroupPath(registry, id) ==
-              facts.slots_cgroup_path,
-          "the kernel attribution path must see the derived cgroup "
-          "(cgroup2job write input)");
+    const auto* facts_adapter = registry.adapterNamed("condor");
+    check(facts_adapter && facts_adapter->cgroupPathOf(record->job) == facts.slots_cgroup_path &&
+              JobRegistryNamespaceTestAccess::attributionCgroupId(registry, id) ==
+                  facts_adapter->attributionCgroupId(record->job),
+          "the registry attribution seam must dispatch to the adapter's derived cgroup");
     check(registry.deinit(), "manual condor facts: deinit must succeed");
     pass_case("CONDOR-FACTS",
               "a manual condor create derives the starter pid and slot cgroup from "
@@ -579,7 +578,7 @@ void restored_slurm_record_completes_facts(const std::string& base, bool heartbe
         auto* adapter = const_cast<ISchedulerAdapter*>(registry.adapterNamed("slurm"));
         auto* watcher = adapter ? dynamic_cast<SlurmJobWatcher*>(&adapter->source()) : nullptr;
         check(watcher != nullptr, "slurm repair: Slurm adapter must work without discovery");
-        watcher->set_discovery_environment({proc.string(), cgroup.string(), {}});
+        watcher->set_discovery_environment({proc.string(), cgroup.string(), {}, true});
         write(proc / "93211/cmdline", "slurmstepd");
         write(proc / "93211/cgroup", "0::" + scope + "\n");
         write(proc / "93212/cgroup", "0::" + scope + "\n");

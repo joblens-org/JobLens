@@ -170,3 +170,29 @@ file_writer_config:
 # diag_io_config:
 #   options: {ops: [read, pread64], identity_mode: object, sample_every: 64, summary_ms: 1000}
 #   outputs: {text: [file_writer]}
+
+# Trusted-node pilot; independent of v1 live streaming and persistent selections.
+point_capture:
+  enabled: false
+  presets:
+    point-getrusage:
+      record: {schema: point_count/v1, kind: summary}
+    span-wall:
+      enabled: false
+      record: {schema: span_wall/v1, kind: sample}
+      params:
+        mode: function
+        target: {kind: function, module: {basename: libanalysis.so}, name: read_step}
+        pairing: strict
+    file-io:
+      enabled: false
+      record: {schema: file_io_sample/v1, kind: sample}
+      params: {ops: [pread64, pwrite64], identity_mode: fd_only, sample_every: 1, tail_us: null}
+    on-cpu:
+      enabled: false
+      record: {schema: job_cpu_flamegraph/v1, kind: sample}
+      params: {mode: oncpu, sample_hz: 49}
+    off-cpu:
+      enabled: false
+      record: {schema: job_cpu_flamegraph/v1, kind: sample}
+      params: {mode: offcpu, min_block_us: 1000, max_offcpu_per_cpu: 200}
