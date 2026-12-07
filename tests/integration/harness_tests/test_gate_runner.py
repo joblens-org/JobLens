@@ -173,6 +173,31 @@ def test_real_nonpackage_ordinary_export_preserves_default_destination(tmp_path)
     outputs = list((runtime / "joblens-output-logs").rglob("output.log"))
     assert len(outputs) == 1 and outputs[0].read_text() == "ordinary-output"
 
+
+def test_gate_requires_capture_nodes_from_selected_core_config(gate_setup):
+    preset, reports, commands = gate_setup
+    data = yaml.safe_load(preset.read_text())
+    capture_file = "test_cases/test_agent_profiler_captures.py"
+    data["tests"]["capture_contracts"] = True
+    data["joblens"]["core_config"] = "core.yaml"
+    data["schedulers"] = {"htcondor": {"enabled": True}, "slurm": {"enabled": True}}
+    preset.write_text(yaml.safe_dump(data))
+    (preset.parent / "core.yaml").write_text(yaml.safe_dump({"point_capture": {
+        "enabled": True, "presets": {
+            "future": {"params": {}, "record": {"schema": "future/v1", "kind": "event"}},
+            "paused": {"enabled": False},
+        }}}))
+    (preset.parent / capture_file).write_text(
+        'import pytest\n@pytest.mark.parametrize("scheduler", ["condor-future", "slurm-future"])\n'
+        'def test_agent_profiler_capture(scheduler): pass\n')
+    run_preset.run_preset("fixture", gate=True, report_dir=reports)
+    nodes = [CASE, *(f"{capture_file}::test_agent_profiler_capture[{s}-future]" for s in ("condor", "slurm"))]
+    result = verdict(reports)
+    assert result["required_cases"] == nodes
+    assert result["case_outcomes"] == dict.fromkeys(nodes, "passed")
+    invocation = next(args for args, _, _ in commands if isinstance(args, list) and "pytest" in args)
+    assert invocation[-len(nodes):] == nodes
+
 @pytest.mark.parametrize("preflight", [False, "exception"])
 def test_preflight_failure_is_nonzero_and_leaves_verdict_after_cleanup(gate_setup, monkeypatch, preflight):
     _, reports, commands = gate_setup

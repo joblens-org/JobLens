@@ -157,7 +157,9 @@ def test_start_requires_every_field(node, field):
         ("JobID", 42), ("JobID", "0"), ("JobID", "000"), ("JobID", "-1"), ("JobID", "+1"),
         ("JobID", " 1"), ("JobID", "١"), ("JobID", "18446744073709551616"),
         ("execution_id", "a" * 63), ("execution_id", "A" * 64), ("execution_id", "g" * 64),
-        ("preset", "arbitrary"),
+        ("preset", None), ("preset", []), ("preset", ""), ("preset", "9probe"),
+        ("preset", "-probe"), ("preset", "Probe"), ("preset", "probe_name"),
+        ("preset", "probe/name"), ("preset", "probe\n"), ("preset", "é"), ("preset", "a" * 65),
         ("duration_ms", 99), ("duration_ms", 60001), ("duration_ms", "100"),
         ("duration_ms", 100.0), ("duration_ms", True),
         ("request_id", ""), ("request_id", "x" * 65), ("request_id", "with spaces"),
@@ -419,8 +421,8 @@ def test_follow_reader_quota_is_reusable_after_disconnect_without_mutating_captu
     assert {call.args[0] for call in core.call_args_list} == {"captures/records"}
 
 
-@pytest.mark.parametrize("preset", ["span-wall", "file-io", "on-cpu", "off-cpu"])
-def test_preconfigured_profiler_capture_starts_via_shared_rpc(node, preset):
+@pytest.mark.parametrize("preset", ["span-wall", "file-io", "on-cpu", "off-cpu", "site-probe-2", "z", "a" * 64])
+def test_core_configured_preset_starts_via_shared_rpc(node, preset):
     app, core = node
     capture = {"id": CAPTURE_ID, "preset": preset, "phase": "pending"}
     core.return_value = {"status": "ok", "capture": capture}
@@ -431,10 +433,15 @@ def test_preconfigured_profiler_capture_starts_via_shared_rpc(node, preset):
     core.assert_called_once_with("captures/start", target, None)
 
 
-def test_known_but_unconfigured_preset_is_not_runnable(node):
+@pytest.mark.parametrize("preset,code,status,message", [
+    ("unknown-site-probe", "invalid_request", 400, "unknown preset"),
+    ("disabled-site-probe", "capture_preset_unconfigured", 409, "not enabled on this node"),
+])
+def test_core_decides_if_a_well_formed_preset_can_run(node, preset, code, status, message):
     app, core = node
-    target = {**TARGET, "preset": "span-wall"}
-    core.return_value = {"status": "error", "code": "capture_preset_unconfigured", "msg": "not enabled on this node"}
+    target = {**TARGET, "preset": preset}
+    core.return_value = {"status": "error", "code": code, "msg": message}
     response = app.test_client().post(BASE, json=target, headers=AUTH)
-    _expect_error(response, 409, "capture_preset_unconfigured")
+    _expect_error(response, status, code)
+    assert response.json["message"] == message
     core.assert_called_once_with("captures/start", target, None)

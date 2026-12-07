@@ -36,9 +36,8 @@ _DECIMAL = re.compile(r"[0-9]{1,20}")
 _EXECUTION_ID = re.compile(r"[0-9a-f]{64}")
 _CAPTURE_ID = re.compile(r"[0-9a-f]{32}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PRESET_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _START_FIELDS = {"JobID", "execution_id", "preset", "duration_ms", "request_id"}
-_POINT_PRESET = "point-getrusage"
-_PRESETS = (_POINT_PRESET, "span-wall", "file-io", "on-cpu", "off-cpu")
 _FOLLOW_POLL_SECONDS = 0.25
 _FOLLOW_HEARTBEAT_SECONDS = 4.0
 _FOLLOW_LIFETIME_SECONDS = 75.0
@@ -86,7 +85,7 @@ def _valid_start(payload):
         and payload.keys() == _START_FIELDS
         and _is_u64(payload["JobID"], minimum=1)  # 0 is the system sentinel.
         and _matches(payload["execution_id"], _EXECUTION_ID)
-        and payload["preset"] in _PRESETS
+        and _matches(payload["preset"], _PRESET_NAME)
         and type(payload["duration_ms"]) is int
         and 100 <= payload["duration_ms"] <= 60000
         and _matches(payload["request_id"], _REQUEST_ID)
@@ -179,7 +178,8 @@ def register_point_capture(app, core_rpc):
             payload = None
         if not _valid_start(payload):
             return _error(400, "invalid_request", "Invalid profiler capture request")
-        return forward("captures/start", payload, success=202 if payload["preset"] == _POINT_PRESET else 200)
+        # Preserve the original point pilot's HTTP status. Core resolves all preset names.
+        return forward("captures/start", payload, success=202 if payload["preset"] == "point-getrusage" else 200)
 
     @routes.route("/<capture_id>", methods=["GET", "DELETE"])
     def detail(capture_id):

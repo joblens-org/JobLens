@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "core/rpc/point_capture_rpc.hpp"
 
-#include "collector/profile_session.hpp"
-#include "collector/job_flamegraph_profile.hpp"
+#include "collector/capture_preset.hpp"
+#include "collector/profile_runtime.hpp"
 #include "common/local_rpc.hpp"
 #include "common/utils.hpp"
 #include "core/rpc/rpc_common.hpp"
-#include "ebpf/profile_point.h"
 #include "writer/stream_writer.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <charconv>
 #include <condition_variable>
-#include <limits>
 #include <map>
 #include <mutex>
 #include <openssl/rand.h>
@@ -25,41 +22,8 @@ namespace {
 using nlohmann::json;
 using joblens::rpc::error_payload;
 using joblens::profile::Error;
-using ::profile::BpfCapture;
 using ::profile::monotonicNs;
-using ::profile::Window;
 
-constexpr std::string_view point_preset = "point-getrusage";
-constexpr std::array<std::string_view, 4> extra_presets{"span-wall", "file-io", "on-cpu", "off-cpu"};
-using Recipe = std::variant<::profile::SpanOptions, ::profile::FileIOOptions, flamegraph::Options>;
-using Recipes = std::map<std::string, Recipe>;
-
-Recipes configuredPresets(const nlohmann::json& config) {
-    Recipes recipes;
-    auto allowed = config.find("presets");
-    if (allowed == config.end() || !allowed->is_object()) return recipes;
-    for (const auto name : extra_presets) {
-        auto options = allowed->find(std::string(name));
-        if (options == allowed->end()) continue;
-        try {
-            if (name == "span-wall") {
-                auto opts = std::get<::profile::SpanOptions>(::profile::parseOptions("SpanWallCollector", *options));
-                if (opts.pairing != ::profile::Pairing::Strict) throw std::invalid_argument("strict spans required");
-                recipes.emplace(name, std::move(opts));
-            } else if (name == "file-io") {
-                recipes.emplace(name, std::get<::profile::FileIOOptions>(::profile::parseOptions("FileIOSampleCollector", *options)));
-            } else {
-                auto opts = flamegraph::Options::parse(*options);
-                if ((name == "on-cpu") != (opts.mode == flamegraph::Mode::OnCpu))
-                    throw std::invalid_argument("preset does not match flamegraph mode");
-                recipes.emplace(name, opts);
-            }
-        } catch (const std::exception&) {
-            spdlog::warn("Profile capture preset '{}' has invalid node configuration; disabled", name);
-        }
-    }
-    return recipes;
-}
 constexpr uint64_t second = 1000000000ULL;
 constexpr uint64_t ttl_ns = 300 * second;
 constexpr uint64_t drain_ns = second / 2;
@@ -116,6 +80,8 @@ const char* stateName(Phase phase) {
 // bank; stop may revoke admission concurrently. The receipt mutex does not
 // cover procfs, attach, map reads or link destruction.
 struct Row {
+    explicit Row(const ConfiguredPreset& recipe) : recipe(recipe) {}
+    const ConfiguredPreset& recipe;  // owned by the immutable session config
     std::string id;
     std::string request;
     std::string execution;
@@ -131,7 +97,7 @@ struct Row {
     std::unique_ptr<Producer> probe;
     // Worker-only fields.
     std::optional<Job> frozen;
-    uint64_t next_bank = 0, next_check = 0;
+    uint64_t next_report = 0, next_check = 0;
 };
 
 json receipt(const Row& r) {
@@ -148,42 +114,11 @@ json receipt(const Row& r) {
             {"last_seq",std::to_string(r.records.size())}};
 }
 
-json readCount(BpfCapture& probe, const Window& w) {
-    std::array<uint64_t, PROFILE_MAX_MEMBERS> totals{};
-    for (const auto& cpu : probe.readBank<profile_point_stats>(w.bank)) {
-        for (size_t i = 0; i < probe.members().size(); ++i) {
-            if (UINT64_MAX - totals[i] < cpu.hits[i]) throw std::overflow_error("PointCount overflow");
-            totals[i] += cpu.hits[i];
-        }
-    }
-    auto groups = json::array();
-    for (size_t i = 0; i < probe.members().size(); ++i) {
-        const auto& p = probe.members()[i];
-        groups.push_back({{"member", {{"tgid",p.pid}, {"start_ticks",std::to_string(p.start_ticks)}}},
-                          {"hits",std::to_string(totals[i])}});
-    }
-    return {{"schema","point_count/v1"},{"kind","summary"},{"target",{{"kind","syscall"},{"name","getrusage"}}},
-            {"groups", std::move(groups)}, {"window_seq",std::to_string(w.seq)},
-            {"coverage_scope","verified_members_only"},
-            {"kernel_quality_flags",std::to_string(probe.issues())},
-            {"observed_begin_ns",std::to_string(w.begin_earliest_ns)},
-            {"observed_end_ns",std::to_string(w.end_ns)}};
-}
-class PointProducer final : public BankProducer {
-public:
-    using BankProducer::BankProducer;
-    Batch read(const std::optional<Window>& window, bool final, bool) override {
-        Batch out;
-        if (window) out.records.push_back(readCount(*probe_, *window));
-        out.finished = out.tail_complete = final && probe_->tailRead();
-        return out;
-    }
-};
 } // namespace
 
 class CaptureSessions {
 public:
-    CaptureSessions(JobRegistry& registry, Recipes recipes)
+    CaptureSessions(JobRegistry& registry, Presets recipes)
         : registry_(registry), recipes_(std::move(recipes)), worker_([this]{ run(); }) {}
     ~CaptureSessions() { shutdown(); }
 
@@ -217,13 +152,14 @@ public:
         const auto preset = getText(args,"preset");
         const auto duration = args.find("duration_ms");
         if (!job || !*job || is_reserved_job_id(*job) || !hex(exec,64) || !idempotencyKey(key) ||
-            (preset != point_preset && std::find(extra_presets.begin(), extra_presets.end(), preset) == extra_presets.end()) || duration == args.end() || !duration->is_number_integer() ||
+            !registeredPreset(preset) || duration == args.end() || !duration->is_number_integer() ||
             *duration < 100 || *duration > 60000) return bad();
         // Check numeric representation explicitly: wrapped unsigned values
         // must not be accepted by signed get().
         const auto ms = duration->get<uint64_t>();
         if (ms < 100 || ms > 60000) return bad();
-        if (preset != point_preset && !recipes_.count(preset))
+        const auto recipe = recipes_.find(preset);
+        if (recipe == recipes_.end())
             return error_payload("capture_preset_unconfigured", "preset is not configured on this node");
         const auto nanos = ms * 1000000ULL;
         {
@@ -231,7 +167,7 @@ public:
             purgeExpired(monotonicNs());
             if (auto match = replay(key,*job,exec,preset,nanos); !match.is_null()) return match;
         }
-        auto r = std::make_shared<Row>();
+        auto r = std::make_shared<Row>(recipe->second);
         r->id = newId(); r->request = key; r->job = *job; r->execution = exec; r->preset = preset; r->duration = nanos;
         r->queued = monotonicNs();
         json response;
@@ -338,13 +274,7 @@ private:
         if (std::any_of(pid_identities_of(job).begin(), pid_identities_of(job).end(),
                         [](const auto& p) { return !p.complete(); }))
             throw ::profile::CaptureError("not_bound", "profile member identity is incomplete");
-        const auto generation = ++generation_;
-        if (r.preset == point_preset)
-            return std::make_unique<PointProducer>(::profile::prepareGetrusage(job, generation));
-        const auto& recipe = recipes_.at(r.preset);
-        if (const auto* opts = std::get_if<::profile::SpanOptions>(&recipe)) return makeSpanProducer(job, generation, *opts);
-        if (const auto* opts = std::get_if<::profile::FileIOOptions>(&recipe)) return makeIoProducer(job, generation, *opts);
-        return makeFlameProducer(job, std::get<flamegraph::Options>(recipe));
+        return r.recipe.create(job, ++generation_);
     }
 
     void prepare(Row& r) {
@@ -353,6 +283,7 @@ private:
         const auto expected = record ? registry_.verifiedProfileExecution(*record) : std::nullopt;
         if (!expected || *expected != r.execution) throw ::profile::CaptureError("identity","execution changed");
         auto probe = makeProducer(r, record->job);
+        if (!probe) throw ::profile::CaptureError("not_bound", "preset returned no producer");
         r.frozen = record->job;
         const auto armed = registry_.withProfileExecution({r.job,r.execution,r.preset}, [&] {
             std::lock_guard lock(mu_);
@@ -360,7 +291,7 @@ private:
             if (!probe->arm(r.duration)) return Error::Unavailable;
             const auto bounds = probe->bounds();
             r.first = bounds.earliest; r.started = bounds.latest; r.deadline = bounds.deadline;
-            r.next_bank = r.started + second; r.next_check = r.started + second / 4;
+            r.next_report = r.started + second; r.next_check = r.started + second / 4;
             r.probe = std::move(probe); r.phase = Phase::Running;
             return Error::None;
         }, &*r.frozen);
@@ -369,8 +300,18 @@ private:
 
     bool append(Row& r, Batch& batch) {
         // Bound serialization outside both the registry and receipt locks.
-        const auto oversized = [&](const json& record) { return record.dump().size() + 256 > max_record_bytes; };
-        auto first_discard = std::remove_if(batch.records.begin(), batch.records.end(), oversized);
+        // Producer payloads may omit the envelope. A shared collector helper
+        // that already wrote it must agree with the configured contract.
+        for (auto& record : batch.records) {
+            if (!r.recipe.record.apply(record)) {
+                record = nullptr;
+                batch.faults |= invalid_observation;
+            }
+        }
+        const auto discard = [](const json& record) {
+            return record.is_null() || record.dump().size() + 256 > max_record_bytes;
+        };
+        auto first_discard = std::remove_if(batch.records.begin(), batch.records.end(), discard);
         const bool dropped = first_discard != batch.records.end();
         if (dropped) {
             batch.records.erase(first_discard, batch.records.end());
@@ -427,22 +368,23 @@ private:
                 if (registry_.withProfileExecution({r.job,r.execution,r.preset},
                         []{return Error::None;}, &*r.frozen) != Error::None) reason = "target_ended_or_changed";
             }
-            const bool periodic = now >= r.next_bank;
-            std::optional<Window> window;
+            const bool periodic = now >= r.next_report;
+            auto* banks = dynamic_cast<WindowRotation*>(probe);
             {
                 std::lock_guard lock(mu_);
                 if (r.phase != Phase::Running) return;
                 if (reason) { stopAdmission(r, reason); return; }
-                if (periodic) window = probe->rotate(false, 0);
+                if (periodic && banks) banks->rotate(false, 0);
             }
-            auto batch = probe->read(window, false, periodic);
-            if (window || batch.report_flushed)
-                r.next_bank = now + second;
+            auto batch = probe->drain(false, periodic);
+            if (batch.report_flushed)
+                r.next_report = now + second;
             append(r, batch);
             return;
         }
         if (!probe || !now || now >= limit) { finish(r, false); return; }
-        auto batch = probe->read(probe->rotate(true, cutoff), true, true);
+        if (auto* banks = dynamic_cast<WindowRotation*>(probe)) banks->rotate(true, cutoff);
+        auto batch = probe->drain(true, true);
         const bool stored = append(r, batch);
         if (batch.finished || !stored) finish(r, stored && batch.tail_complete);
     }
@@ -473,7 +415,7 @@ private:
     }
 
     JobRegistry& registry_;
-    const Recipes recipes_;
+    const Presets recipes_;
     std::mutex mu_;
     std::condition_variable cv_;
     std::map<std::string,std::shared_ptr<Row>> rows_;

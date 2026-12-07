@@ -13,7 +13,8 @@
  * limitations under the License. */
 #include "collector/point_count_collector.hpp"
 
-#include "collector/profile_runtime.hpp"
+#include "collector/bank_producer.hpp"
+#include "collector/capture_preset.hpp"
 #include "collector/profile_targets.hpp"
 #include "core/collector_registry.hpp"
 #include "ebpf/profile_point.h"
@@ -148,9 +149,8 @@ bool add(uint64_t& sum, uint64_t value)
     sum += value;
     return true;
 }
-} // namespace
 
-std::shared_ptr<profile::BpfCapture> profile::prepareGetrusage(const Job& job, uint64_t generation)
+std::shared_ptr<BpfCapture> prepareGetrusage(const Job& job, uint64_t generation)
 {
     const auto& members = pid_identities_of(job);
     if (std::any_of(members.begin(), members.end(), [](const auto& member) { return !member.complete(); }))
@@ -161,6 +161,56 @@ std::shared_ptr<profile::BpfCapture> profile::prepareGetrusage(const Job& job, u
     probe->prepare(job);
     return probe;
 }
+} // namespace
+
+namespace joblens::capture {
+namespace {
+using nlohmann::json;
+using ::profile::Window;
+using ::profile::BpfCapture;
+
+json readCount(BpfCapture& probe, const Window& w) {
+    std::array<uint64_t, PROFILE_MAX_MEMBERS> totals{};
+    for (const auto& cpu : probe.readBank<profile_point_stats>(w.bank)) {
+        for (size_t i = 0; i < probe.members().size(); ++i) {
+            if (UINT64_MAX - totals[i] < cpu.hits[i]) throw std::overflow_error("PointCount overflow");
+            totals[i] += cpu.hits[i];
+        }
+    }
+    auto groups = json::array();
+    for (size_t i = 0; i < probe.members().size(); ++i) {
+        const auto& p = probe.members()[i];
+        groups.push_back({{"member", {{"tgid",p.pid}, {"start_ticks",std::to_string(p.start_ticks)}}},
+                          {"hits",std::to_string(totals[i])}});
+    }
+    return {{"target",{{"kind","syscall"},{"name","getrusage"}}},
+            {"groups", std::move(groups)}, {"window_seq",std::to_string(w.seq)},
+            {"coverage_scope","verified_members_only"},
+            {"kernel_quality_flags",std::to_string(probe.issues())},
+            {"observed_begin_ns",std::to_string(w.begin_earliest_ns)},
+            {"observed_end_ns",std::to_string(w.end_ns)}};
+}
+class PointProducer final : public BankProducer {
+public:
+    using BankProducer::BankProducer;
+    Batch readWindow(const std::optional<Window>& window, bool final) override {
+        Batch out;
+        if (window) out.records.push_back(readCount(*probe_, *window));
+        out.finished = out.tail_complete = final && probe_->tailRead();
+        return out;
+    }
+};
+
+ProducerFactory configurePoint(const json& params, const RecordShape&) {
+    if (!params.empty()) throw std::invalid_argument("point-getrusage takes no parameters");
+    return [](const Job& job, uint64_t generation) {
+        return std::make_unique<PointProducer>(prepareGetrusage(job, generation));
+    };
+}
+
+const PresetRegistration pointPreset{"point-getrusage", {{schema, "summary"}}, configurePoint};
+} // namespace
+} // namespace joblens::capture
 
 PointCountCollector::PointCountCollector() = default;
 PointCountCollector::~PointCountCollector() { deinit(); }

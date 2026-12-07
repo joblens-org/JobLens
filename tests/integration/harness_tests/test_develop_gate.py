@@ -381,13 +381,20 @@ def test_artifact_accepts_readonly_checkout_using_external_git_common_dir(repo, 
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("damage", [None, "missing-case", "bad-nevra", "cleanup", "skip"])
+@pytest.mark.parametrize("damage", [None, "missing-case", "missing-capture", "bad-nevra", "cleanup", "skip"])
 def test_vm_record_requires_exact_reports_and_matching_installed_package(repo, tmp_path, rpm_file, damage):
     plan, evidence, _ = passing_run(repo, tmp_path, rpm_file)
     data = json.loads(plan.read_text())
     preset = repo[0] / "tests/integration/presets/manual.yaml"
     case = "test_cases/test_example.py::test_works"
-    preset.write_text(yaml.safe_dump({"tests": {"required_cases": [case]}}))
+    # A new capture can arrive without changing the VM preset. Even a verdict
+    # and JUnit that agree with each other must account for that Core config.
+    preset.write_text(yaml.safe_dump({"tests": {"required_cases": [case], "capture_contracts": True},
+                                      "schedulers": {"htcondor": {"enabled": True}},
+                                      "joblens": {"core_config": "presets/core.yaml"}}))
+    (preset.parent / "core.yaml").write_text(yaml.safe_dump({"point_capture": {"enabled": True, "presets": {
+        "future": {"params": {}, "record": {"schema": "future/v1", "kind": "event"}}}}}))
+    capture_case = "test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[condor-future]"
     # The preset is part of the candidate: record its contents in that
     # fixture candidate, then regenerate the plan and RPM manifest SHA.
     sha = commit(repo[0], "preset")
@@ -405,9 +412,11 @@ def test_vm_record_requires_exact_reports_and_matching_installed_package(repo, t
     report.mkdir(parents=True)
     verdict = {"preset": "manual", "candidate_sha": sha, "rpm_sha256": manifest["rpm_sha256"],
                "installed_nevra": manifest["rpm_nevra"], "worker_kernel": "5.14.0", "result": "PASS",
-               "required_cases": [case], "cleanup_failed": False}
+               "required_cases": [case, capture_case], "cleanup_failed": False}
     if damage == "missing-case":
         verdict["required_cases"] = []
+    elif damage == "missing-capture":
+        verdict["required_cases"] = [case]
     elif damage == "bad-nevra":
         verdict["installed_nevra"] = "joblens-0:wrong"
     elif damage == "cleanup":
@@ -415,7 +424,10 @@ def test_vm_record_requires_exact_reports_and_matching_installed_package(repo, t
     (report / "verdict.json").write_text(json.dumps(verdict))
     (report / "pytest.log").write_text("one test\n")
     skipped = "<skipped/>" if damage == "skip" else ""
-    (report / "junit.xml").write_text(f'<testsuite tests="1"><testcase classname="test_cases.test_example" name="test_works">{skipped}</testcase></testsuite>')
+    rows = [f'<testcase classname="test_cases.test_example" name="test_works">{skipped}</testcase>']
+    if damage != "missing-capture":
+        rows.append('<testcase classname="test_cases.test_agent_profiler_captures" name="test_agent_profiler_capture[condor-future]"/>')
+    (report / "junit.xml").write_text(f'<testsuite tests="{len(rows)}">{"".join(rows)}</testsuite>')
     output = tmp_path / "vm-record.json"
     result = cli(repo[0], "vm-record", "--plan", plan, "--package-dir", evidence / "candidate",
                  "--report-dir", report.parent, "--check-id", "vm.manual", "--output", output)

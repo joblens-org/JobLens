@@ -260,7 +260,7 @@ tests:
 
 ### 7.2 `tests.required_cases` — 严格门禁必跑节点
 
-普通诊断模式可省略；`--gate` 必须提供非空、无重复的列表，元素为本仓库
+普通诊断模式可省略；`--gate` 的最终清单必须非空且无重复，元素为本仓库
 `tests/integration/test_cases/test_*.py::test_*` 的精确 pytest node ID。参数化用例
 必须显式写出参数 ID。文件必须存在且不能通过符号链接越出 `test_cases/`。
 
@@ -272,8 +272,12 @@ tests:
     - test_cases/test_example.py::test_scenario[slurm]
 ```
 
-示例仅说明协议，不是已验收的 VM 场景。现有三个 preset 尚无 `required_cases`，
-不得以这些未就绪 preset 的普通运行结果替代严格门禁。
+内核归因预设另设 `tests.capture_contracts: true`。runner 读取本次部署的
+`joblens.core_config`，将已启用的每个 `point_capture.presets` 条目与已启用的
+调度器配对，追加精确的 Agent capture 节点。条目未写 `enabled` 视为启用；
+`record.schema` 和 `record.kind` 是该节点对真实结果的预期。不要在
+`required_cases` 重复列出这些节点。发布门禁从候选配置独立重算相同清单，
+空结果、缺少结果或与声明不匹配的记录都不能通过。
 
 ```bash
 python3 tests/integration/run_preset.py alm9-default --gate --report-dir /path/to/reports

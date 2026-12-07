@@ -17,7 +17,8 @@
 #include "collector/profile_io_ring.hpp"
 #include "collector/profile_io_trace.hpp"
 #include "collector/profile_runtime.hpp"
-#include "collector/profile_session.hpp"
+#include "collector/bank_producer.hpp"
+#include "collector/capture_preset.hpp"
 #include "core/collector_execution_context.hpp"
 #include "core/collector_registry.hpp"
 #include "ebpf/profile_observation.h"
@@ -390,7 +391,7 @@ public:
     IoProducer(std::shared_ptr<IoCapture> probe, const Job& job, const FileIOOptions& options)
         : BankProducer(probe), io_(*probe), view_{job, io_.generation(), {}, "observed", {}}, options_(options) {}
 
-    Batch read(const std::optional<Window>& window, bool final, bool) override {
+    Batch readWindow(const std::optional<Window>& window, bool final) override {
         Batch out;
         if (window) {
             const char* backend = io_.object_mode ? "syscall_vfs_fentry" : "syscall_fd_only";
@@ -451,14 +452,18 @@ private:
     bool lost_ = false;
     std::optional<unsigned long> final_pos_;
 };
-} // namespace
 
-std::unique_ptr<Producer> makeIoProducer(const Job& job, uint64_t generation, const FileIOOptions& options)
-{
-    auto probe = IoCapture::open(job, generation, options, nullptr);
-    probe->prepare(job);
-    return std::make_unique<IoProducer>(std::move(probe), job, options);
+ProducerFactory configureIo(const json& params, const RecordShape&) {
+    const auto options = std::get<FileIOOptions>(parseOptions("FileIOSampleCollector", params));
+    return [options](const Job& job, uint64_t generation) {
+        auto probe = IoCapture::open(job, generation, options, nullptr);
+        probe->prepare(job);
+        return std::make_unique<IoProducer>(std::move(probe), job, options);
+    };
 }
+
+const PresetRegistration preset{"file-io", {{std::string(schema), "sample"}}, configureIo, LegacyOptions::Flat};
+} // namespace
 } // namespace joblens::capture
 
 struct FileIOSampleCollector::Impl {

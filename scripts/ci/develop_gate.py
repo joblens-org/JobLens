@@ -258,7 +258,7 @@ def verify(root, plan_file, needs, evidence_dir):
 
 def vm_record(root, plan_file, package_dir, report_root, identifier, output):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/integration"))
-    from gate_evidence import require_passing_cases
+    from gate_evidence import require_passing_cases, required_cases
 
     raw = plan_file.read_bytes()
     plan = json.loads(raw, object_pairs_hook=unique_pairs)
@@ -283,7 +283,7 @@ def vm_record(root, plan_file, package_dir, report_root, identifier, output):
     from gate_catalog import UniqueLoader
     import yaml
     data = yaml.load((root / "tests/integration/presets" / (preset + ".yaml")).read_text(), Loader=UniqueLoader)
-    required = data["tests"]["required_cases"]
+    required = required_cases(data, root / "tests/integration")
     if verdict.get("required_cases") != required:
         raise ValueError("VM required case list mismatch")
     require_passing_cases(report / "junit.xml", required)

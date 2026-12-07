@@ -91,6 +91,7 @@ _preset = _load_preset_env()
 # ── 4. 主机常量 (从 .runtime/preset_env.json 加载) ────────────────────────
 
 PRESET_NAME = _preset["preset_name"]
+CAPTURE_CASES = _preset.get("capture_cases", [])
 
 CONTROLLER_HOST = _preset["controller"]["host"]
 WORKER_HOST = _preset["worker"]["host"]

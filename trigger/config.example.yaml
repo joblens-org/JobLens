@@ -61,8 +61,7 @@ email_notifier:
   sender_email: ""                 # Sender email, set by EMAIL_SENDER env var
   recipients: []                   # Recipient list (comma-separated), set by EMAIL_RECIPIENTS env var
 
-# Trusted-node pilot; independent of v1 live streaming and persistent selections.
-# Trusted-node pilot only; never enable with a public listener. Core owns the
-# point-getrusage, span-wall, file-io, on-cpu and off-cpu preset configuration.
+# Trusted-node pilot only; never enable with a public listener. Core configures
+# the available presets. Independent of v1 live streaming and persistent selections.
 point_capture:
   enabled: false

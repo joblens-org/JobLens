@@ -4,20 +4,18 @@ import uuid
 from contextlib import ExitStack
 
 import pytest
+from capture_cases import CaptureCase, validate_records
 import utils
 from profile_lifecycle import assert_no_profile_readers, verified_execution, wait_for_retired_execution
 from test_cases.test_job_flamegraph_flow import Probe, _expect_members, flamegraph_elf  # noqa: F401
-from test_cases.test_point_capture_flow import CAPTURES, _find, _live_job, _ok, _receipt
+from test_cases.test_point_capture_flow import CAPTURES, _count, _find, _finish_job, _live_job, _ok, _receipt
 from test_cases.test_point_capture_follow import _FollowReader
 from test_cases.test_profile_collectors import (
     _alive, _core_resources, _identity, _json_file, _root, _start_neighbour,
     _worker_now_ns, _submit, _pair, Workload, WORKLOAD,
 )
 
-PRESETS = ('span-wall', 'file-io', 'on-cpu', 'off-cpu')
-SCHEMAS = dict(zip(PRESETS, ('span_wall/v1', 'file_io_sample/v1', 'job_cpu_flamegraph/v1', 'job_cpu_flamegraph/v1')))
-PARAMS = [(scheduler, preset) for scheduler in ('condor', 'slurm') for preset in PRESETS]
-IDS = [f'{scheduler}-{preset}' for scheduler, preset in PARAMS]
+CASES = [CaptureCase(**case) for case in utils.CAPTURE_CASES]
 LIMIT_NS = 1_000_000_000
 
 
@@ -41,14 +39,18 @@ def _selection(api, path):
     return tuple(row[k] for k in ('mode', 'desired_collectors', 'applied_collectors', 'applied_attach_token'))
 
 
-def _arm(api, path, execution, preset, cleanup, *, duration=60000):
+def _arm(api, path, execution, preset, cleanup, *, duration=60000, status=200):
     body = {'JobID': path.rsplit('/', 1)[1], 'execution_id': execution, 'preset': preset,
             'duration_ms': duration, 'request_id': uuid.uuid4().hex}
-    row = _ok(api.post_json(CAPTURES, body))['capture']
+    response = api.post_json(CAPTURES, body)
+    assert response.status_code == status, (
+        f"could not start configured preset {preset!r}; check the deployed Core registration and "
+        f"point_capture.presets entry: HTTP {response.status_code} {response.text}")
+    row = _ok(response, status)['capture']
     cid = row['id']
     cleanup.callback(api.delete, f'{CAPTURES}/{cid}')
     assert row['preset'] == preset
-    assert _ok(api.post_json(CAPTURES, body))['capture']['id'] == cid
+    assert _ok(api.post_json(CAPTURES, body), status)['capture']['id'] == cid
     ready = utils.wait_phase(f'{preset} kernel armed', lambda: _find(api, cid, 'running'), 10)
     first, latest, expiry = [int(ready[k]) for k in ('begin_earliest_ns', 'begin_latest_ns', 'deadline_ns')]
     assert 0 < first <= latest < expiry and expiry - first == duration * 1_000_000
@@ -65,16 +67,13 @@ def _stacks(row):
     return stacks
 
 
-def _validate_rows(rows, cid, job_id, preset, receipt):
-    for i, row in enumerate(rows, 1):
-        assert (row['capture_id'], row['job_id'], int(row['seq'])) == (cid, job_id, i), row
-        assert (row['kind'], row['schema']) == ('sample', SCHEMAS[preset]), row
-        limit = receipt.get('stop_bound_ns') or receipt['deadline_ns']
-        assert int(receipt['begin_earliest_ns']) <= int(row['observed_begin_ns']) <= int(row['observed_end_ns']) <= int(limit)
-        if preset in ('on-cpu', 'off-cpu'):
-            assert (row['mode'], row['unit']) == (('oncpu', 'samples') if preset == 'on-cpu' else ('offcpu', 'nanoseconds'))
-            _stacks(row)  # No positive-empty stack record.
-        else:
+def _validate_rows(rows, cid, job_id, case, receipt):
+    validate_records(rows, case, cid, job_id, receipt)
+    for row in rows:
+        if case.preset in ('on-cpu', 'off-cpu'):
+            assert (row['mode'], row['unit']) == (('oncpu', 'samples') if case.preset == 'on-cpu' else ('offcpu', 'nanoseconds'))
+            _stacks(row)
+        elif case.preset in ('span-wall', 'file-io'):
             assert row['begin_ns'] == row['observed_begin_ns'] and row['end_ns'] == row['observed_end_ns']
 
 
@@ -127,13 +126,13 @@ def _match_truth(rows, kind, truth):
     return fits
 
 
-def _attach_flow(api, worker, spool, cid, job_id, preset, work, assert_data, partial_stop=None):
+def _attach_flow(api, worker, spool, cid, job_id, case, work, assert_data, partial_stop=None):
     # Start collecting with no reader; only then begin the first replay.
     truth0 = work(0)
     backlog = utils.wait_phase('positive backlog before a reader exists', lambda: assert_data(_paged(api, cid), truth0), 10)
     with _FollowReader(worker, spool, cid) as reader:
         utils.wait_phase('read initial backlog', lambda: assert_data(reader.read(), truth0), 10)
-        assert reader.meta['preset'] == preset and reader.meta['JobID'] == job_id
+        assert reader.meta['preset'] == case.preset and reader.meta['JobID'] == job_id
         assert reader.meta['phase'] == 'running' and backlog == assert_data(reader.records, truth0)
         old_high = int(reader.meta['last_seq'])
         truth1 = work(1)
@@ -162,7 +161,7 @@ def _attach_flow(api, worker, spool, cid, job_id, preset, work, assert_data, par
             assert end['coverage_state'] == 'partial' and not end['tail_complete']
         all_rows = _paged(api, cid)
         assert all_rows == reader.records + next_reader.records
-        _validate_rows(all_rows, cid, job_id, preset, end)
+        _validate_rows(all_rows, cid, job_id, case, end)
         for truth in (truth0, truth1, truth2):
             assert assert_data(all_rows, truth)
     return cursor, end, all_rows
@@ -184,21 +183,52 @@ def _protected_scope(worker, request):
     return path
 
 
-@pytest.mark.parametrize('scheduler,preset', PARAMS, ids=IDS)
-def test_agent_profiler_capture(scheduler, preset, controller, worker, joblens_api, integration_root, tmp_path,
-                                flamegraph_elf, request):
+@pytest.mark.parametrize('case', CASES, ids=[case.id for case in CASES])
+def test_agent_profiler_capture(case, controller, worker, joblens_api, integration_root, tmp_path, request):
     api = joblens_api
     tracker = assert_no_profile_readers(worker)
     spool = _protected_scope(worker, request)
-    if preset in ('span-wall', 'file-io'):
-        with _live_job(scheduler, controller, worker, api, integration_root, tmp_path) as live:
-            _test_windowed(live, scheduler, preset, controller, worker, api, spool)
+    if case.preset in ('on-cpu', 'off-cpu'):
+        _test_flame(case, controller, worker, api, spool, request.getfixturevalue('flamegraph_elf'), request)
     else:
-        _test_flame(scheduler, preset, controller, worker, api, spool, flamegraph_elf, request)
+        with _live_job(case.scheduler, controller, worker, api, integration_root, tmp_path) as live:
+            if case.preset in ('span-wall', 'file-io'):
+                _test_windowed(live, case, controller, worker, api, spool)
+            else:
+                _test_record_contract(live, case, controller, worker, api, spool)
     assert_no_profile_readers(worker, tracker)
 
 
-def _test_windowed(live, scheduler, preset, controller, worker, api, spool):
+def _test_record_contract(live, case, controller, worker, api, spool):
+    target, job, member, path, base, cleanup = live
+    before = _selection(api, path)
+    offset = utils.sample_offset(worker)
+    # The original point pilot returns HTTP 202. All other captures use HTTP 200.
+    cid = _arm(api, path, base['execution_id'], case.preset, cleanup,
+               status=202 if case.preset == 'point-getrusage' else 200)
+    truth = target.run('syscalls')
+    assert truth['calls'] == 200
+    if case.preset != 'point-getrusage':
+        # Exercise common inputs without assuming a producer, stack format or CPU mode.
+        target.run('function')
+        _span_pair(worker, target)
+        _io_pair(target)
+    _ok(api.delete(f'{CAPTURES}/{cid}'))
+    end = utils.wait_phase(f'{case.preset} stopped', lambda: _find(api, cid, 'ended'), 12)
+    assert end['reason'] == 'stopped' and end['released'], end
+    rows = _paged(api, cid)
+    validate_records(rows, case, cid, base['JobID'], end)
+    if case.preset == 'point-getrusage':
+        assert end['tail_complete'] and _count(rows, member) == truth['calls'], rows
+        assert all(row['target'] == {'kind': 'syscall', 'name': 'getrusage'} for row in rows)
+    assert _selection(api, path) == before
+    _finish_job(controller, worker, api, target, job, path)
+    _after_exit(api, worker, spool, cid, rows)
+    _assert_no_durable_capture(worker, offset)
+
+
+def _test_windowed(live, case, controller, worker, api, spool):
+    scheduler, preset = case.scheduler, case.preset
     target, job, member, path, base, cleanup = live
     execution, job_id = base['execution_id'], base['JobID']
     parent = target.directory.rsplit('/', 1)[0]
@@ -250,7 +280,7 @@ def _test_windowed(live, scheduler, preset, controller, worker, api, spool):
         target.command('span')
         pending = _span_inside(worker, target)
 
-    cursor, end, rows = _attach_flow(api, worker, spool, first, job_id, preset, work, match,
+    cursor, end, rows = _attach_flow(api, worker, spool, first, job_id, case, work, match,
                                      partial_stop=open_span if preset == 'span-wall' else None)
     assert len(rows) == (3 if preset == 'span-wall' else 21), rows
     if preset == 'file-io':
@@ -273,7 +303,7 @@ def _test_windowed(live, scheduler, preset, controller, worker, api, spool):
     _ok(api.delete(f'{CAPTURES}/{other_id_of_capture}'))
     other_end = utils.wait_phase('second job capture releases its probe', lambda: _find(api, other_id_of_capture, 'ended'), 10)
     assert other_end['released'] and _paged(api, other_id_of_capture) == other_rows
-    _validate_rows(other_rows, other_id_of_capture, other_id, preset, other_end)
+    _validate_rows(other_rows, other_id_of_capture, other_id, case, other_end)
     assert _selection(api, path) == before and verified_execution(api, job_id) == execution
     current, fds = _core_resources(worker)
     assert current == core and fds <= baseline_fds, fds - baseline_fds
@@ -290,7 +320,7 @@ def _test_windowed(live, scheduler, preset, controller, worker, api, spool):
     final = _paged(api, second)
     assert len(final) == (1 if preset == 'span-wall' else 7)
     assert match(final, fresh) == final
-    _validate_rows(final, second, job_id, preset, ended)
+    _validate_rows(final, second, job_id, case, ended)
     assert _paged(api, first) == rows and _selection(api, path) == before
     target.run('finish')
     other.run('finish')
@@ -317,10 +347,11 @@ def _assert_no_durable_capture(worker, offset):
     _, lines = utils.read_filewriter_increment(worker, offset)
     for line in lines:
         if line.startswith('{'):
-            assert json.loads(line).get('schema') not in SCHEMAS.values(), line
+            assert json.loads(line).get('schema') not in {case.schema for case in CASES}, line
 
 
-def _test_flame(scheduler, preset, controller, worker, api, spool, artifact, request):
+def _test_flame(case, controller, worker, api, spool, artifact, request):
+    scheduler, preset = case.scheduler, case.preset
     gate_workloads = request.getfixturevalue('gate_workloads')
     jobs = [gate_workloads(scheduler, duration=600, workload_script='/vagrant/test_jobs/job_flamegraph_gate_workload.py',
                            slurm_oversubscribe=scheduler == 'slurm') for _ in range(2)]
@@ -384,7 +415,7 @@ def _test_flame(scheduler, preset, controller, worker, api, spool, artifact, req
             nonlocal old_receipt
             old_receipt, _ = a.hold(old, 1, 'old.fifo', 1)
 
-        cursor, end, rows = _attach_flow(api, worker, spool, first, a.job_id, preset, work, match,
+        cursor, end, rows = _attach_flow(api, worker, spool, first, a.job_id, case, work, match,
                                          partial_stop=None if on else hold)
         stopped_marker, *_ = work(3)
         assert _paged(api, first) == rows and _receipt(api, first) == end
@@ -399,7 +430,7 @@ def _test_flame(scheduler, preset, controller, worker, api, spool, artifact, req
         _ok(api.delete(f'{CAPTURES}/{other_capture}'))
         other_end = utils.wait_phase('other job flamegraph closed', lambda: _find(api, other_capture, 'ended'), 10)
         assert other_end['released'] and _paged(api, other_capture)[:len(other_rows)] == other_rows
-        _validate_rows(_paged(api, other_capture), other_capture, b.job_id, preset, other_end)
+        _validate_rows(_paged(api, other_capture), other_capture, b.job_id, case, other_end)
         assert _selection(api, path) == before and verified_execution(api, a.job_id) == execution
         # Check the private perf/link/map resources (v1 collector not selected).
         current, fds = _core_resources(worker)
@@ -414,7 +445,7 @@ def _test_flame(scheduler, preset, controller, worker, api, spool, artifact, req
         ended = utils.wait_phase('second flamegraph ended independently at its deadline', lambda: _find(api, second, 'ended'), 12)
         assert ended['reason'] == 'deadline' and ended['stop_bound_ns'] == ended['deadline_ns'] and ended['released'], ended
         final = _paged(api, second)
-        _validate_rows(final, second, a.job_id, preset, ended)
+        _validate_rows(final, second, a.job_id, case, ended)
         assert match(final, fresh)
         banned = {a.marker(phase) for phase in phases[:-1]} | {old + '00'} | foreign_markers
         assert not any(comm in banned for row in final for comm, _, _ in _stacks(row))

@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License. */
 #include "collector/profile_capture.hpp"
+#include "collector/capture_preset.hpp"
 #include "collector/profile_runtime.hpp"
 #include "common/procfs.hpp"
 #include "common/utils.hpp"
@@ -248,13 +249,48 @@ void testPointRejectsIncompleteMemberBeforeAttach()
     job.execution.manager = manager;
     job.execution.pid_identities = {{manager.pid, 0, manager.boot_id}};
     try {
-        (void)prepareGetrusage(job, 1);
+        (void)joblens::capture::configuredPresets(json::object()).at("point-getrusage").create(job, 1);
     } catch (const CaptureError& error) {
         check(std::string_view(error.what()) == "profile member identity is incomplete",
               std::string("incomplete saved identity must be refused before BPF load: ") + error.what());
         return;
     }
     throw std::runtime_error("attempted to attach a member without saved birth ticks");
+}
+
+void testCapturePresets(const char* nodeConfig)
+{
+    using namespace joblens::capture;
+    const auto config = Utils::yamlToJson(YAML::LoadFile(nodeConfig)["point_capture"]);
+    const auto recipes = configuredPresets(config);
+    for (const auto& [name, options] : config.at("presets").items()) {
+        if (options.value("enabled", "true") == "false") continue;
+        check(recipes.count(name) == 1, "configured preset missing from linked Core: " + name);
+        const auto& record = options.at("record");
+        check(recipes.at(name).record.schema == record.at("schema") &&
+              recipes.at(name).record.kind == record.at("kind"), "wrong record contract for " + name);
+    }
+    const auto allow = [](const json& entries) { return configuredPresets({{"presets", entries}}); };
+    check(configuredPresets(json::object()).count("point-getrusage"), "legacy pilot without presets");
+    check(allow(json::object()).empty(), "explicit empty allowlist must disable the pilot presets");
+    const json cpu{{"mode", "oncpu"}, {"sample_hz", 49}};
+    const auto legacy = allow({{"on-cpu", cpu}});
+    check(legacy.count("on-cpu") && legacy.count("point-getrusage"), "legacy flat recipes must still work");
+    const auto limited = allow({{"on-cpu", {{"params", cpu}}}, {"off-cpu", {{"enabled", false}}},
+                                {"unknown-preset", {{"params", cpu}}}});
+    check(limited.size() == 1 && limited.count("on-cpu"), "allow only configured and linked names");
+    check(allow({{"spelling-error", cpu}}).empty(), "unknown config must not implicitly enable point");
+    auto shape = limited.at("on-cpu").record;
+    json payload{{"value", 7}};
+    check(shape.apply(payload) && payload == json{{"value",7},{"schema","job_cpu_flamegraph/v1"},{"kind","sample"}},
+          "configured shape must label a payload");
+    payload["kind"] = "wrong";
+    check(!shape.apply(payload), "a mislabeled record must not enter the log");
+    check(allow({{"off-cpu", {{"params", cpu}}}}).empty(), "reject CPU mode mismatch");
+    check(allow({{"point-getrusage", {{"record", {{"kind","summary"},{"schema","wrong/v1"}}}}}}).empty(),
+          "do not relabel an unsupported record");
+    check(allow({{"point-getrusage", {{"enabled","yes"}}}}).empty(), "invalid enable switch");
+    check(allow({{"point-getrusage", {{"params", {{"typo",1}}}}}}).empty(), "reject unknown point option");
 }
 
 void testStrictRejection()
@@ -292,13 +328,14 @@ void testStrictRejection()
 int main(int argc, char** argv)
 {
     try {
-        check(argc == 3, "expected path to profile options fixture and temporary config");
+        check(argc == 4, "expected profile options fixture, temporary config and node preset config");
         { std::ofstream config(argv[2]); config << "collectors_config: {enable_collector_perf: false}\n"; }
         (void)Config::instance(argv[2]);
         std::ifstream input(argv[1]);
         check(input.is_open(), "cannot open profile vectors");
         json fixture;
         input >> fixture;
+        testCapturePresets(argv[3]);
         testVectors(fixture);
         testDefaultsAndYaml();
         testStrictRejection();

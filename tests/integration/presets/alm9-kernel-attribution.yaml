@@ -22,6 +22,7 @@ joblens:
   core_config: presets/configs/joblens_core_kernel_attribution.yaml
   trigger_config: presets/configs/joblens_trigger_kernel_attribution.yaml
 tests:
+  capture_contracts: true
   required_cases:
     - test_cases/test_kernel_collection_flow.py::test_production_probe_attributes_io_to_own_job[condor]
     - test_cases/test_kernel_collection_flow.py::test_production_probe_attributes_io_to_own_job[slurm]
@@ -37,13 +38,5 @@ tests:
     - test_cases/test_job_flamegraph_flow.py::test_flamegraph_lifecycle_without_stream[slurm-oncpu]
     - test_cases/test_job_flamegraph_flow.py::test_flamegraph_lifecycle_without_stream[condor-offcpu]
     - test_cases/test_job_flamegraph_flow.py::test_flamegraph_lifecycle_without_stream[slurm-offcpu]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[condor-span-wall]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[condor-file-io]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[condor-on-cpu]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[condor-off-cpu]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[slurm-span-wall]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[slurm-file-io]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[slurm-on-cpu]
-    - test_cases/test_agent_profiler_captures.py::test_agent_profiler_capture[slurm-off-cpu]
   pytest_files: [test_cases/test_kernel_collection_flow.py, test_cases/test_profile_collectors.py, test_cases/test_job_flamegraph_flow.py, test_cases/test_agent_profiler_captures.py]
   pytest_args: "-v --tb=short"

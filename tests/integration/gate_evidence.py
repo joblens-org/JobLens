@@ -20,6 +20,18 @@ def validate_required_cases(required: list[str]) -> None:
         raise ValueError("duplicate required case")
 
 
+def required_cases(preset: dict, integration: Path) -> list[str]:
+    """Expand capture cases independently of any pytest report or verdict."""
+    from capture_cases import CAPTURE_TEST, capture_cases
+
+    tests = preset.get("tests", {})
+    required = tests.get("required_cases", [])
+    if isinstance(required, list):
+        required = [*required, *(f"{CAPTURE_TEST}[{case.id}]" for case in capture_cases(preset, integration))]
+    validate_required_cases(required)
+    return required
+
+
 def _junit_cases(junit_path: Path) -> tuple[ET.Element, list[ET.Element]]:
     """Parse only testcase rows that belong directly to a legitimate suite."""
     try:

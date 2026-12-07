@@ -8,12 +8,25 @@ and persistent collection selection are independent of captures.
 
 ## Presets
 
-`point-getrusage` remains available when the pilot is enabled. To enable an
-additional preset, add its options under Core `point_capture.presets` (see both
-configuration examples). Unknown names are rejected; an allowlisted but missing
-or invalid node recipe returns `409 capture_preset_unconfigured`. Trigger never
-accepts arbitrary probe options or treats an existing collector instance name as
-a preset. No persistent selection or Writer is created by this API.
+Core reads `point_capture.presets` once at startup. Each key is a registered
+preset name matching `[a-z][a-z0-9-]{0,63}`. An entry has an optional
+`enabled` switch (default true), `params` (default `{}`), and a
+`record: {schema: ..., kind: ...}` contract supported by its producer.
+See [the Core example](../config/config.example.yaml) for the five built-ins.
+The first registered record shape is the default if omitted; the integration
+gate config specifies it explicitly so the gate can check the wire format.
+A configured record shape selects a supported format; it cannot rename an
+unrelated payload. Invalid entries are logged and disabled independently.
+
+In this format only enabled entries can run; `presets: {}` disables them all.
+For compatibility, old configs with no `presets` key or just legacy flat option
+maps retain their implicit point preset. When converting such a node, add
+`point-getrusage` to the explicit allowlist if it is wanted.
+
+Trigger forwards well-formed names without accepting probe options from the
+caller. Core returns `400 invalid_request` for an unknown name and
+`409 capture_preset_unconfigured` for a registered name with no usable recipe.
+No persistent selection or Writer is created by this API.
 
 | Preset | Record payload and node configuration |
 | --- | --- |
@@ -28,11 +41,34 @@ that a live handle implies a nonzero observation. Each new capture owns a fresh
 verified member set and private kernel state; work from a different job or a
 previous capture is never recovered by changing the cursor.
 
+## Adding a preset
+
+1. Add a producer translation unit under `src/`. Next to its implementation,
+   declare a `const PresetRegistration` with the wire name, supported
+   `{schema, kind}` pairs, and a configuration function (see
+   [the interface](../include/collector/capture_preset.hpp)). That function
+   validates the node parameters and returns a factory bound to them. Only the
+   factory handles a live job. Emit payloads with monotonic observation bounds;
+   the session adds the selected schema, kind, job/capture ID and sequence.
+   A banked probe can derive from `BankProducer`, which rotates under the
+   stop fence and drains outside it. Other producers implement `Producer`.
+2. Add an entry to the Core YAML for the node on which the preset should run.
+   In the kernel gate, edit the deployed Core YAML. Test collection, the strict
+   required node IDs and the verdict all use its enabled record contracts.
+   A configured but unlinked producer fails the native registration test and
+   cannot pass the HTTP record check.
+
+CMake directly links all `src/**/*.cpp` objects into `JobLens` and rechecks the
+glob when building. Keep registration units out of unreferenced static archive
+members. A duplicate wire name is a startup error. The generic gate checks
+start, records and stop; existing domain tests also check actual counts, spans,
+I/O or folded stacks against their workload.
+
 ## Capture without a reader
 
 All paths below are relative to `/joblens/v2`. The start request refers to the
 verified `execution_id` obtained from `GET /jobs/<JobID>?include_stream_identity=true`.
-It supplies a decimal-string `JobID`, that `execution_id`, `preset` (one name from the table),
+It supplies a decimal-string `JobID`, that `execution_id`, `preset` (a configured name),
 integer `duration_ms` (100–60,000), and a unique `request_id`. Reuse `request_id`
 when retrying the same start request, not when starting another capture.
 

@@ -121,7 +121,6 @@ private:
 };
 
 uint64_t monotonicNs() noexcept;
-std::shared_ptr<BpfCapture> prepareGetrusage(const Job&, uint64_t generation);
 bool matchesBinding(const Job&, const BindingView&);
 nlohmann::json record(std::string_view schema, std::string_view kind, const BindingView&,
                       std::string_view collector, std::string_view backend, const Window&);

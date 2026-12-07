@@ -2,7 +2,8 @@
 #include "collector/job_flamegraph_collector.hpp"
 
 #include "collector/job_flamegraph_bpf.hpp"
-#include "collector/profile_session.hpp"
+#include "collector/capture_preset.hpp"
+#include "collector/profile_runtime.hpp"
 #include "common/procfs.hpp"
 #include "core/collector_registry.hpp"
 #include "core/liveness.hpp"
@@ -122,11 +123,10 @@ public:
     Bounds bounds() const noexcept override { return bounds_; }
     bool valid() const noexcept override { return kernel_->live(); }
     void revoke() noexcept override { kernel_->revoke(); }
-    std::optional<::profile::Window> rotate(bool, uint64_t) override { return std::nullopt; }
     bool release() noexcept override { return kernel_->release_links(); }
     uint64_t issues() const noexcept override { return faults_; }
 
-    Batch read(const std::optional<::profile::Window>&, bool final, bool periodic) override {
+    Batch drain(bool final, bool periodic) override {
         seen_ = 0;
         const int result = kernel_->consume();
         if (callback_failed_) throw std::runtime_error("capture flamegraph ring callback failed");
@@ -145,8 +145,7 @@ public:
         if (snapshot.unresolved_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight)
             faults_ |= producer_loss;
         if (snapshot.total_weight && snapshot.observed) {
-            out.records.push_back({{"schema", "job_cpu_flamegraph/v1"}, {"kind", "sample"},
-                {"mode", oncpu_ ? "oncpu" : "offcpu"}, {"unit", oncpu_ ? "samples" : "nanoseconds"},
+            out.records.push_back({{"mode", oncpu_ ? "oncpu" : "offcpu"}, {"unit", oncpu_ ? "samples" : "nanoseconds"},
                 {"folded", snapshot.folded()}, {"total_weight", snapshot.total_weight},
                 {"observed_begin_ns", std::to_string(snapshot.observed->begin_ns)},
                 {"observed_end_ns", std::to_string(snapshot.observed->end_ns)},
@@ -193,12 +192,17 @@ private:
     uint64_t faults_ = 0;
     std::unique_ptr<f::KernelCapture> kernel_;
 };
-} // namespace
 
-std::unique_ptr<Producer> makeFlameProducer(const Job& job, const f::Options& options)
-{
-    return std::make_unique<FlameProducer>(job, options);
+template<f::Mode mode>
+ProducerFactory configureFlame(const json& params, const RecordShape&) {
+    const auto options = f::Options::parse(params);
+    if (options.mode != mode) throw std::invalid_argument("preset does not match flamegraph mode");
+    return [options](const Job& job, uint64_t) { return std::make_unique<FlameProducer>(job, options); };
 }
+
+const PresetRegistration onCpu{"on-cpu", {{"job_cpu_flamegraph/v1", "sample"}}, configureFlame<f::Mode::OnCpu>, LegacyOptions::Flat};
+const PresetRegistration offCpu{"off-cpu", {{"job_cpu_flamegraph/v1", "sample"}}, configureFlame<f::Mode::OffCpu>, LegacyOptions::Flat};
+} // namespace
 } // namespace joblens::capture
 
 struct JobFlamegraphCollector::State {

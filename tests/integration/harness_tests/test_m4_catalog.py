@@ -32,7 +32,8 @@ def test_attribution_source_and_deployment_changes_select_kernel_risk():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     catalog = module.load_catalog(ROOT / "tests/gate/catalog.yaml", ROOT)
-    paths = ["src/core/job_registry.cpp", "src/job_watcher/condor_adapter.cpp",
+    paths = ["src/collector/new_capture_example.cpp", "include/collector/capture_preset.hpp",
+             "src/core/job_registry.cpp", "src/job_watcher/condor_adapter.cpp",
              "include/job_watcher/slurm_job_watcher.hpp", "src/common/ebpf_common.cpp",
              "include/common/ebpf_common.hpp", "include/core/collector_type.h",
              "scripts/rpm/joblens.spec", "scripts/cmake/Packaging.cmake",

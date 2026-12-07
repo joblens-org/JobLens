@@ -13,7 +13,8 @@
  * limitations under the License. */
 #include "collector/span_wall_collector.hpp"
 #include "collector/profile_runtime.hpp"
-#include "collector/profile_session.hpp"
+#include "collector/bank_producer.hpp"
+#include "collector/capture_preset.hpp"
 #include "collector/profile_span.hpp"
 #include "collector/profile_targets.hpp"
 #include "core/collector_registry.hpp"
@@ -263,7 +264,7 @@ public:
     SpanProducer(std::shared_ptr<SpanCapture> probe, const SpanOptions& options)
         : BankProducer(probe), span_(*probe), target_(targetFields(options, probe.get())) {}
 
-    Batch read(const std::optional<Window>& window, bool final, bool) override {
+    Batch readWindow(const std::optional<Window>& window, bool final) override {
         Batch out;
         if (window) {
             auto summary = span_.readSpanWindow(*window);
@@ -271,7 +272,7 @@ public:
             if (incomplete || !span_.completeCoverage()) out.faults |= producer_loss;
             for (const auto& tail : summary.tails) {
                 const auto& member = span_.members()[tail.member_slot];
-                out.records.push_back({{"schema", schema}, {"kind", "sample"}, {"target", target_},
+                out.records.push_back({{"target", target_},
                     {"pairing", "strict"}, {"window_seq", std::to_string(window->seq)},
                     {"member", memberFields(member)}, {"thread_id", tail.tid},
                     {"thread_birth", std::to_string(tail.birth_ns)},
@@ -297,15 +298,20 @@ private:
     const json target_;
     bool lost_ = false;
 };
-} // namespace
 
-std::unique_ptr<Producer> makeSpanProducer(const Job& job, uint64_t generation, const SpanOptions& options)
-{
-    auto probe = attachSpan(options, job, generation, true);
-    probe->prepare(job);
-    probe->recheckTargets();
-    return std::make_unique<SpanProducer>(std::move(probe), options);
+ProducerFactory configureSpan(const json& params, const RecordShape&) {
+    const auto options = std::get<SpanOptions>(parseOptions("SpanWallCollector", params));
+    if (options.pairing != Pairing::Strict) throw std::invalid_argument("strict spans required");
+    return [options](const Job& job, uint64_t generation) {
+        auto probe = attachSpan(options, job, generation, true);
+        probe->prepare(job);
+        probe->recheckTargets();
+        return std::make_unique<SpanProducer>(std::move(probe), options);
+    };
 }
+
+const PresetRegistration preset{"span-wall", {{std::string(schema), "sample"}}, configureSpan, LegacyOptions::Flat};
+} // namespace
 } // namespace joblens::capture
 
 AUTO_REGISTER_JOB_COLLECTOR(SpanWallCollector, "Measure strict same-thread job span wall time")
