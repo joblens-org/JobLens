@@ -585,18 +585,17 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
         assert baseline_core == core
         assert not log.read(), "profile records emitted before explicitly selecting profile instances"
         streams = start_profile_streams(worker, [(str(job_id), name) for name in COLLECTORS], cleanup.callback)
-        if streams:
-            # The live scheduler can publish fresh execution evidence during
-            # the handshake, advancing the shared job revision independently
-            # of selection. Assert the full selection still matches, then
-            # explicitly select against the latest revision. The native RPC
-            # test checks exact revision equality with a static registry.
-            unchanged = _applied(joblens_api, resource, (NEW_IO,))
-            assert unchanged["mode"] == baseline["mode"], unchanged
-            if unchanged["revision"] != baseline["revision"]:
-                print(f"scheduler evidence advanced job {job_id} revision before selection: "
-                      f"{baseline['revision']} → {unchanged['revision']}; selection is unchanged", flush=True)
-            baseline = unchanged
+        # The live scheduler can publish fresh execution evidence during
+        # the handshake, advancing the shared job revision independently
+        # of selection. Assert the full selection still matches, then
+        # explicitly select against the latest revision. The native RPC
+        # test checks exact revision equality with a static registry.
+        unchanged = _applied(joblens_api, resource, (NEW_IO,))
+        assert unchanged["mode"] == baseline["mode"], unchanged
+        if unchanged["revision"] != baseline["revision"]:
+            print(f"scheduler evidence advanced job {job_id} revision before selection: "
+                  f"{baseline['revision']} → {unchanged['revision']}; selection is unchanged", flush=True)
+        baseline = unchanged
         _select(joblens_api, resource, job_id, (NEW_IO, *COLLECTORS), baseline["revision"])
         selected_ns = _worker_now_ns(worker)
 
@@ -693,9 +692,8 @@ def test_profile_collectors(scheduler, controller, worker, joblens_api, integrat
             return observed
 
         io_rows = utils.wait_phase("production ring samples and summary denominators", exact_io, 30)
-        if streams:
-            _verify_profile_streams(streams, point_rows + function_rows + span_observed + io_rows,
-                                    {POINT: point_truth[0], FUNCTION: function_truth[0], FILE_IO: io_truth[0]}, tail)
+        _verify_profile_streams(streams, point_rows + function_rows + span_observed + io_rows,
+                                {POINT: point_truth[0], FUNCTION: function_truth[0], FILE_IO: io_truth[0]}, tail)
         print(json.dumps({"profile_native": job.identity, "job_id": job_id, "target": target.ready,
                           "neighbour": neighbour_ready, "truth": [point_truth, function_truth, span_truth, io_truth],
                           "observations": point_rows + function_rows + span_observed + io_rows}, sort_keys=True), flush=True)

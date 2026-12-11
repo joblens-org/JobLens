@@ -99,6 +99,31 @@ def test_collects_exact_new_preset_without_editing_pytest_or_required_cases(tmp_
     assert sorted(nodes) == sorted(required_cases(preset, integration))
 
 
+PROFILER_TYPES = {"PointCountCollector", "SpanWallCollector", "FileIOSampleCollector",
+                  "JobFlamegraphCollector"}
+
+
+@pytest.mark.parametrize("scheduler", ["condor", "slurm"])
+def test_kernel_attribution_presets_wire_the_v1_relay(scheduler):
+    """The profiler suites require the relay fixture; the preset must declare it."""
+    preset = yaml.safe_load((INTEGRATION / f"presets/alm9-kernel-attribution-{scheduler}.yaml").read_text())
+    core = yaml.safe_load((INTEGRATION / preset["joblens"]["core_config"]).read_text())
+    streams = [writer for writer in core["writers_config"]["writers"]
+               if writer["type"] == "StreamWriter"]
+    assert len(streams) == 1, "relay fixture requires exactly one StreamWriter"
+    [stream] = streams
+    assert stream["config"] in core, f"{stream['config']} must be defined"
+    profilers = [collector for collector in core["collectors_config"]["collectors"]
+                 if collector["type"] in PROFILER_TYPES]
+    assert profilers, "kernel-attribution preset must declare profiler collectors"
+    for collector in profilers:
+        outputs = core[collector["config"]]["outputs"]
+        assert outputs["document"] == [stream["name"]], (
+            f"{collector['name']} document channel must route to {stream['name']}")
+    trigger = yaml.safe_load((INTEGRATION / preset["joblens"]["trigger_config"]).read_text())
+    assert trigger["profile_stream"]["enabled"] is True, "Trigger relay must be enabled"
+
+
 @pytest.mark.parametrize("damage", [None, "empty", "schema", "kind", "scope", "sequence", "time"])
 def test_declared_record_contract_checks_positive_scoped_evidence(damage):
     case = CaptureCase("condor", "future-event", "fixture_event/v2", "event")
