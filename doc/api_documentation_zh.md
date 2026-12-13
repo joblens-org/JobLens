@@ -702,6 +702,38 @@ v2 作业表示包含 `JobID`、`revision`、`state`、
 `desired_collectors`、`mode`、`pid_identities`、`manager`、`attributes`。v1 的
 `dump_job` 形状由 Trigger 适配层从同一条记录重建，旧客户端无需修改。
 
+### 按需启用的节点 profile 中继
+
+这是受保护的**节点服务**接口，不是面向最终用户的 Attach Job API。它需要节点
+服务令牌；只有 Trigger 配置里的 `profile_stream.enabled: true` 才接受 v1
+流请求。运行时要求打包的 Gunicorn 21.2.0、单 `gthread` worker、8 线程；
+每个 worker 最多 4 个同时握手或响应的流。
+
+- `GET /joblens/v2/capabilities?include_profile_stream=true` 区分
+  `profile_stream_version`（Core 实现）与 `profile_stream_ready`（本机
+  Trigger 是否能接受 v1 流请求）；两者都不承诺某个作业或采集器可流。
+- `GET /joblens/v2/jobs/<JobID>?include_stream_identity=true` 读取 Core
+  当前已验证的 `execution_id`。
+- `GET /joblens/v2/profile/routes` 返回 Core 的只读路由表（`streams/routes`
+  RPC）。需要节点令牌，但与 `profile_stream.enabled` 无关；不占订阅、不触发
+  采集。每项含 `name`、`type`、`scope`、`trigger`、`config_name`、
+  `route_ok`、`route_error`、`channels`。每个通道含 `name`、`kind`、
+  `carries_observation_window`、`writers`（当前接住它的每个 writer 的
+  `{name, type}`）、`direct_writer`（直连的按需 writer，通常是
+  `StreamWriter`，否则 `null`）、`stream`（仅当 Job scope 且通道直连按需
+  writer 时为 true）与 `formats`（`document` 为 `ndjson`，`binary` 为
+  `framed`；不能流时为空）。`writers` 为空表示未接；`route_ok=false` 表示
+  实例路由编译失败，原因在 `route_error`。它是发现路径；`streams/open`
+  仍是准入检查。
+- `GET /joblens/v2/jobs/<JobID>/profile/stream?execution_id=...&collector_name=...&format=ndjson|framed`
+  订阅一个已登记执行。Trigger 校验 FIFO 与完整 `meta` 后才开始响应；
+  `X-JobLens-Stream-Id` 标识本次订阅。`ndjson` 把 profile JSON 放进 `data`；
+  `framed` 保留 Core v1 字节流。
+
+该端点不启动也不停止采集；断开即释放订阅，重连不会重放。`meta` 只确认连接，
+不表示已有样本。没有完整 `end` 帧的 EOF 表示流被中断。响应头之前：配额
+`429`，FIFO 容量不足 `503`，非法 `meta` `502`，握手超时 `504`。
+
 ---
 
 ## 响应状态码汇总

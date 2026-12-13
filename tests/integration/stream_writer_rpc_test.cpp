@@ -235,6 +235,53 @@ pressure_cfg: {auto_start: false, outputs: {binary: [profile]}}
     Running running{registry, scheduler};
     server.start();
 
+    // The read-only route table must agree with streams/open without reserving
+    // a subscription. alpha has a direct document writer, beta a direct binary
+    // writer, and idle has no output at all.
+    const auto routes = rpc("streams/routes");
+    check(routes.value("status", "") == "ok", "streams/routes status: " + routes.dump());
+    auto route_for = [&](const std::string& name) {
+        for (const auto& row : routes.at("routes"))
+            if (row.at("name") == name) return row;
+        check(false, "streams/routes is missing " + name);
+        return json{};
+    };
+    auto channel_for = [&](const json& row, const std::string& name) {
+        for (const auto& channel : row.at("channels"))
+            if (channel.at("name") == name) return channel;
+        check(false, "streams/routes is missing channel " + name);
+        return json{};
+    };
+    const auto alpha_route = route_for("alpha");
+    check(alpha_route.at("type") == "FixtureCollector" && alpha_route.at("scope") == "job" &&
+              alpha_route.at("route_ok") == true && alpha_route.at("route_error") == "",
+          "alpha route identity: " + alpha_route.dump());
+    const auto alpha_document = channel_for(alpha_route, "document");
+    check(alpha_document.at("kind") == "document" &&
+              alpha_document.at("carries_observation_window") == true &&
+              alpha_document.at("stream") == true &&
+              alpha_document.at("direct_writer") == "profile" &&
+              alpha_document.at("formats") == json::array({"ndjson"}) &&
+              alpha_document.at("writers") == json::array({{{"name", "profile"}, {"type", "TestStreamWriter"}}}),
+          "alpha document route: " + alpha_document.dump());
+    const auto alpha_binary = channel_for(alpha_route, "binary");
+    check(alpha_binary.at("stream") == false && alpha_binary.at("formats").empty() &&
+              alpha_binary.at("writers").empty() && alpha_binary.at("direct_writer").is_null(),
+          "alpha unbound binary channel: " + alpha_binary.dump());
+    const auto beta_route = route_for("beta");
+    const auto beta_binary = channel_for(beta_route, "binary");
+    check(beta_binary.at("stream") == true && beta_binary.at("formats") == json::array({"framed"}) &&
+              beta_binary.at("direct_writer") == "profile" &&
+              channel_for(beta_route, "document").at("stream") == false,
+          "beta binary route: " + beta_route.dump());
+    const auto idle_route = route_for("idle");
+    for (const auto& channel : idle_route.at("channels"))
+        check(channel.at("stream") == false && channel.at("writers").empty() &&
+                  channel.at("formats").empty() && channel.at("direct_writer").is_null(),
+              "idle channel unexpectedly bound: " + channel.dump());
+    check(rpc("streams/routes", json{{"unexpected", 1}}).at("code") == "invalid_request",
+          "streams/routes must reject parameters");
+
     const json get_args{{"JobID", "71"}, {"include_stream_identity", true}};
     const auto capability = rpc("joblens/capabilities", {{"include_profile_stream", true}});
     check(capability.value("profile_stream_version", 0) == 1, "opt-in v1 capabilities absent");

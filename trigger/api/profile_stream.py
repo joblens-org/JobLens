@@ -350,3 +350,19 @@ def register_profile_stream(app, core_rpc):
         finally:
             if not transferred:
                 finish()
+
+    @app.route("/joblens/v2/profile/routes", methods=["GET"])
+    def get_profile_routes():
+        # Read-only capability discovery. It reports configured routes even
+        # while the relay switch is off; it never opens a FIFO or a subscription.
+        if request.method != "GET":  # Flask also routes HEAD to GET handlers.
+            return _error(405, "method_not_allowed")
+        try:
+            result = core_rpc("streams/routes", {})
+        except RPCError:
+            return _error(503, "stream_unavailable")
+        if not isinstance(result, dict) or result.get("status") != "ok":
+            return _error(503, "stream_unavailable")
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "no-store"
+        return response

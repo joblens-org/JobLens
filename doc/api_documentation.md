@@ -725,6 +725,19 @@ at most four simultaneous stream handshakes or responses per worker.
   that a particular job or collector can stream.
 - `GET /joblens/v2/jobs/<JobID>?include_stream_identity=true` asks Core for the
   current verified `execution_id`, if available.
+- `GET /joblens/v2/profile/routes` returns the read-only Core route table
+  (`streams/routes` RPC). It needs the node token but works whether or not
+  `profile_stream.enabled` is on, and it never reserves a subscription. Each
+  entry has `name`, `type`, `scope`, `trigger`, `config_name`, `route_ok`,
+  `route_error`, and `channels`. Each channel has `name`, `kind`,
+  `carries_observation_window`, `writers` (the `{name, type}` of every writer
+  currently bound to it), `direct_writer` (the demand writer, normally the
+  `StreamWriter`, or `null`), `stream` (true only for a Job-scope channel wired
+  directly to a demand writer) and `formats` (`ndjson` for `document`, `framed`
+  for `binary`; empty when the channel cannot serve a v1 relay request). An
+  empty `writers` list means the channel is unbound; `route_ok=false` means the
+  instance failed route compilation and `route_error` says why. This table is
+  the discovery path; `streams/open` remains the admission check.
 - `GET /joblens/v2/jobs/<JobID>/profile/stream?execution_id=...&collector_name=...&format=ndjson|framed`
   subscribes to one already registered execution. The response starts only
   after Trigger verifies the FIFO and the complete `meta` frame. The
