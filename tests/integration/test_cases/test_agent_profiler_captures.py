@@ -134,13 +134,17 @@ def _match_truth(rows, kind, truth):
 
 
 def _attach_flow(api, worker, spool, cid, job_id, case, work, assert_data, partial_stop=None):
+    def snapshot(truth, after=0):
+        rows = _paged(api, cid)[after:]
+        return rows if assert_data(rows, truth) else None
+
     # Start collecting with no reader; only then begin the first replay.
     truth0 = work(0)
-    backlog = utils.wait_phase('positive backlog before a reader exists', lambda: assert_data(_paged(api, cid), truth0), 10)
+    backlog = utils.wait_phase('positive backlog before a reader exists', lambda: snapshot(truth0), 10)
     with _FollowReader(worker, spool, cid) as reader:
-        utils.wait_phase('read initial backlog', lambda: assert_data(reader.read(), truth0), 10)
+        utils.wait_phase('read initial backlog', lambda: reader.replay_snapshot(backlog), 10)
         assert reader.meta['preset'] == case.preset and reader.meta['JobID'] == job_id
-        assert reader.meta['phase'] == 'running' and backlog == assert_data(reader.records, truth0)
+        assert reader.meta['phase'] == 'running' and assert_data(reader.records, truth0)
         old_high = int(reader.meta['last_seq'])
         truth1 = work(1)
         utils.wait_phase('same HTTP connection receives newly produced data', lambda: assert_data(
@@ -149,10 +153,10 @@ def _attach_flow(api, worker, spool, cid, job_id, case, work, assert_data, parti
     cursor = len(reader.records)
     assert cursor > 0 and _receipt(api, cid)['phase'] == 'running', 'disconnect stopped the capture'
     truth2 = work(2)
-    offline = utils.wait_phase('work captured with no HTTP reader', lambda: assert_data(_paged(api, cid)[cursor:], truth2), 10)
+    offline = utils.wait_phase('work captured with no HTTP reader', lambda: snapshot(truth2, cursor), 10)
     with _FollowReader(worker, spool, cid, after=cursor) as next_reader:
-        utils.wait_phase('resume from last fully processed sequence', lambda: assert_data(next_reader.read(), truth2), 10)
-        assert offline == assert_data(next_reader.records, truth2) and next_reader.ended is None
+        utils.wait_phase('resume from last fully processed sequence', lambda: next_reader.replay_snapshot(offline), 10)
+        assert assert_data(next_reader.records, truth2)
         if partial_stop:
             partial_stop()
         stop = _ok(api.delete(f'{CAPTURES}/{cid}'))['capture']

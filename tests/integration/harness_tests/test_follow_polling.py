@@ -10,6 +10,30 @@ import pytest
 from test_m3_collection_helpers import INTEGRATION, utils  # noqa: F401
 
 
+def test_resume_checks_snapshot_even_when_a_new_sample_arrives(utils, monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "utils", utils)
+    monkeypatch.syspath_prepend(str(INTEGRATION / "test_cases"))
+    from test_cases import test_point_capture_follow as follow
+
+    reader = follow._FollowReader(None, tmp_path, "A", after=5)
+    rows = [dict(seq=str(i), capture_id="A", job_id="42", weight=i) for i in (6, 7, 8)]
+    frames = [dict(type="meta", capture_id="A", version=1, after_seq="5",
+                   capture={"id": "A", "JobID": "42"})]
+    frames.extend(dict(type="record", capture_id="A", record=row) for row in rows)
+    batches = iter((frames[:2], frames[2:], []))
+
+    def read_batch(worker, command):
+        text = "".join(json.dumps(f) + "\n" for f in next(batches))
+        return subprocess.CompletedProcess(command, 0, stdout=text)
+
+    monkeypatch.setattr(follow, "_root", read_batch)
+    assert not reader.replay_snapshot(rows[:2])  # Only seq 6 is available.
+    assert reader.replay_snapshot(rows[:2])
+    assert reader.records == rows  # Seq 8 stays available for the final comparison.
+    with pytest.raises(AssertionError):
+        reader.replay_snapshot([rows[0], dict(rows[1], weight=0)])
+
+
 def test_bad_frame_fails_first_poll_and_keeps_cursor(utils, monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "utils", utils)
     monkeypatch.syspath_prepend(str(INTEGRATION / "test_cases"))
