@@ -1,5 +1,35 @@
 # JobLens Changelog
 
+## v0.5.0 (2026-12-15)
+
+### Added
+
+- Capture a verified local job for a limited time without changing its persistent collection settings. The five built-in presets cover syscall counts, wall-clock spans, file I/O samples, and on-CPU and off-CPU folded stacks. Read the results by page or follow the NDJSON stream. The final receipt reports coverage, incomplete intervals and resource release.
+- Discover configured capture presets and collector output routes without starting a probe. For HTCondor, callers can request the starter's attempt evidence alongside the local execution ID to distinguish a requeued job from its previous run.
+- Subscribe to job-scoped collector output through the local FIFO StreamWriter and the authenticated Trigger relay. CPU and NewIO streams include observation windows and omit rates when there is no valid baseline.
+
+### Fixed
+
+- Keep Slurm membership within the correct job step, including nested cgroups, and retire the record when the bound step disappears.
+- Allocate a distinct internal JobID when two known scheduler identities request the same number. Preserve duplicate detection for the same identity.
+- Prevent concurrent timer changes from leaving duplicate deadlines or reporting running callbacks as queued.
+- Create the default FileWriter log directory during installation so a fresh installation can write samples.
+
+### Upgrade notes
+
+- Install the Core and its matching BPF objects together: the NewIO detail map key now includes the process birth time. Use the matching Trigger for capture discovery, attempt evidence and streaming.
+- Timed captures and the live relay are separate, opt-in features. Review the [capture configuration](https://github.com/joblens-org/JobLens/blob/ver-0.5.0/doc/point-capture-pilot.md) before enabling them. Existing persistent monitoring does not require either feature.
+
+---
+
+## v0.4.1 (2026-12-03)
+
+### Fixed
+
+- Manual job registration and heartbeat refresh now fill missing scheduler attributes on the existing record after confirming the same execution. Slurm jobs recover a missing cluster name and HTCondor jobs recover missing schedd information without changing their `JobID` or overwriting known attributes. New scheduler records without a resolvable cluster namespace are rejected. Previously written samples are unchanged. ([#5](https://github.com/joblens-org/JobLens/pull/5))
+
+---
+
 ## v0.4.0 (2026-11-23)
 
 ### Job registry and persistence
