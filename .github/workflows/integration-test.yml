@@ -16,7 +16,7 @@
 #   - VM1 controller (192.168.56.10): 调度控制服务
 #   - VM2 worker     (192.168.56.20): Worker + JobLens
 #
-# 超时: 60 分钟 (首次 box 下载较慢)
+# 完整测试串行运行五组预设，每组都要重新创建和配置两台虚拟机。
 
 name: Integration Test
 
@@ -71,7 +71,7 @@ jobs:
     if: inputs.candidate_sha == ''
     name: Integration Test (KVM + Vagrant)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     env:
       KEEP_VMS: ${{ inputs.strict_gate && '0' || vars.KEEP_VMS || '0' }}
