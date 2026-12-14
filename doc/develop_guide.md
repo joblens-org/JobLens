@@ -4,12 +4,12 @@
 
 ### 1.1 Core Branches
 - **main**: Production stable branch
-  - Contains only released production code
+  - Tracks the stable release line. Published versions are identified by `ver-X.Y.Z` tags.
   - Accepts pull requests only from `develop` in this repository
   - Protected branch, direct pushes are forbidden
   - Triggers the GitHub Actions CI/CD workflow for production validation
 
-- **develop**: Integration branch
+- **develop**: Development and integration branch
   - Daily development integration branch
   - All feature development is merged here upon completion
   - Protected branch, direct pushes are forbidden
@@ -137,21 +137,13 @@ Linked issue numbers: #123
 ## Screenshots (if applicable)
 ```
 
-## 5. CI/CD Deployment
+## 5. Stable releases
 
-### 5.1 Automatic Trigger Rules
-- **develop branch**: 
-  - Automatically builds after each merge
-  - Deploys to dev/test environment
-  - Runs the configured build and packaging checks
-
-- **main branch**:
-  - Automatically builds after each merge
-  - Deploys to production environment
-  - Runs production validation checks
-
-### 5.2 Manual Deployment
-To manually trigger deployment-related workflows, operate on the GitHub Actions page.
+1. Branch from `develop`. Update the project version in `CMakeLists.txt` and add a matching `## vX.Y.Z (YYYY-MM-DD)` section ending in `---` to `CHANGELOG.md`. Submit these changes to `develop` through a PR.
+2. Check the actual merge candidate and wait for the applicable CI and develop gate results. Include any outstanding stable fixes in the development line before promotion.
+3. Open a same-repository PR from `develop` to `main`. Review the full release diff, wait for its checks and use a merge commit to preserve the history of both branches.
+4. Verify that the resulting `main` tree matches the reviewed release, then push a new `ver-X.Y.Z` tag on that commit. Never move a published tag.
+5. The tag triggers the Release workflow. Verify the published RPMs, TGZs and `SHA256SUMS.txt`. Branch CI and release publication do not install packages on production hosts.
 
 ## 6. C++ Development Notes
 
