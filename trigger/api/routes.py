@@ -32,6 +32,7 @@ from trigger.core.rpc_client import RPCError
 from trigger.api.auth import install_auth
 from trigger.api.errors import install_error_handlers
 from trigger.api.point_capture import register_point_capture
+from trigger.api.profile_attempt import attempt_witness
 from trigger.api.profile_stream import profile_stream_ready, register_profile_stream
 from trigger.utils.hardware_info import hardware_info
 
@@ -745,6 +746,13 @@ def register_routes(app: Flask, rpc_client, config_manager, service_registrar, r
         params = {'JobID': str(job_id)}
         if request.args.get('include_stream_identity') == 'true':
             params['include_stream_identity'] = True
+        if params.get('include_stream_identity') and request.args.get('include_attempt') == 'true':
+            def with_attempt(payload):
+                return {**payload, 'attempt_witness': attempt_witness(payload)}
+            response = forward_core_rpc('jobs/get', params, JobDetailResponse, project=with_attempt)
+            if isinstance(response, Response):
+                response.headers['Cache-Control'] = 'no-store'
+            return response
         return forward_core_rpc('jobs/get', params, JobDetailResponse)
 
     @app.route('/joblens/v2/jobs', methods=['POST'])

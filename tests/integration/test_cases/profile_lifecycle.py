@@ -49,15 +49,30 @@ def assert_pilot_rejects_preset(api, job_id, execution, instance):
     print(f'node capture boundary: {instance} -> HTTP 400 invalid_request', flush=True)
 
 
-def assert_no_profile_readers(worker, run_id=None):
+def profile_stream_writer(worker):
+    """Return the single Core StreamWriter that carries the opt-in v1 relay.
+
+    The kernel-attribution presets route every profiler document channel to one
+    StreamWriter. A missing or ambiguous writer means the fixture is not wired;
+    that is a test defect, so it fails here instead of turning the resource
+    assertions into no-ops.
+    """
     state = utils.writer_output_status(worker)
+    writers = [row for row in state['writers'] if row['type'] == 'StreamWriter']
+    assert len(writers) == 1, (
+        'profile relay fixture missing: expected exactly one Core StreamWriter, '
+        f'found {len(writers)}; the deployed core config must declare a '
+        'StreamWriter writer and route each profiler document channel to it')
+    return state, writers[0]
+
+
+def assert_no_profile_readers(worker, run_id=None):
+    state, writer = profile_stream_writer(worker)
     if run_id is not None:
         assert state['process_run_id'] == run_id, 'Core restarted during lifecycle test'
-    for writer in state['writers']:
-        if writer['type'] == 'StreamWriter':
-            assert not any(writer[field] for field in (
-                'subscriptions', 'active', 'data_fds', 'pending_records', 'pending_bytes',
-            )), writer
+    assert not any(writer[field] for field in (
+        'subscriptions', 'active', 'data_fds', 'pending_records', 'pending_bytes',
+    )), writer
     return state['process_run_id']
 
 

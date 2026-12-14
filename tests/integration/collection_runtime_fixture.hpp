@@ -105,6 +105,10 @@ public:
         return it->second;
     }
 
+    nlohmann::json profileRoutes() override {
+        return {{"status", "ok"}, {"routes", nlohmann::json::array()}};
+    }
+
     // Test driver: converge one instance to the desired state it currently has.
     bool reconcile(uint64_t job_id) {
         std::optional<JobRecord> record;

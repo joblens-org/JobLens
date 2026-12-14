@@ -36,6 +36,8 @@ class Core:
         self.bad_inode = False
         self.version = 1
         self.extra_frames = None
+        self.routes = {"status": "ok", "routes": []}
+        self.routes_error = None
 
     def call(self, method, params, *, deadline=None):
         self.calls.append((method, params, deadline))
@@ -49,6 +51,10 @@ class Core:
             if params.get("include_stream_identity") and self.version is not None:
                 result["execution_id"] = "exec-A"
             return result
+        if method == "streams/routes":
+            if isinstance(self.routes_error, Exception):
+                raise self.routes_error
+            return self.routes
         if method == "streams/open":
             if isinstance(self.open_error, Exception):
                 raise self.open_error
@@ -266,3 +272,31 @@ def test_half_frame_after_meta_interrupts_without_synthesizing_end(app_and_core)
         finally:
             result.close()
     assert core.methods[-1] == "streams/close"
+
+
+def test_route_table_is_authenticated_read_only_and_passed_through(app_and_core):
+    app, core = app_and_core
+    core.routes = {"status": "ok", "routes": [{
+        "name": "alpha", "type": "FixtureCollector", "scope": "job",
+        "trigger": "periodic", "config_name": "alpha_cfg",
+        "route_ok": True, "route_error": "",
+        "channels": [{
+            "name": "document", "kind": "document",
+            "carries_observation_window": True,
+            "writers": [{"name": "profile", "type": "StreamWriter"}],
+            "direct_writer": "profile", "stream": True, "formats": ["ndjson"],
+        }],
+    }]}
+    client = app.test_client()
+    assert client.get("/joblens/v2/profile/routes").status_code == 401
+    assert client.post("/joblens/v2/profile/routes", headers=AUTH).status_code == 405
+    result = client.get("/joblens/v2/profile/routes", headers=AUTH)
+    assert result.status_code == 200 and result.json == core.routes
+    assert result.headers["Cache-Control"] == "no-store"
+    assert core.methods == ["streams/routes"]
+
+    core.routes_error = RPCError("core down")
+    assert client.get("/joblens/v2/profile/routes", headers=AUTH).status_code == 503
+    core.routes_error = None
+    core.routes = {"status": "error", "code": "unavailable"}
+    assert client.get("/joblens/v2/profile/routes", headers=AUTH).status_code == 503

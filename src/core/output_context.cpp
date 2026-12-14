@@ -54,6 +54,18 @@ const std::vector<OutputTarget>& OutputContext::targets(std::string_view channel
     return route ? route->targets : kNoTargets;
 }
 
+const OutputTarget* OutputContext::direct_target(std::string_view channel) const
+{
+    const auto* route = router_ ? router_->find(channel) : nullptr;
+    return route && route->direct_index ? &route->targets[*route->direct_index] : nullptr;
+}
+
+uint64_t OutputContext::stream_ticket(std::string_view channel) const
+{
+    const auto* route = router_ ? router_->find(channel) : nullptr;
+    return route ? ticket_for(*route) : 0;
+}
+
 EmitReport OutputContext::emit(std::string_view channel, OutputPayload payload,
                                std::optional<ObservationWindow> observed)
 {

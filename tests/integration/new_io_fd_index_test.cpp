@@ -10,12 +10,12 @@ static void require(bool condition, const char* message) {
 int main() {
     JobFdIndex index;
     require(index.entries(7).empty(), "空缓存应无条目");
-    const std::vector<job_pid_fd_key> keys{{7, 10, 3}, {9, 10, 4}, {7, 11, 5}, {9, 12, 6}};
+    const std::vector<job_pid_fd_key> keys{{7, 10, 3, 1}, {9, 10, 4, 1}, {7, 11, 5, 2}, {9, 12, 6, 3}};
     index.rebuild(keys);
     require(index.entries(7) == std::vector<size_t>{0, 2}, "同作业非连续条目应保持原序");
     require(index.entries(9) == std::vector<size_t>{1, 3}, "相同 PID 不应混淆作业归属");
     require(index.entries(99).empty(), "不存在的作业应返回空切片");
-    index.rebuild({{9, 20, 7}});
+    index.rebuild({{9, 20, 7, 1}});
     require(index.entries(7).empty(), "刷新应移除旧作业索引");
     require(index.entries(9) == std::vector<size_t>{0}, "刷新应重建位置索引");
     index.clear();
@@ -25,7 +25,7 @@ int main() {
 
     std::vector<job_pid_fd_key> large;
     for (uint64_t job = 1; job <= 146; ++job) {
-        for (uint32_t fd = 0; fd < 1024; ++fd) large.push_back({job, 100, fd});
+        for (uint32_t fd = 0; fd < 1024; ++fd) large.push_back({job, 100, fd, 1});
     }
     index.rebuild(large);
     size_t visited = 0;

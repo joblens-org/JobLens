@@ -54,3 +54,8 @@ email_notifier:
 # The integration network runs the real authenticated capture reader.
 point_capture:
   enabled: true
+
+# Required by the profile-collector suites: the Core config routes each
+# profiler's document channel to a StreamWriter and the tests read the relay.
+profile_stream:
+  enabled: true

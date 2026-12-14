@@ -1,4 +1,5 @@
 #include "collector/new_io_usage_collector.hpp"
+#include "common/procfs.hpp"
 #include <sys/stat.h>
 #include <cerrno>
 #include <bpf/bpf.h>
@@ -86,6 +87,10 @@ struct NewIOUsageCollectorTestAccess {
         return true;
     }
     static auto sample_time(const NewIOUsageCollector& collector) { return collector.last_job_time_.at(7); }
+    static auto stream(NewIOUsageCollector& collector, const Job& job, uint64_t ticket = 1) {
+        JobIOStat persistent;
+        return collector.sample_stream(job, ticket, persistent);
+    }
 };
 
 static void require(bool condition, const char* message) {
@@ -288,16 +293,103 @@ static void run_failure_retry(const char* path) {
     std::cout << "PASS empty and partial BPF dump failures retry inside the TTL\n";
 }
 
+static void run_stream(const char* path) {
+    using Access = NewIOUsageCollectorTestAccess;
+    std::unique_ptr<bpf_object, decltype(&bpf_object__close)> object(
+        bpf_object__open_file(path, nullptr), bpf_object__close);
+    require(object && !libbpf_get_error(object.get()) && !bpf_object__load(object.get()), "load stream maps");
+    observed_map_fd = bpf_object__find_map_fd_by_name(object.get(), "job_fd_stat");
+    const auto pid = getpid();
+    const auto ticks = read_proc_start_ticks("/proc", pid).value();
+    const auto birth = ticks * (1000000000ULL / sysconf(_SC_CLK_TCK));
+    Job job; job.JobID = 7;
+    job.execution.pid_identities = {{pid, ticks, read_boot_id("/proc")}};
+    job.execution.manager = job.execution.pid_identities.front();
+    job.profile_execution_id = "execution-a";
+    NewIOUsageCollector collector;
+    Access::setup(collector, object.get(), true);
+    auto seed = [&](uint32_t fd, uint64_t ns, uint64_t bytes) {
+        const job_pid_fd_key key{7, static_cast<uint32_t>(pid), fd, ns};
+        rw_stat value{}; value.read_bytes = bytes;
+        require(!bpf_map_update_elem(observed_map_fd, &key, &value, BPF_ANY), "seed stream FD");
+    };
+    seed(900, birth, 100); seed(901, birth, 50);
+    const auto first = Access::stream(collector, job);
+    require(first && first->document.at("processes").size() == 1 &&
+            first->document.at("processes").at(0).at("rchar") == 150 &&
+            !first->document.at("processes").at(0).contains("rchar_speed") &&
+            !first->document.contains("job_total"), "first frame must only expose verified member totals");
+    seed(900, birth, 160);
+    Access::expire(collector);
+    const auto second = Access::stream(collector, job);
+    require(second && second->observed.begin == first->observed.begin &&
+            second->observed.end > first->observed.end, "rate window must include the prior read");
+    const auto elapsed = second->document.at("sample_mono_ns").get<int64_t>() -
+                         first->document.at("sample_mono_ns").get<int64_t>();
+    const auto& row = second->document.at("processes").at(0);
+    require(elapsed > 0 && std::abs(row.at("rchar_speed").get<double>() * elapsed * 1e-9 - 60) < 1e-6 &&
+            row.at("wchar_speed") == 0, "member rate must use actual complete dump times");
+    Access::make_recent(collector);
+    require(!Access::stream(collector, job), "TTL reuse published a duplicate");
+    Access::expire(collector);
+    batches_before_error = 0;
+    require(!Access::stream(collector, job), "failed dump was streamed");
+    auto first_after_gap = [&] {
+        Access::expire(collector);
+        const auto frame = Access::stream(collector, job);
+        require(frame && !frame->document.at("processes").at(0).contains("rchar_speed"),
+                "broken member continuity must suppress rates");
+        return frame->document.at("member_mismatch").get<uint64_t>();
+    };
+    require(first_after_gap() == 0, "missing samples were charged as membership failures");
+    seed(900, birth, 10);
+    first_after_gap();
+    job.execution.pid_identities[0].boot_id = "wrong";
+    Access::expire(collector);
+    require(!Access::stream(collector, job), "wrong boot entered the stream");
+    job.execution.pid_identities[0].boot_id = read_boot_id("/proc");
+    require(first_after_gap() == 1, "membership mismatch must count once per PID, not once per FD");
+    ++job.execution.manager.start_ticks;
+    Access::expire(collector);
+    require(!Access::stream(collector, job), "a live child outlasted its execution manager");
+    --job.execution.manager.start_ticks;
+    first_after_gap();
+    collector.on_job_removed(job);
+    require(first_after_gap() == 0, "detaching the collector retained its prior subscription state");
+    const auto renewed = Access::stream(collector, job, 2);
+    require(renewed && !renewed->document.at("processes").at(0).contains("rchar_speed"),
+            "new ticket inherited the previous subscription's baseline");
+    seed(902, birth - 1000000000ULL, 800);
+    Access::expire(collector);
+    require(!Access::stream(collector, job, 2), "stale PID generation contaminated member totals");
+    const job_pid_fd_key stale{7, static_cast<uint32_t>(pid), 902, birth - 1000000000ULL};
+    require(!bpf_map_delete_elem(observed_map_fd, &stale), "remove stale generation");
+    for (uint32_t fd = 100000; fd < 101100; ++fd) seed(fd, birth, 1);
+    Access::expire(collector);
+    batches_before_error = 1;
+    require(!Access::stream(collector, job, 2), "partial dump streamed a truncated member");
+    const auto recovered = Access::stream(collector, job, 2);
+    require(recovered && recovered->document.at("processes").at(0).at("rchar") == 1160 &&
+            !recovered->document.at("processes").at(0).contains("rchar_speed"),
+            "partial dump polluted the baseline");
+    std::cout << "PASS verified NewIO stream windows, rates, reset, generation, TTL and read failures\n";
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--map-fixture") == 0) BpfMapFixture::enabled = true;
     else if (argc != 2) { std::cerr << "Usage: new_io_cache_test maps.bpf.o [--map-fixture]\n"; return 2; }
     spdlog::set_level(spdlog::level::warn);
     if (BpfMapFixture::enabled) std::cout << "BPF map backend: in-memory fixture (no kernel BPF validation)\n";
     try {
+        const auto channels = NewIOUsageCollector{}.output_channels();
+        require(std::any_of(channels.begin(), channels.end(), [](const auto& c) {
+            return c.name == "document" && c.carries_observation_window;
+        }), "NewIO document cannot bind to a stream without observation windows");
         run(argv[1], true); run(argv[1], false);
         run_cleanup_recovery(argv[1], true); run_cleanup_recovery(argv[1], false);
         run_cleanup_recovery(argv[1], true, true);
         run_failure_retry(argv[1]);
+        run_stream(argv[1]);
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

@@ -1,17 +1,19 @@
-"""Opt-in HTTP v1 tap for the existing real workload tests.
+"""Required HTTP v1 tap for the existing real workload tests.
 
-The lab must route the collectors' document channel to a StreamWriter in
-addition to FileWriter, and enable the protected Trigger relay on loopback.
-Only the reader running on the worker sees the node's authentication token.
+The lab routes each profiler's document channel to a StreamWriter in addition
+to FileWriter and enables the protected Trigger relay. Only the reader running
+on the worker sees the node's authentication token. A deployment without the
+StreamWriter route is a fixture defect, so these checks fail instead of
+skipping silently.
 """
 
 import json
-import os
 import shlex
 import uuid
 
 import pytest
 import utils
+from profile_lifecycle import profile_stream_writer
 
 
 # One bounded worker-side reader per batch keeps SSH polls separate from long
@@ -226,6 +228,8 @@ class ProfileStreams:
 
 
 def start_profile_streams(worker, targets, add_finalizer):
-    if os.environ.get("JOBLENS_TEST_PROFILER_STREAM") == "1":
-        return ProfileStreams(worker, targets).start(add_finalizer)
-    return None
+    # The relay is part of this fixture set, not an optional extra: require the
+    # deployed StreamWriter before opening anything so a missing route cannot
+    # look like a passing run.
+    profile_stream_writer(worker)
+    return ProfileStreams(worker, targets).start(add_finalizer)

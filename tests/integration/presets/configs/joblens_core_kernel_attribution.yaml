@@ -29,13 +29,13 @@ collectors_config:
 profile_syscalls_config:
   freq: 1
   options: {target: {kind: syscall, name: getrusage}, group_by: member}
-  outputs: {text: [file_writer]}
+  outputs: {text: [file_writer], document: [profile_stream]}
 profile_function_config:
   freq: 1
   options:
     target: {kind: function, module: {basename: profile_observation_workload}, name: profile_count_point}
     group_by: member
-  outputs: {text: [file_writer]}
+  outputs: {text: [file_writer], document: [profile_stream]}
 profile_span_config:
   freq: 1
   options:
@@ -43,11 +43,11 @@ profile_span_config:
     target: {kind: function, module: {basename: profile_observation_workload}, name: profile_span_point}
     pairing: strict
     tail_us: 5000
-  outputs: {text: [file_writer]}
+  outputs: {text: [file_writer], document: [profile_stream]}
 profile_io_config:
   # Only positional calls, deterministic sampling: no handshake I/O in this set.
   options: {ops: [pread64, pwrite64], identity_mode: fd_only, sample_every: 1, summary_ms: 5000}
-  outputs: {text: [file_writer]}
+  outputs: {text: [file_writer], document: [profile_stream]}
 new_io_usage_config:
   freq: 1
   include_process_details: true
@@ -56,7 +56,7 @@ oncpu_flamegraph_config:
   mode: oncpu
   freq: 1
   sample_hz: 49
-  outputs: {text: [file_writer]}
+  outputs: {text: [file_writer], document: [profile_stream]}
 offcpu_flamegraph_config:
   mode: offcpu
   freq: 1
@@ -64,14 +64,19 @@ offcpu_flamegraph_config:
   max_offcpu_per_cpu: 200
   # Test-only: fill the payload map with a small, fixed set of FIFO sleepers.
   pending_limit: 8
-  outputs: {text: [file_writer]}
+  outputs: {text: [file_writer], document: [profile_stream]}
 writers_config:
   enable_writer_perf: false
   buffer_capacity: 256
   writers:
     - {name: file_writer, type: FileWriter, config: file_writer_config}
+    # Required by the opt-in v1 relay checks: each profiler's document channel
+    # below is routed here, and the Trigger relay reads the matching FIFO.
+    - {name: profile_stream, type: StreamWriter, config: profile_stream_config}
 file_writer_config:
   path: /var/log/joblens/output.log
+# Root-owned private FIFO directory (/run/JobLens/profile, 0700); no tuning.
+profile_stream_config: {}
 service_registry:
   enabled: false
 config_manager:

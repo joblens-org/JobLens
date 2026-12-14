@@ -111,6 +111,13 @@ def _error(status, code, message):
 
 
 def _valid_success(method, payload):
+    if method == "captures/presets":
+        names = payload.get("presets")
+        return (
+            payload.keys() == {"status", "presets"} and isinstance(names, list)
+            and all(_matches(name, _PRESET_NAME) for name in names)
+            and names == sorted(set(names))
+        )
     # The capture and record contents are Core-owned; check the page envelope.
     if method == "captures/records":
         return (
@@ -184,6 +191,25 @@ def register_point_capture(app, core_rpc):
         except _CaptureError as e:
             return _error(e.status, e.code, e.message)
 
+    def follow_socket():
+        environ = request.environ
+        conn = environ.get("gunicorn.socket")
+        if (app.config.get("JOBLENS_POINT_CAPTURE_STREAM_WORKER") is not True
+                or environ.get("wsgi.multithread") is not True or environ.get("wsgi.multiprocess") is not False
+                or not isinstance(conn, socket.socket)):
+            return None
+        return conn
+
+    @routes.get("/presets")
+    def presets():
+        if request.method != "GET":
+            return _error(405, "method_not_allowed", "Use GET to list capture presets")
+        if request.args:
+            return _error(400, "invalid_request", "Capture discovery takes no query parameters")
+        if follow_socket() is None:
+            return _error(503, "stream_unavailable", "Capture follow requires the supported Trigger worker")
+        return forward("captures/presets", {})
+
     @routes.post("")
     def start():
         try:
@@ -221,11 +247,8 @@ def register_point_capture(app, core_rpc):
             params = _record_params(capture_id)
         except _CaptureError as e:
             return _error(e.status, e.code, e.message)
-        environ = request.environ
-        conn = environ.get("gunicorn.socket")
-        if (app.config.get("JOBLENS_POINT_CAPTURE_STREAM_WORKER") is not True
-                or environ.get("wsgi.multithread") is not True or environ.get("wsgi.multiprocess") is not False
-                or not isinstance(conn, socket.socket)):
+        conn = follow_socket()
+        if conn is None:
             return _error(503, "stream_unavailable", "Capture follow requires the supported Trigger worker")
         if not readers.acquire(blocking=False):
             return _error(429, "follow_quota", "Too many capture follow readers")

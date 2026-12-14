@@ -14,6 +14,7 @@
 #include "collector/new_io_usage_collector.hpp"
 #include "core/output_context.hpp"
 #include "common/mountinfo_utils.hpp"
+#include "common/procfs.hpp"
 #include "common/welford_utils.hpp"
 #include "core/collector_registry.hpp"
 #include "common/utils.hpp"
@@ -42,6 +43,14 @@ AUTO_REGISTER_JOB_COLLECTOR(
 using json = nlohmann::json;
 
 namespace {
+
+bool live_member(const ProcessIdentity& member, const std::string& boot)
+{
+    if (!member.complete() || member.boot_id != boot) return false;
+    const auto fields = procfs_detail::read_stat_fields("/proc", member.pid);
+    return fields && fields->size() > 19 && fields->at(0) != "Z" && fields->at(0) != "X" &&
+        fields->at(19) == std::to_string(member.start_ticks);
+}
 
 std::string make_file_identity_key(const std::string& mount_point, const std::string& fs_type, const std::string& path)
 {
@@ -147,6 +156,7 @@ void NewIOUsageCollector::deinit() noexcept{
     dump_vals_.clear();
     dump_index_.clear();
     dump_cache_valid_ = false;
+    streams_.clear();
     known_pids_.clear();
     last_job_time_.clear();
     last_proc_io_.clear();
@@ -167,6 +177,7 @@ bool NewIOUsageCollector::refresh_dump_cache_if_needed(bool force){
     bool complete = false;
     EbpfCommon::lookup_hashmap_batch<job_pid_fd_key, rw_stat>(
         bpf_obj_, jobfdstat_map_name, keys, values, 1024, &complete);
+    dump_end_ = std::chrono::steady_clock::now();
     JobFdIndex index;
     index.rebuild(keys);
     dump_keys_ = std::move(keys);
@@ -207,7 +218,7 @@ bool NewIOUsageCollector::cleanup_dead_pids(uint64_t job_id, std::unordered_map<
         const pid_t pid = static_cast<pid_t>(dump_keys_[i].pid);
         if (!to_cleanup.count(pid)) continue;
         const auto& emitted = known_it->second.at(pid).emitted_fds;
-        const auto previous = emitted.find(dump_keys_[i].fd);
+        const auto previous = emitted.find({dump_keys_[i].start_boottime_ns, dump_keys_[i].fd});
         if (previous == emitted.end() ||
             std::memcmp(&previous->second, &dump_vals_[i], sizeof(rw_stat)) != 0) {
             // Keep the whole PID snapshot so rates and process totals include
@@ -243,7 +254,7 @@ bool NewIOUsageCollector::cleanup_dead_pids(uint64_t job_id, std::unordered_map<
     return cache_changed;
 }
 
-JobIOStat NewIOUsageCollector::sample_job(const Job& job){
+JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
     JobIOStat result;
     result.job_id = job.JobID;
 
@@ -272,19 +283,20 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job){
     }
 
     // 4. 刷新周期缓存 + 聚合进程/文件
-    const bool fresh_dump = refresh_dump_cache_if_needed();
+    const bool fresh_dump = refresh_dump_cache_if_needed(force_dump);
     std::unordered_map<pid_t, bool> pid_liveness;
     // Only completed samples authorize deletion. Rebuild the cache before
     // aggregation if cleanup removed data returned by an earlier sample.
     if (cleanup_dead_pids(job.JobID, pid_liveness, fresh_dump)) refresh_dump_cache_if_needed();
     std::unordered_map<pid_t, std::optional<MountInfoUtils::MountTable>> mount_tables;
-    std::unordered_map<pid_t, std::unordered_map<uint32_t, rw_stat>> dead_snapshots;
+    std::unordered_map<pid_t, DeadFds> dead_snapshots;
     IoAggregationStatus io_status;
     for (const auto i : dump_index_.entries(job.JobID)){
         pid_t pid = static_cast<pid_t>(dump_keys_[i].pid);
         auto [alive_it, inserted] = pid_liveness.try_emplace(pid, false);
         if (inserted) alive_it->second = Utils::is_process_running(pid);
-        if (!alive_it->second) dead_snapshots[pid][dump_keys_[i].fd] = dump_vals_[i];
+        if (!alive_it->second)
+            dead_snapshots[pid][{dump_keys_[i].start_boottime_ns, dump_keys_[i].fd}] = dump_vals_[i];
         if (!include_process_details) continue;
 
         // 进程级聚合（含短命进程）
@@ -440,7 +452,7 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job){
 }
 
 std::vector<OutputChannel> NewIOUsageCollector::output_channels() const {
-    return {{"document", OutputKind::Document}, {"text", OutputKind::Text}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text}};
 }
 
 nlohmann::json NewIOUsageCollector::to_document(const JobIOStat& s) const {
@@ -564,10 +576,130 @@ std::string NewIOUsageCollector::to_text(const JobIOStat& s) const {
     return out.str();
 }
 
+void NewIOUsageCollector::on_job_updated(const Job& job) {
+    auto found = streams_.find(job.JobID);
+    if (found == streams_.end()) return;
+    auto& members = found->second.members;
+    std::unordered_set<pid_t> retained;
+    for (const auto& id : pid_identities_of(job)) {
+        auto it = members.find(id.pid);
+        if (it != members.end() && it->second.identity == id) retained.insert(id.pid);
+    }
+    for (auto it = members.begin(); it != members.end();) {
+        if (!retained.count(it->first)) it = members.erase(it);
+        else ++it;
+    }
+}
+
+std::optional<NewIOUsageCollector::StreamFrame> NewIOUsageCollector::sample_stream(
+    const Job& job, uint64_t ticket, JobIOStat& persistent) {
+    using Clock = std::chrono::steady_clock;
+    auto& state = streams_[job.JobID];
+    if (state.ticket != ticket) {
+        state = {};
+        state.ticket = ticket;
+    }
+    const auto begin = Clock::now();
+    const auto boot = read_boot_id("/proc");
+    if (!live_member(job.execution.manager, boot)) {
+        state.members.clear();
+        persistent = sample_job(job);
+        return std::nullopt;
+    }
+    std::unordered_map<pid_t, StreamMember> current;
+    std::unordered_set<pid_t> mismatched;
+    for (const auto& id : pid_identities_of(job)) {
+        if (!current.emplace(id.pid, StreamMember{id}).second || !live_member(id, boot))
+            mismatched.insert(id.pid);
+    }
+    // A shared dump taken for another job predates our identity checks. Refresh
+    // it once; a repeat of our own snapshot inside the TTL is not a new sample.
+    persistent = sample_job(job, state.sampled != dump_end_);
+    const long hz = ::sysconf(_SC_CLK_TCK);
+    if (!include_process_details || !dump_cache_valid_ || dump_end_ <= state.sampled ||
+        last_dump_time_ < begin || hz <= 0 || 1000000000L % hz) {
+        state.members.clear();
+        return std::nullopt;
+    }
+    const uint64_t ns_per_tick = 1000000000L / hz;
+    std::unordered_set<pid_t> invalid;
+    for (const auto i : dump_index_.entries(job.JobID)) {
+        const auto& key = dump_keys_[i];
+        const auto it = current.find(key.pid);
+        if (it == current.end()) continue; // Includes dead or out-of-snapshot processes.
+        auto& m = it->second;
+        if (!key.start_boottime_ns || key.start_boottime_ns / ns_per_tick != m.identity.start_ticks ||
+            (m.birth_ns && m.birth_ns != key.start_boottime_ns)) {
+            mismatched.insert(key.pid);
+            continue;
+        }
+        m.birth_ns = key.start_boottime_ns;
+        if (add_saturating_u64(m.rchar, dump_vals_[i].read_bytes) ||
+            add_saturating_u64(m.wchar, dump_vals_[i].write_bytes))
+            invalid.insert(key.pid);
+    }
+    auto rows = json::array();
+    ObservationWindow observed{begin, {}};
+    const double seconds = std::chrono::duration<double>(dump_end_ - state.sampled).count();
+    for (auto it = current.begin(); it != current.end();) {
+        const auto& [pid, m] = *it;
+        if (!live_member(m.identity, boot)) mismatched.insert(pid);
+        if (mismatched.count(pid) || invalid.count(pid) || !m.birth_ns) {
+            it = current.erase(it);
+            continue;
+        }
+        json row{{"pid", pid}, {"start_ticks", m.identity.start_ticks},
+                 {"rchar", m.rchar}, {"wchar", m.wchar}};
+        const auto old = state.members.find(pid);
+        if (old != state.members.end() && m.identity == old->second.identity &&
+            m.birth_ns == old->second.birth_ns && seconds > 0 &&
+            m.rchar >= old->second.rchar && m.wchar >= old->second.wchar) {
+            row["rchar_speed"] = (m.rchar - old->second.rchar) / seconds;
+            row["wchar_speed"] = (m.wchar - old->second.wchar) / seconds;
+            observed.begin = state.begin;
+        }
+        rows.push_back(std::move(row));
+        ++it;
+    }
+    if (!live_member(job.execution.manager, boot)) {
+        state.members.clear();
+        return std::nullopt;
+    }
+    observed.end = Clock::now();
+    state.begin = begin;
+    state.sampled = dump_end_;
+    state.members = std::move(current);
+    state.mismatches += mismatched.size();
+    if (rows.empty()) return std::nullopt;
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(dump_end_.time_since_epoch());
+    return StreamFrame{json{{"processes", std::move(rows)}, {"sample_mono_ns", ns.count()},
+                            {"member_mismatch", state.mismatches}}, observed};
+}
+
 CollectOutcome NewIOUsageCollector::collect(const Job& job, OutputContext& output) {
+    const auto* direct = output.direct_target("document");
+    const auto ticket = direct ? output.stream_ticket("document") : 0;
+    if (!ticket) streams_.erase(job.JobID);
     if (!output.enabled("document") && !output.enabled("text")) return {};
-    const auto stat = sample_job(job);
-    if (output.enabled("document")) output.emit("document", Document{to_document(stat)});
-    if (output.enabled("text")) output.emit("text", Text{to_text(stat)});
+    JobIOStat stat;
+    if (ticket && include_process_details) {
+        auto frame = sample_stream(job, ticket, stat);
+        if (frame)
+            (void)output.emit_to("document", direct->writer_name, Document{std::move(frame->document)},
+                                 frame->observed);
+    } else {
+        stat = sample_job(job);
+    }
+    if (output.enabled("document")) {
+        if (!direct) {
+            (void)output.emit("document", Document{to_document(stat)});
+        } else {
+            for (const auto& target : output.targets("document")) {
+                if (target.writer_name != direct->writer_name)
+                    (void)output.emit_to("document", target.writer_name, Document{to_document(stat)});
+            }
+        }
+    }
+    if (output.enabled("text")) (void)output.emit("text", Text{to_text(stat)});
     return {};
 }

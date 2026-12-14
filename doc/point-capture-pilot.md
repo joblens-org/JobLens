@@ -28,6 +28,16 @@ caller. Core returns `400 invalid_request` for an unknown name and
 `409 capture_preset_unconfigured` for a registered name with no usable recipe.
 No persistent selection or Writer is created by this API.
 
+With node authentication, `GET /joblens/v2/captures/presets` takes no query
+parameters and returns e.g. `{"status":"ok","presets":["file-io","point-getrusage"]}`.
+Trigger requires the same supported worker as capture follow. Core's
+same-user `captures/presets` RPC takes `{}` and lists only the sorted names
+from the running session's validated recipes; an empty allowlist returns
+`[]`. The query exposes no options or paths, opens no probe, and consumes
+no follow reader. It does not promise that a specific target can be attached
+or that a slot is free. Capture disabled on either side returns HTTP 503
+`capture_disabled`; unsupported follow returns HTTP 503 `stream_unavailable`.
+
 | Preset | Record payload and node configuration |
 | --- | --- |
 | `point-getrusage` | Unchanged `point_count/v1` syscall counts per verified member. |
@@ -114,6 +124,17 @@ capture, reads records and stops it; a domain test can additionally check
 the measured values against a known workload.
 
 ## Capture without a reader
+
+For the single-node Condor MCP pilot, Spectra requests
+`GET /joblens/v2/jobs/<JobID>?include_stream_identity=true&include_attempt=true`.
+Only a verified local execution is eligible. Trigger reads the starter's
+current working directory, matches the starter PID and birth ticks before
+and after reading a daemon-owned regular `.job.ad`, and checks the owner,
+schedd, native ID, slot and host. A successful `attempt_witness` carries
+`global_job_id`, `num_job_starts` (zero is valid), `job_current_start_date`
+and `remote_host`. Missing or inconsistent evidence gives no usable witness;
+Spectra must refuse the grant or tool call. This does not change the legacy
+job lookup or start a capture.
 
 All paths below are relative to `/joblens/v2`. The start request refers to the
 verified `execution_id` obtained from `GET /jobs/<JobID>?include_stream_identity=true`.

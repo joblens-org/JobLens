@@ -14,6 +14,7 @@
 #include "ebpf/vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 #include "ebpf/job_pid_track.h" // 共享 pid2job / cgroup2job 规格
 #include "ebpf/job_io_new.h" //一定要放在最后面
 
@@ -55,7 +56,7 @@ struct {
     __uint(max_entries, 4096);
 } job_stat SEC(".maps");
 
-/* 明细累加器：key={job_id,pid,fd}，用户态遍历发现短命进程 + 按文件/进程聚合 */
+/* 明细累加器：按进程出生时刻拆分复用的 TGID。 */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, struct job_pid_fd_key);
@@ -141,11 +142,15 @@ static __always_inline void account_rw(u64 job_id, u32 pid, u32 fd, ssize_t ret,
 {
     if (ret <= 0) return;
 
-    struct job_pid_fd_key key = {.job_id = job_id, .pid = pid, .fd = fd};
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct job_pid_fd_key key = {
+        .job_id = job_id, .pid = pid, .fd = fd,
+        .start_boottime_ns = BPF_CORE_READ(task, group_leader, start_boottime),
+    };
     struct rw_stat *stat = bpf_map_lookup_elem(&job_fd_stat, &key);
     if (!stat) {
         struct rw_stat init = {};
-        bpf_map_update_elem(&job_fd_stat, &key, &init, BPF_ANY);
+        bpf_map_update_elem(&job_fd_stat, &key, &init, BPF_NOEXIST);
         stat = bpf_map_lookup_elem(&job_fd_stat, &key);
         if (!stat) return;
     }
@@ -154,7 +159,7 @@ static __always_inline void account_rw(u64 job_id, u32 pid, u32 fd, ssize_t ret,
     struct rw_stat *jstat = bpf_map_lookup_elem(&job_stat, &job_id);
     if (!jstat) {
         struct rw_stat init = {};
-        bpf_map_update_elem(&job_stat, &job_id, &init, BPF_ANY);
+        bpf_map_update_elem(&job_stat, &job_id, &init, BPF_NOEXIST);
         jstat = bpf_map_lookup_elem(&job_stat, &job_id);
         if (!jstat) return;
     }
@@ -199,7 +204,7 @@ int trace_##name##_enter(struct trace_event_raw_sys_enter* ctx) { \
     u32 pid = tid >> 32; \
     u64 *job_id = resolve_job(pid); \
     if (!job_id) return 0; \
-    struct enter_ctx e = {.ts = bpf_ktime_get_ns()}; \
+    struct enter_ctx e = {.ts = bpf_ktime_get_ns(), .job_id = *job_id}; \
     TP_ARGS(&e.fd, 0, ctx); \
     bpf_map_update_elem(&map, &tid, &e, BPF_ANY); \
     return 0; \
@@ -211,9 +216,12 @@ int trace_##name##_exit(struct trace_event_raw_sys_exit* ctx) { \
     u64 tid = bpf_get_current_pid_tgid(); \
     u32 pid = tid >> 32; \
     u64 *job_id = resolve_job(pid); \
-    if (!job_id) return 0; \
     struct enter_ctx *e = bpf_map_lookup_elem(&map, &tid); \
     if (!e) return 0; \
+    if (!job_id || *job_id != e->job_id) { \
+        bpf_map_delete_elem(&map, &tid); \
+        return 0; \
+    } \
     ssize_t ret; \
     TP_RET(&ret, ctx); \
     account_rw(*job_id, pid, e->fd, ret, is_write); \

@@ -392,9 +392,8 @@ def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controll
     health = _writer_health(worker)
     graph = GraphLog(worker, a, b)
     streams = start_profile_streams(worker, [(p.job_id, mode) for p in (a, b) for mode in MODES], request.addfinalizer)
-    if streams:
-        for probe in (a, b):
-            assert _wait_selection(api, probe, ())['mode'] == 'auto'
+    for probe in (a, b):
+        assert _wait_selection(api, probe, ())['mode'] == 'auto'
 
     # A is ON-only and actively blocks as well as spins; B is unselected and
     # runs the same requests. None of B's phase markers may ever appear.
@@ -426,8 +425,7 @@ def test_job_cpu_flamegraphs(scheduler, flamegraph_elf, gate_workloads, controll
     _known_sleep(graph, edge, b, b_sleep)
     assert graph.windows(edge, a, ON, a_current), 'no A ELF spin sample while both modes enabled'
     graph.only(edge, len(graph.rows), {a.job_id: {ON, OFF}, b.job_id: {OFF}})
-    if streams:
-        _verify_flamegraph_streams(api, worker, streams, graph, a, b)
+    _verify_flamegraph_streams(api, worker, streams, graph, a, b)
 
     # Establish that this exact FIFO read site produces a valid OFF stack
     # before provoking an old-cookie wait at the same call site.

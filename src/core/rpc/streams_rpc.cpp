@@ -86,6 +86,17 @@ void registerStreamsRpc(JobRegistry& registry) {
         if (const auto writer = registry.profileWriter()) writer->close_stream(*id);
         return reply(Error::None);
     }, Access::SameUser);
+
+    // Read-only capability discovery: report every registered collector's
+    // declared output channels, the writers currently bound to each channel,
+    // and which channels can satisfy a v1 relay request. This never reserves a
+    // subscription or touches a producer.
+    server.register_method("streams/routes", [&registry](const json& args) -> json {
+        if (!args.is_object() || !args.empty()) return reply(Error::InvalidRequest);
+        auto* runtime = registry.collectionRuntime();
+        if (!runtime) return reply(Error::Unavailable);
+        return runtime->profileRoutes();
+    }, Access::SameUser);
 }
 
 } // namespace joblens::rpc
