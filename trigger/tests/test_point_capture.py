@@ -16,6 +16,7 @@ from trigger.core.rpc_client import RPCError
 
 
 BASE = "/joblens/v2/captures"
+PRESETS = f"{BASE}/presets"
 CAPTURE_ID = "ab12" * 8
 DETAIL = f"{BASE}/{CAPTURE_ID}"
 RECORDS = f"{DETAIL}/records"
@@ -32,7 +33,7 @@ TARGET = {
     "request_id": "run_B-1",
 }
 CAPTURE = {"capture_id": CAPTURE_ID, "state": "pending"}
-ROUTES = [("POST", BASE), ("GET", DETAIL), ("DELETE", DETAIL), ("GET", RECORDS), ("GET", STREAM)]
+ROUTES = [("POST", BASE), ("GET", PRESETS), ("GET", DETAIL), ("DELETE", DETAIL), ("GET", RECORDS), ("GET", STREAM)]
 
 
 @pytest.fixture
@@ -324,17 +325,51 @@ def follower(node):
     app, core = node
     app.config[WORKER] = True
     with ExitStack() as stack:
-        def open_stream(query="", method="GET", **overrides):
+        def open_stream(query="", method="GET", *, path=STREAM, **overrides):
             conn, peer = socket.socketpair()
             stack.enter_context(conn)
             stack.enter_context(peer)
             environ = {"gunicorn.socket": conn, "wsgi.multithread": True,
                        "wsgi.multiprocess": False, **overrides}
-            reply = app.test_client().open(STREAM + query, method=method, headers=AUTH,
+            reply = app.test_client().open(path + query, method=method, headers=AUTH,
                                            buffered=False, environ_overrides=environ)
             stack.callback(reply.close)
             return reply, conn
         yield app, core, open_stream
+
+
+@pytest.mark.parametrize("names", [[], ["file-io", "point-getrusage"]])
+def test_presets_are_read_only_and_use_the_live_core_allowlist(follower, names):
+    _, core, get = follower
+    core.return_value = {"status": "ok", "presets": names}
+    reply, _ = get(path=PRESETS)
+    assert reply.status_code == 200
+    assert reply.json == core.return_value
+    core.assert_called_once_with("captures/presets", {}, None)
+
+
+def test_presets_require_real_follow_support_and_no_query(follower):
+    app, core, get = follower
+    for overrides in [{"wsgi.multiprocess": True}, {"wsgi.multithread": False}, {"gunicorn.socket": None}]:
+        reply, _ = get(path=PRESETS, **overrides)
+        _expect_error(reply, 503, "stream_unavailable")
+    _expect_error(get("?preset=file-io", path=PRESETS)[0], 400, "invalid_request")
+    app.config[WORKER] = False
+    _expect_error(get(path=PRESETS)[0], 503, "stream_unavailable")
+    core.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [
+    {"presets": ["file-io"], "params": {"path": "/private/path"}},
+    {"presets": ["/private/path"]}, {"presets": ["b", "a"]},
+    {"presets": ["same", "same"]}, {"presets": [None]}, {"presets": "file-io"}, {},
+])
+def test_presets_never_expose_malformed_core_data(follower, payload):
+    _, core, get = follower
+    core.return_value = {"status": "ok", **payload}
+    reply, _ = get(path=PRESETS)
+    _expect_error(reply, 503, "rpc_unavailable")
+    assert "/private/path" not in reply.get_data(as_text=True)
 
 
 def _record(seq):

@@ -144,6 +144,16 @@ public:
         cv_.notify_one();
     }
 
+    json presets(const json& args) {
+        if (!args.is_object() || !args.empty()) return bad();
+        std::lock_guard lock(mu_);
+        if (done_) return disabled();
+        // The immutable map is the exact, ordered allowlist used by start().
+        auto names = json::array();
+        for (const auto& item : recipes_) names.push_back(item.first);
+        return {{"status", "ok"}, {"presets", std::move(names)}};
+    }
+
     json start(const json& args) {
         if (!args.is_object() || args.size() != 5) return bad();
         const auto job = parse_job_id_text(getText(args,"JobID"));
@@ -430,6 +440,9 @@ std::shared_ptr<CaptureSessions> registerCaptureRpc(JobRegistry& registry, bool 
     std::weak_ptr<CaptureSessions> weak = sessions;
     auto& server = RPCServer::instance();
     using Access = RPCServer::Access;
+    server.register_method("captures/presets", [weak](const json& args) {
+        auto self = weak.lock(); return self ? self->presets(args) : disabled();
+    }, Access::SameUser);
     server.register_method("captures/start", [weak](const json& args) {
         auto self = weak.lock(); return self ? self->start(args) : disabled();
     },Access::SameUser);

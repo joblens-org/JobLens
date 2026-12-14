@@ -1152,6 +1152,12 @@ int main(int argc, char** argv)
                       "      type: CPUMemCollector\n"
                       "      config: cpumem_collector_config\n"
                       "cpumem_collector_config:\n  freq: 1\n"
+                      "point_capture:\n  enabled: true\n  presets:\n"
+                      "    point-getrusage: {enabled: true}\n"
+                      "    off-cpu: {enabled: false}\n"
+                      "    on-cpu: {params: {mode: oncpu, sample_hz: 49}}\n"
+                      "    file-io: {params: {invalid: /private/path}}\n"
+                      "    unknown-preset: {enabled: true}\n"
                       "job_registry_config:\n  job_db_path: " << base << "/job.db\n";
         }
         Config::instance(config_path);
@@ -1172,6 +1178,12 @@ int main(int argc, char** argv)
         struct Stop {
             ~Stop() { RPCServer::instance().stop(); }
         } stop;
+
+        check(rpc("captures/presets") ==
+                  json{{"status", "ok"}, {"presets", {"on-cpu", "point-getrusage"}}},
+              "capture discovery must return only sorted names of usable recipes");
+        check(rpc("captures/presets", {{"JobID", "12"}}).value("code", "") == "invalid_request",
+              "capture discovery must reject target selection");
 
         // A typed registration without a canonical namespace must fail at the
         // wire boundary, not persist a record no cluster-name query can find.
