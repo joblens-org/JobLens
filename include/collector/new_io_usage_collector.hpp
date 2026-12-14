@@ -15,12 +15,15 @@
 #define SPDLOG_ACTIVE_LEVEL SPDLOG_LOGGER_TRACE
 
 #include "core/collector_type.h"
+#include "core/output_record.h"
 #include "icollector.h"
 #include "collector/job_fd_index.hpp"
 #include <spdlog/spdlog.h>
 #include <bpf/libbpf.h>
 #include "ebpf/job_io_new.h"
 #include <chrono>
+#include <map>
+#include <optional>
 #include <string>
 #include <sys/types.h>
 #include <unordered_map>
@@ -81,7 +84,9 @@ public:
     CollectOutcome collect(const Job& job, OutputContext& output) override;
     void deinit() noexcept override;
     std::vector<OutputChannel> output_channels() const override;
-    JobIOStat sample_job(const Job& job);
+    JobIOStat sample_job(const Job& job, bool force_dump = false);
+    void on_job_removed(const Job& job) override { streams_.erase(job.JobID); }
+    void on_job_updated(const Job& job) override;
     nlohmann::json to_document(const JobIOStat& s) const;
     std::string to_text(const JobIOStat& s) const;
 private:
@@ -90,6 +95,22 @@ private:
     void deinit_ebpf();
     // 周期缓存：DUMP_TTL 内共享一次全表遍历
     bool refresh_dump_cache_if_needed(bool force = false);
+    using Time = std::chrono::steady_clock::time_point;
+    struct StreamMember {
+        ProcessIdentity identity;
+        uint64_t birth_ns = 0, rchar = 0, wchar = 0;
+    };
+    struct StreamState {
+        uint64_t ticket = 0, mismatches = 0;
+        Time begin{}, sampled{};
+        std::unordered_map<pid_t, StreamMember> members;
+    };
+    struct StreamFrame {
+        nlohmann::json document;
+        ObservationWindow observed;
+    };
+    std::optional<StreamFrame> sample_stream(const Job&, uint64_t ticket, JobIOStat& persistent);
+    std::unordered_map<uint64_t, StreamState> streams_;
     // 清理已死且已输出过的短命进程的 eBPF 条目
     bool cleanup_dead_pids(uint64_t job_id, std::unordered_map<pid_t, bool>& pid_liveness,
                           bool fresh_dump);
@@ -98,11 +119,12 @@ private:
     // 短命进程状态机与 job_fd_stat 条目清理仍持续运行，不受此开关影响。
     bool include_process_details{true};
     // 短命进程生命周期状态
+    using DeadFds = std::map<std::pair<uint64_t, uint32_t>, rw_stat>; // birth, FD
     struct EphemeralState {
         uint64_t output_count{0};
         bool alive{false};
         bool complete_sample{false}; // A partial dump may omit still-unseen FDs.
-        std::unordered_map<uint32_t, rw_stat> emitted_fds; // Only populated for dead PIDs.
+        DeadFds emitted_fds; // Only populated for dead PIDs.
     };
     using ProcessIoSnapshot = std::unordered_map<pid_t, IoCounters>;
     using FileIoSnapshot = std::unordered_map<std::string, IoCounters>;
@@ -118,6 +140,7 @@ private:
     // 周期遍历缓存
     static constexpr int DUMP_TTL_MS = 200;
     std::chrono::steady_clock::time_point last_dump_time_{};
+    Time dump_end_{};
     bool dump_cache_valid_{false};
     std::vector<job_pid_fd_key> dump_keys_;
     std::vector<rw_stat> dump_vals_;

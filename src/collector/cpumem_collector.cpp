@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "core/collector_registry.hpp"
+#include "core/liveness.hpp"
 #include "writer/prometheus_exporter_writer.hpp"
 #include "common/utils.hpp"
 
@@ -102,7 +103,7 @@ bool IsProcessStatusGone(int pid) {
 
 enum class ProcessStatRead { Ok, Missing, Unavailable };
 
-ProcessStatRead ReadProcessStat(int pid, CPUMemInfo& info) {
+ProcessStatRead ReadProcessStat(int pid, CPUMemInfo& info, bool require_live = false) {
     errno = 0;
     std::ifstream f(fmt::format("/proc/{}/stat", pid));
     if (!f) {
@@ -132,6 +133,8 @@ ProcessStatRead ReadProcessStat(int pid, CPUMemInfo& info) {
         >> priority >> nice >> num_threads >> itrealvalue >> starttime))
         return ProcessStatRead::Unavailable;
 
+    if (require_live && (state == 'Z' || state == 'X' || state == 'x'))
+        return ProcessStatRead::Missing;
     info.name = line.substr(p1 + 1, p2 - p1 - 1);
     info.utime = utime;
     info.stime = stime;
@@ -140,6 +143,14 @@ ProcessStatRead ReadProcessStat(int pid, CPUMemInfo& info) {
     info.starttime = starttime;
     info.ppid = ppid;
     return ProcessStatRead::Ok;
+}
+
+bool MatchesLiveProcess(const ProcessIdentity& member) {
+    static const std::string boot_id = read_boot_id();
+    CPUMemInfo check;
+    return member.complete() && member.boot_id == boot_id &&
+           ReadProcessStat(member.pid, check, true) == ProcessStatRead::Ok &&
+           check.starttime == member.start_ticks;
 }
 
 }
@@ -202,6 +213,7 @@ void CPUMemCollector::deinit() noexcept {
     inited = false;
     pid_state_dict.clear();
     job_peak_map.clear();
+    profile_samples_.clear();
     last_prune_ = {};
     spdlog::info("CPUMemCollector deinit");
 }
@@ -463,9 +475,15 @@ std::string get_process_name(int pid)
 }
 
 std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job) {
+    return sample_job(job, nullptr);
+}
+
+std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job, ProfileSnapshot* profile) {
     std::vector<CPUMemInfo> infos;
     const auto now = std::chrono::steady_clock::now();
     prune_stale_pid_states(now);
+    if (profile && !MatchesLiveProcess(job.execution.manager)) profile = nullptr;
+    if (profile) profile->observed.begin = std::chrono::steady_clock::now();
     // CLK_TCK is invariant; online cores and CPU counters can change between Jobs.
     static const long clock_ticks = sysconf(_SC_CLK_TCK);
     CpuSample sample{clock_ticks, sysconf(_SC_NPROCESSORS_ONLN), 0};
@@ -473,7 +491,8 @@ std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job) {
         // /proc/stat 每 Job 读一次；增量基线按 PID 缓存，保证与 Δproc 覆盖同一采样区间
         sample.total = read_system_cpu();
     }
-    const auto pids = pids_of(job);
+    if (profile) profile->cpu = sample;
+    const auto& pids = pid_identities_of(job);
     infos.reserve(pids.size() + (summary ? 1 : 0));
     // PSS 成本按进程数线性增长（实测单进程约 0.5-1.3ms），超过阈值时本样本整体跳过：
     // 只对前 N 个进程求和会静默低估作业内存，全有或全无才能保证口径可解释。
@@ -483,20 +502,28 @@ std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job) {
         spdlog::debug("CPUMemCollector: job {} has {} pids > pss_max_processes={}, skipping PSS",
                       job.JobID, pids.size(), pss_max_processes);
     }
-    for (int pid : pids) {
+    for (const auto& member : pids) {
+        const int pid = member.pid;
         if (! Utils::is_process_running(pid)){
             continue;
         }
         CPUMemInfo info;
         if (pid <= 0) continue;
         info.pid = pid;
-        if (!CPUOf(pid, info, sample, now)) info.name = get_process_name(pid);
+        const bool bound = profile && MatchesLiveProcess(member);
+        const bool cpu_ok = CPUOf(pid, info, sample, now);
+        if (!cpu_ok) info.name = get_process_name(pid);
         // 进程已消失/无法读取 status 时不再尝试 PSS，省掉一次必然失败的 open。
-        if (MemOf(pid, info) && !pss_over_cap) PssOf(pid, info);
-        if (!info.pid) continue;
-        // job.JobInfo[fmt::format("proc_info_{}", pid)] = info.get();
+        const bool mem_ok = MemOf(pid, info);
+        if (mem_ok && !pss_over_cap) PssOf(pid, info);
+        if (bound && cpu_ok && mem_ok && info.starttime == member.start_ticks &&
+            MatchesLiveProcess(member)) {
+            profile->observed.end = std::chrono::steady_clock::now();
+            profile->members.emplace(pid, info);
+        }
         infos.push_back(info);
     }
+    if (profile && !MatchesLiveProcess(job.execution.manager)) profile->members.clear();
     spdlog::debug("CPUMemCollector: collected {} entries for job {}", infos.size(), job.JobID);
     if (summary){
         CPUMemInfo sum_info;
@@ -555,7 +582,7 @@ void CPUMemCollector::update_job_peak(const Job& job, CPUMemInfo& summary_info,
 
 std::vector<OutputChannel> CPUMemCollector::output_channels() const {
     return {
-        {"document", OutputKind::Document},
+        {"document", OutputKind::Document, true},
         {"text", OutputKind::Text},
         {"metrics", OutputKind::Metrics}
     };
@@ -614,16 +641,76 @@ MetricBatch CPUMemCollector::to_metrics(const std::vector<CPUMemInfo>& infos) co
     return ret;
 }
 
+nlohmann::json CPUMemCollector::profile_document(uint64_t job_id, ProfileSnapshot current,
+                                               ObservationWindow& observed) {
+    if (current.members.empty() || current.execution_id.empty() || !current.ticket) {
+        profile_samples_.erase(job_id);
+        return nullptr;
+    }
+    auto& previous = profile_samples_[job_id];
+    observed = current.observed;
+    const auto& cpu = current.cpu;
+    const bool continuous = previous.ticket == current.ticket &&
+        previous.execution_id == current.execution_id &&
+        previous.observed.end < current.observed.begin &&
+        cpu.numCores > 0 && cpu.numCores == previous.cpu.numCores &&
+        previous.cpu.total > 0 && cpu.total > previous.cpu.total;
+    nlohmann::json doc = {{"system_cpu_ticks", cpu.total}, {"online_cpus", cpu.numCores},
+                          {"process_data", nlohmann::json::array()}};
+    double percent = 0;
+    bool has_rate = false;
+    long rss = 0;
+    for (const auto& [pid, info] : current.members) {
+        auto row = ToJson(info);
+        row.erase("cpuPercent"); // the persistent baseline can predate this subscription
+        rss += info.mem_rss_kb;
+        const auto old = previous.members.find(pid);
+        if (continuous && old != previous.members.end()) {
+            const auto& before = old->second;
+            if (info.starttime == before.starttime && info.utime >= before.utime &&
+                info.stime >= before.stime && info.cutime >= before.cutime && info.cstime >= before.cstime) {
+                const double ticks = double(info.utime - before.utime) + double(info.stime - before.stime) +
+                                     double(info.cutime - before.cutime) + double(info.cstime - before.cstime);
+                const double rate = 100.0 * ticks / double(cpu.total - previous.cpu.total) * cpu.numCores;
+                row["cpuPercent"] = rate;
+                percent += rate;
+                has_rate = true;
+                observed.begin = previous.observed.begin;
+            }
+        }
+        doc["process_data"].push_back(std::move(row));
+    }
+    doc["summary"] = {{"mem_rss_kb", rss}};
+    if (has_rate) doc["summary"]["cpuPercent"] = percent;
+    // Replace the whole set: even a one-tick omission breaks that PID's baseline.
+    // Store the raw interval, never the extended interval of the emitted delta.
+    previous = std::move(current);
+    return doc;
+}
+
 CollectOutcome CPUMemCollector::collect(const Job& job, OutputContext& output) {
     if (!inited) {
         return {CollectState::Failed, "CPUMemCollector not initialized"};
     }
     // 无论目标数量多少，只采样一次。
-    const auto infos = sample_job(job);
+    const auto* direct = output.direct_target("document");
+    ProfileSnapshot current;
+    current.ticket = output.stream_ticket("document");
+    if (current.ticket) current.execution_id = job.profile_execution_id;
+    const auto infos = sample_job(job, current.ticket ? &current : nullptr);
     const auto& sample = output.sample();
 
-    if (output.enabled("document")) {
-        output.emit("document", Document{to_document(infos)});
+    if (direct) {
+        ObservationWindow observed;
+        auto doc = profile_document(job.JobID, std::move(current), observed);
+        if (!doc.is_null())
+            (void)output.emit_to("document", direct->writer_name, Document{std::move(doc)}, observed);
+        for (const auto& target : output.targets("document")) {
+            if (target.writer_name != direct->writer_name)
+                (void)output.emit_to("document", target.writer_name, Document{to_document(infos)});
+        }
+    } else if (output.enabled("document")) {
+        (void)output.emit("document", Document{to_document(infos)});
     }
     if (output.enabled("text")) {
         const auto& targets = output.targets("text");

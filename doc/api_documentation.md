@@ -713,6 +713,15 @@ old clients do not need to change.
 
 ### Opt-in node profile relay
 
+For a live CPU or NewIO document stream, the instance must already be
+collecting this job. CPU rates use the same tick accounting as the persistent
+collector (including children at reap time). They are not a measure of CPU
+time consumed strictly inside the interval: do not sum a reaped child's
+historical samples with the parent's later increase. NewIO requires
+`include_process_details: true` to emit verified member samples. A route
+alone does not guarantee any samples. First samples have no rate; a zero
+rate is a measured zero over a valid interval.
+
 This is a protected **node service** endpoint, not the end-user Attach Job API.
 It requires the node service token and is off unless `profile_stream.enabled`
 is set to `true` in the Trigger configuration. The pilot requires the

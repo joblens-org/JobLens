@@ -1,5 +1,6 @@
 #include "collector/cpumem_collector.hpp"
 #include "core/collector_execution_context.hpp"
+#include "core/liveness.hpp"
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -157,6 +158,14 @@ extern "C" long __wrap_sysconf(int name) {
 
 // 访问私有基线表，用于验证陈旧 PID 基线的清理行为。
 struct CPUMemCollectorTestAccess {
+    static nlohmann::json profile(CPUMemCollector& collector, const Job& job, uint64_t ticket,
+                                  ObservationWindow& window, nlohmann::json& persistent) {
+        CPUMemCollector::ProfileSnapshot snapshot;
+        snapshot.ticket = ticket;
+        snapshot.execution_id = job.profile_execution_id;
+        persistent = collector.to_document(collector.sample_job(job, &snapshot));
+        return collector.profile_document(job.JobID, std::move(snapshot), window);
+    }
     static void insert_stale(CPUMemCollector& collector, int pid,
                              const std::chrono::steady_clock::time_point& seen) {
         collector.pid_state_dict[pid].last_seen = seen;
@@ -218,6 +227,78 @@ struct Child {
     ~Child() { if (pid > 0) { kill(pid, SIGTERM); waitpid(pid, nullptr, 0); } }
 };
 
+static void check_profile() {
+    using Clock = std::chrono::steady_clock;
+    Child child;
+    const auto boot = read_boot_id();
+    const auto start = read_process_start_ticks(child.pid).value();
+    Job job;
+    job.JobID = 42;
+    job.profile_execution_id = "first";
+    job.execution.manager = {getpid(), read_process_start_ticks(getpid()).value(), boot};
+    job.execution.pid_identities = {{child.pid, start, boot}};
+    CPUMemCollector collector;
+    require(init_collector(collector, {{"summary", true}, {"pss", false}}), "profile init failed");
+    ObservationWindow window;
+    nlohmann::json persistent;
+    auto observe = [&](uint64_t ticket) {
+        return CPUMemCollectorTestAccess::profile(collector, job, ticket, window, persistent);
+    };
+    const auto begin = Clock::now();
+    auto first = observe(1);
+    require(first.at("process_data").at(0).at("pid") == child.pid &&
+            !first.at("process_data").at(0).contains("cpuPercent") &&
+            !first.at("summary").contains("cpuPercent") &&
+            persistent.at("summary").at("cpuPercent") == 0.0 &&
+            window.begin >= begin && window.end >= window.begin && window.end <= Clock::now(),
+            "first live profile must have a true snapshot window and no rate");
+    auto& member = job.execution.pid_identities.front();
+    member.boot_id = "other-boot";
+    require(observe(1).is_null(), "foreign boot was accepted");
+    member.boot_id = boot;
+    ++member.start_ticks;
+    require(observe(1).is_null(), "reused PID was accepted");
+    member.start_ticks = start;
+
+    const auto cores = __real_sysconf(_SC_NPROCESSORS_ONLN);
+    auto sample = [&](unsigned long long total, unsigned long long user, unsigned long long children,
+                      uint64_t ticket = 1) {
+        write_fake_stat("/proc/stat", make_proc_stat_line(total));
+        write_fake_stat(stat_path(child.pid),
+                        make_stat_line_with_children(child.pid, "worker", user, 0, children, 0, start));
+        return observe(ticket);
+    };
+    require(!sample(100, 10, 0).at("summary").contains("cpuPercent"), "gap reused CPU baseline");
+    const auto baseline = window;
+    const auto rate = sample(500, 20, 90);
+    require(rate.at("online_cpus") == cores && rate.at("system_cpu_ticks") == 500 &&
+            rate.at("process_data").at(0).at("cpuPercent") == 25.0 * cores &&
+            rate.at("summary").at("cpuPercent") == 25.0 * cores &&
+            window.begin == baseline.begin && window.end > baseline.end,
+            "profile rate omitted children, used wrong system ticks or failed to include baseline");
+    require(sample(600, 20, 90).at("summary").at("cpuPercent") == 0.0 &&
+            window.begin > baseline.end, "idle rate was omitted or observation window chained");
+    require(!sample(700, 10, 120).at("summary").contains("cpuPercent"),
+            "one regressing CPU counter was hidden by a growing total");
+    require(!sample(700, 20, 120).at("summary").contains("cpuPercent"), "zero denominator accepted");
+    require(!sample(800, 30, 120, 2).at("summary").contains("cpuPercent") &&
+            persistent.at("summary").at("cpuPercent") == 10.0 * cores,
+            "subscription replacement reused a rate or reset persistent data");
+    job.profile_execution_id = "replacement";
+    require(!sample(900, 40, 120, 2).at("summary").contains("cpuPercent"),
+            "CPU rate crossed an execution boundary");
+    collector.on_job_removed(job);
+    require(!sample(1000, 50, 120, 2).at("summary").contains("cpuPercent"),
+            "CPU rate survived collector detachment");
+    collector.deinit();
+    for (const auto& [path, fd] : fake_file_fds) {
+        close(fd);
+        unlink(fake_files.at(path).c_str());
+    }
+    fake_files.clear();
+    fake_file_fds.clear();
+}
+
 int main() {
     spdlog::set_level(spdlog::level::warn);
     try {
@@ -226,6 +307,10 @@ int main() {
         Child child;
         CPUMemCollector collector;
         require(init_collector(collector, {}), "collector init failed");
+        for (const auto& channel : collector.output_channels()) {
+            require(channel.carries_observation_window == (channel.name == "document"),
+                    "only CPU documents must advertise an observation window");
+        }
         Job job;
         job.JobID = 7;
         set_pids(job, {getpid(), child.pid});
@@ -622,7 +707,8 @@ int main() {
             fake_file_fds.clear();
         }
 
-        std::cout << "PASS CPUMem real proc samples, shared CPU inputs, comm fallback, PID reuse guard, "
+        check_profile();
+        std::cout << "PASS CPUMem verified profile windows and rates, real proc samples, shared CPU inputs, comm fallback, PID reuse guard, "
                      "per-PID system baseline across jobs and identity-aware stale baseline pruning, "
                      "job peak from aggregated series, VmSwap, PSS aggregate/switch/degrade/cap, "
                      "reaped children CPU\n";

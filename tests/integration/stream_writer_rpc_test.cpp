@@ -72,9 +72,12 @@ struct FixtureCollector : IPeriodicJobCollector {
     }
     CollectOutcome collect(const Job& job, OutputContext& out) override {
         const auto observed = Clock::now();
-        if (out.enabled("document"))
-            (void)out.emit("document", Document{{{"job", job.JobID}, {"instance", get_name()}}},
-                           ObservationWindow{observed, observed});
+        if (const auto* target = out.direct_target("document")) {
+            if (out.stream_ticket("document"))
+                (void)out.emit_to("document", target->writer_name,
+                                  Document{{{"job", job.JobID}, {"instance", get_name()}}},
+                                  ObservationWindow{observed, observed});
+        }
         if (out.enabled("binary"))
             (void)out.emit("binary", Binary{bytes(256 * 1024), "test-vector"}, ObservationWindow{observed, observed});
         return {};

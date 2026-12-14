@@ -62,6 +62,12 @@ public:
     /// 通道已绑定的目标；未知通道返回空列表。
     const std::vector<OutputTarget>& targets(std::string_view channel) const;
 
+    /// 已配置的按需目标（无订阅也返回）。与 targets 中的对应项指向同一对象。
+    const OutputTarget* direct_target(std::string_view channel) const;
+
+    /// 固定本次采样的订阅代次；0 表示本轮不生成流副本。不可用于跨执行标识。
+    uint64_t stream_ticket(std::string_view channel) const;
+
     /// 向通道的全部目标广播一条记录。
     [[nodiscard]] EmitReport emit(std::string_view channel, OutputPayload payload,
                                   std::optional<ObservationWindow> observed = std::nullopt);
