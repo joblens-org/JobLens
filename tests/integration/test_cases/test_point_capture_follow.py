@@ -89,6 +89,14 @@ class _FollowReader:
         finally:
             _root(self.worker, f'rm -rf -- {self.path}')
 
+    def replay_snapshot(self, snapshot):
+        """Match every paged row; newer live frames stay in records for the final check."""
+        records = self.read()
+        assert self.ended is None
+        shared = min(len(records), len(snapshot))
+        assert records[:shared] == snapshot[:shared]
+        return len(records) >= len(snapshot)
+
     def read(self):
         text = _root(self.worker, f'tail -c +{self.offset + 1} {self.path}/frames').stdout
         complete = text[:text.rfind('\n') + 1]
