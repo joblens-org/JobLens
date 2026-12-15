@@ -218,33 +218,40 @@ void slurm_steps_and_pid_reuse()
     check(!SlurmJob::step_value("nope").has_value(), "unknown step name has no value");
 
     // The step cgroup is the authoritative source for the batch step (which
-    // exports no SLURM_STEP_ID). Only the "<job_N>/step_<name>" shape counts.
+    // exports no SLURM_STEP_ID). Only a mount-relative "<job_N>/step_<name>" counts.
+    const std::string mount = "/sys/fs/cgroup";
+    const auto step_scope = [&](const std::string& path) {
+        return SlurmJob::cgroup_step(DiscoveryEnvironment{}, mount + path);
+    };
     {
-        const auto batch = SlurmJob::parse_cgroup_job_step(
+        const auto batch = step_scope(
             "/system.slice/slurmstepd.scope/job_158/step_batch/user/task_special");
         check(batch && batch->job_id == 158 && batch->step == SlurmJob::kSlurmBatchStepValue,
               "the batch step must be parsed from the step cgroup");
-        const auto zero = SlurmJob::parse_cgroup_job_step("/slurm/uid_0/job_9102/step_0");
+        const auto zero = step_scope("/slurm/uid_0/job_9102/step_0");
         check(zero && zero->job_id == 9102 && zero->step == 0,
               "a numeric step must be parsed from the step cgroup");
-        const auto extern_step = SlurmJob::parse_cgroup_job_step(
+        const auto extern_step = step_scope(
             "/system.slice/slurmstepd.scope/job_9103/step_extern/slurm");
         check(extern_step && extern_step->step == SlurmJob::kSlurmExternStepValue,
               "the extern step must be parsed from the step cgroup");
-        const auto nested = SlurmJob::parse_cgroup_job_step(
+        const auto nested = step_scope(
             "/system.slice/slurmstepd.scope/job_158/step_batch/user/task_special/task_1");
         check(nested && nested->step == SlurmJob::kSlurmBatchStepValue,
               "nested task directories must not shadow the step");
     }
-    check(!SlurmJob::parse_cgroup_job_step("/slurm/job_1/task_special").has_value(),
+    check(!step_scope("/slurm/job_1/task_special").has_value(),
           "a task directory is not a step identity");
-    check(!SlurmJob::parse_cgroup_job_step("/slurm/job_0/step_1").has_value(),
+    check(!step_scope("/slurm/job_0/step_1").has_value(),
           "job id zero is not a job");
-    check(!SlurmJob::parse_cgroup_job_step("/slurm/job_1/step_4294967290").has_value(),
+    check(!step_scope("/slurm/job_1/step_4294967290").has_value(),
           "a reserved step value is not a normal step");
-    check(!SlurmJob::parse_cgroup_job_step("/slurm/job_1/step_x").has_value(),
+    check(!step_scope("/slurm/job_1/step_x").has_value(),
           "a non-numeric step name is invalid");
-    check(!SlurmJob::parse_cgroup_job_step("").has_value(), "an empty path has no step");
+    check(!step_scope("").has_value(), "an empty path has no step");
+    check(!step_scope("/slurm/../job_1/step_0"), "do not normalize parent traversal into a step");
+    check(!SlurmJob::cgroup_step(DiscoveryEnvironment{}, mount + "-sibling/job_1/step_0"),
+          "the mount prefix must end at a path component");
 
     // PID reuse: the same PID with different start ticks or boot ids is a
     // different process.

@@ -4,15 +4,18 @@
 
 ### 1.1 核心分支
 - **main**: 生产稳定分支
-  - 只包含已发布的生产代码
-  - 只能通过Pull Request（PR）合并
+  - 维护稳定版本，已发布版本由 `ver-X.Y.Z` 标签标识
+  - 只接收同一仓库的 `develop` 提交的合并请求（PR）
   - 受保护分支，禁止直接推送
   - 触发 GitHub Actions CI/CD 工作流进行生产验证
 
-- **develop**: 集成分支
+- **develop**: 开发与集成分支
   - 日常开发集成分支
   - 所有功能开发完成后合并至此
+  - 受保护分支，禁止直接推送
   - 触发 GitHub Actions CI/CD 工作流进行开发/测试验证
+
+两条分支均要求经 PR 合并，且至少一名审查者批准。新变更使旧批准失效。
 
 ### 1.2 临时分支
 - **feature/\***: 功能分支
@@ -26,7 +29,7 @@
   - 格式：`hotfix/问题描述-日期`
   - 示例：`hotfix/fix-crash-20231015`
   - 从`main`分支创建
-  - 修复完成后合并到`main`和`develop`
+  - 修复先合入 `develop`，再随 `develop` 合入 `main`
   - **不触发自动部署**
 
 ## 2. 开发流程
@@ -65,13 +68,12 @@
 2. 进行修复和测试
    # 修复问题并充分测试
 
-3. 创建两个合并请求
-   PR1: hotfix → main
-   PR2: hotfix → develop
+3. 发起 hotfix 到 develop 的合并请求
+   - 审查和必需检查通过后合并
 
-4. 合并顺序
-   - 先合并到main（部署到生产）
-   - 再合并到develop（保持同步）
+4. 将 develop 合入 main
+   - 另开一个同仓 develop 到 main 的合并请求
+   - 审查 develop 到 main 的完整差异，等待必需检查通过
 ```
 
 ## 3. 提交规范
@@ -135,21 +137,13 @@ Closes #123
 ## 截图（如适用）
 ```
 
-## 5. CI/CD部署说明
+## 5. 稳定版本发布
 
-### 5.1 自动触发规则
-- **develop分支**: 
-  - 每次合并后自动构建
-  - 部署到开发/测试环境
-  - 运行已配置的构建与打包检查
-
-- **main分支**:
-  - 每次合并后自动构建
-  - 部署到生产环境
-  - 运行生产验证检查
-
-### 5.2 手动部署
-如需手动触发部署相关工作流，可在 GitHub Actions 页面操作。
+1. 从 `develop` 建分支，更新 `CMakeLists.txt` 中的项目版本，在 `CHANGELOG.md` 添加对应的 `## vX.Y.Z (YYYY-MM-DD)` 段落并以 `---` 结束。通过 PR 合入 `develop`。
+2. 核对实际合并候选，等待适用的 CI 和 develop 门禁通过。稳定分支上尚未同步的修复应先并入开发线。
+3. 仅从同仓 `develop` 向 `main` 提交发布 PR。审查完整发布差异，等待检查通过后用合并提交保留两条分支的历史。
+4. 核对合并后的 `main` 代码树与审查过的版本一致，再在该提交上推送新标签 `ver-X.Y.Z`。不移动已发布标签。
+5. 标签触发 Release 工作流。核验发布的 RPM、TGZ 及 `SHA256SUMS.txt`。分支 CI 和版本发布均不会自动向生产主机安装软件。
 
 ## 6. C++开发注意事项
 
@@ -237,3 +231,8 @@ git push origin feature/xxx --force-with-lease
 ---
 
 **注意**: 本规范为团队协作基础，特殊情况下可灵活调整，但需团队讨论同意。如有疑问，请及时咨询技术负责人。
+# develop PR 测试门禁
+
+每个功能 PR 请列明新增行为、不得回归的既有保证、覆盖它们的业务函数/模块/VM 测试，以及命中的专项和对应实际合并候选 SHA 的证据。唯一清单与扩展方法见 `tests/gate/catalog.yaml` 和 `tests/integration/README.md`；删除或削弱断言时说明替代保证并接受评审。
+
+PR 页面按 workflow / job 显示为 `JobLens / develop-gate`；GitHub check-run 名称和保护规则 context 为 `develop-gate`，来源是 `github-actions` app。GitHub check-run 的 `head_sha` 是 PR head，计划和证据绑定的则是实际 merge candidate SHA。当前尚未设为必需检查；启用前须先对隔离环境中的真实合并候选完成验收，再获管理员批准。离线 fixture、仅构建成功或 skipped/neutral 均不能代替验收。

@@ -57,7 +57,13 @@ public:
 
     /// 有界入队。校验在锁外完成；容量检查与预算预留在同一临界区内完成。
     /// 不接受 payload 类型时返回 Unsupported； никогда 不等待队列空位。
-    EnqueueCode try_enqueue(OutputRecordPtr record);
+    EnqueueCode try_enqueue(OutputRecordPtr record, uint64_t ticket = 0);
+
+    bool is_direct() const { return direct_; }
+    // Nonzero tickets identify the exact subscription seen before construction.
+    virtual uint64_t subscription_ticket(const SampleMetadata&, const OutputChannel&) const {
+        return 0;
+    }
 
     std::string get_name(void) const { return name_; }
     std::string get_type(void) const { return type_; }
@@ -67,7 +73,7 @@ public:
     virtual bool accepts(OutputKind kind) const { (void)kind; return false; }
 
     /// 队列/生命周期快照。不等待 flush，不持 collector 锁。
-    nlohmann::json output_status() const;
+    virtual nlohmann::json output_status() const;
 
     void set_perf(bool use, int window_size){
         use_perf = use;
@@ -85,6 +91,11 @@ public:
     }
     
 protected:
+    // Only demand-driven writers own their lifecycle and bounded admission.
+    enum class Admission { Buffered, Direct };
+    BaseWriter(std::string name, std::string type, std::string config_name, Admission admission);
+    virtual EnqueueCode enqueue_direct(OutputRecordPtr, uint64_t) { return EnqueueCode::StreamDropped; }
+
     /// 唯一的后端写入接口：writer 只消费已准备好的记录。
     virtual bool flush_impl(const std::vector<OutputRecordPtr>& batch);
     /// 原生批次失败回调。引用仅在回调期间有效。
@@ -117,6 +128,7 @@ private:
     void flush_buffer(const Buffer& buf);
     void release_budget(size_t records, size_t bytes);
 
+    const bool direct_;
     size_t buf_capacity_;
     size_t max_pending_records_;
     size_t max_pending_bytes_;

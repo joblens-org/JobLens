@@ -18,6 +18,7 @@
 #include "core/output_record.h"
 #include "icollector.h"
 #include <chrono>
+#include <map>
 #include <spdlog/spdlog.h>
 
 struct CPUMemInfo{
@@ -58,6 +59,7 @@ public:
     bool init(const nlohmann::json& cfg, CollectorInitContext& context) override;
     CollectOutcome collect(const Job& job, OutputContext& output) override;
     void deinit() noexcept override;
+    void on_job_removed(const Job& job) override { profile_samples_.erase(job.JobID); }
     std::vector<OutputChannel> output_channels() const override;
     std::vector<CPUMemInfo> sample_job(const Job& job);
     nlohmann::json to_document(const std::vector<CPUMemInfo>& infos) const;
@@ -74,6 +76,19 @@ private:
         long numCores;
         unsigned long long total;
     };
+    // One verified generation per job and subscription. Never reuse the
+    // persistent writer's PID history for a rate on the live stream.
+    struct ProfileSnapshot {
+        uint64_t ticket{};
+        std::string execution_id;
+        CpuSample cpu{};
+        ObservationWindow observed{};
+        std::map<pid_t, CPUMemInfo> members;
+    };
+    std::unordered_map<uint64_t, ProfileSnapshot> profile_samples_;
+    std::vector<CPUMemInfo> sample_job(const Job& job, ProfileSnapshot* profile);
+    nlohmann::json profile_document(uint64_t job_id, ProfileSnapshot current,
+                                   ObservationWindow& observed);
     // PSS 读取策略：Rollup 读 /proc/<pid>/smaps_rollup（内核 4.14+，单次聚合读）；
     // Smaps 为旧内核降级路径（逐 VMA 累加 Pss 行，代价明显更高）；Disabled 表示不采集 PSS。
     enum class PssMode { Disabled, Rollup, Smaps };

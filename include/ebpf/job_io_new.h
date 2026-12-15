@@ -37,12 +37,14 @@ struct job_pid_fd_key {
     u64 job_id;
     u32 pid;
     u32 fd;
+    u64 start_boottime_ns; // group leader; do not merge recycled TGIDs
 };
 
 // enter 侧记录的 fd + 进入时间戳（时延 = exit_ns - enter_ns）
 struct enter_ctx {
     u32 fd;
     u64 ts;
+    u64 job_id;
 };
 
 // 时延直方图 key

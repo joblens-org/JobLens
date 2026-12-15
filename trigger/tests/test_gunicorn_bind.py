@@ -71,3 +71,10 @@ def test_malformed_port_falls_back(tmp_path, monkeypatch):
 def test_loglevel_still_reads_config(tmp_path, monkeypatch):
     module = _load(tmp_path, monkeypatch, "logging:\n  level: debug\n")
     assert module.loglevel == "debug"
+
+
+@pytest.mark.parametrize("config_text", ["point_capture:\n  enabled: true\n",
+                                         "point_capture:\n  enabled: true\nprofile_stream:\n  enabled: true\n"])
+def test_point_follow_gets_thread_capacity_even_without_v1(tmp_path, monkeypatch, config_text):
+    module = _load(tmp_path, monkeypatch, config_text)
+    assert (module.worker_class, module.workers, module.threads) == ("gthread", 1, 8)

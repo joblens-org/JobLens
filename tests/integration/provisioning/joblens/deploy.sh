@@ -56,6 +56,7 @@ CORE_CONFIG=""
 TRIGGER_CONFIG=""
 CONFIG_DEST="/etc/JobLens"
 OUTPUT_LOG="/var/log/joblens/output.log"
+EXPECTED_SHA256=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -98,6 +99,10 @@ while [[ $# -gt 0 ]]; do
         --output-log)
             OUTPUT_LOG="$2"
             shift 2
+            ;;
+        --expected-sha256=*)
+            EXPECTED_SHA256="${1#*=}"
+            shift
             ;;
         --help|-h)
             usage
@@ -142,7 +147,20 @@ echo "==> STEP 1: 安装统一 RPM 包"
 
 echo "  统一 RPM: ${RPM_PATH}"
 
+if [[ -n "${EXPECTED_SHA256}" ]]; then
+    [[ "${EXPECTED_SHA256}" =~ ^[[:xdigit:]]{64}$ ]] || fatal "无效的候选 RPM SHA256"
+    actual_sha256=$(sha256sum "${RPM_PATH}")
+    [[ "${actual_sha256%% *}" == "${EXPECTED_SHA256,,}" ]] || fatal "候选 RPM SHA256 不匹配"
+    CANDIDATE_NEVRA=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "${RPM_PATH}")
+    CANDIDATE_NAME=$(rpm -qp --qf '%{NAME}' "${RPM_PATH}")
+    [[ -n "${CANDIDATE_NEVRA}" && "${CANDIDATE_NAME}" == "joblens" ]] || fatal "候选 RPM 身份无效"
+fi
 dnf install -y "${RPM_PATH}"
+if [[ -n "${EXPECTED_SHA256}" ]]; then
+    INSTALLED_NEVRA=$(rpm -q --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "${CANDIDATE_NAME}")
+    [[ "${INSTALLED_NEVRA}" == "${CANDIDATE_NEVRA}" ]] || fatal "安装后的 RPM NEVRA 不匹配候选"
+    echo "  已验证候选 RPM NEVRA: ${CANDIDATE_NEVRA}"
+fi
 
 echo "  PASS: RPM 安装完成"
 
@@ -279,14 +297,21 @@ fi
 echo "==> STEP 6: 验证 API 响应"
 
 echo "  作业计数: http://localhost:7592/joblens/jobs/count"
-COUNT_RESP=$(curl -sf --max-time 10 http://localhost:7592/joblens/jobs/count 2>/dev/null || true)
-if echo "${COUNT_RESP}" | grep -Eq '"job_count":'; then
-    echo "  PASS: API 正常响应 — ${COUNT_RESP}"
-else
-    echo "FATAL: API 响应异常"
-    echo "  响应内容: ${COUNT_RESP:-无响应}"
-    exit 1
+# RPM 生成的令牌仅在 worker 本机使用，不放进 curl 的参数或 CI 日志。
+if ! COUNT_RESP=$(
+    set +x
+    token=$(sed -n 's/^JOBLENS_TRIGGER_TOKEN=\([[:xdigit:]]\{48\}\|[[:xdigit:]]\{64\}\)$/\1/p' /etc/JobLens/secrets.env)
+    [[ "$token" =~ ^([[:xdigit:]]{48}|[[:xdigit:]]{64})$ ]] || exit 1
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+        curl --disable --config - --noproxy '*' --silent --show-error --fail \
+            --max-time 10 http://localhost:7592/joblens/jobs/count
+); then
+    fatal "作业计数请求失败（检查 worker 的 RPM 鉴权令牌和 Trigger 日志）"
 fi
+if ! grep -Eq '"job_count":[[:space:]]*[0-9]+' <<< "$COUNT_RESP"; then
+    fatal "作业计数 API 未返回非负计数"
+fi
+echo "  PASS: 已通过鉴权，API 返回作业计数"
 
 # ============================================================================
 # STEP 7: 验证 eBPF 程序加载

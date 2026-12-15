@@ -6,12 +6,13 @@
 #   bash tests/integration/run_rule_engine_sandbox_test.sh [build-dir]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
-    | grep -m1 'src/main.cpp.o' | sed 's/ -o .*//' \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
     | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' | tr '\n' ' ')
 
 joblens_test_werror="-Werror"
@@ -42,4 +43,4 @@ ${CXX:-c++} -std=c++17 -O0 -g -Wall -Wextra $joblens_test_werror $joblens_test_d
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/\"$work\/test.o\"}
 command=${command/ -o JobLens / -o \"$work\/test\" }
 (cd "$build"; bash -c "$command")
-timeout 60 "$work/test"
+gate_run_test 60 "$work/test"

@@ -35,6 +35,8 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "core/job_store.hpp"
 
 // What the collection runtime actually holds for one instance. This is the only
@@ -71,6 +73,12 @@ public:
     virtual bool beginDrain(uint64_t job_id) = 0;
     // Actual state for status reporting. Honest about an untracked instance.
     virtual ActualCollectionState actual(uint64_t job_id) = 0;
+    // nullopt = not a configured collector instance. False = no v1 route
+    // for that representation. Does not start or initialize the collector.
+    virtual std::optional<bool> profileRoute(const std::string&, OutputKind) { return std::nullopt; }
+    // Read-only route table for capability discovery. Must not reserve a
+    // subscription, arm a producer or change collection intent.
+    virtual nlohmann::json profileRoutes() = 0;
 };
 
 // Runtime -> registry.

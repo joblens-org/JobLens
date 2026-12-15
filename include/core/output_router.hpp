@@ -33,6 +33,7 @@ struct ResolvedChannel {
     OutputChannel channel;
     std::vector<OutputTarget> targets;
     std::vector<BaseWriter*> writers;
+    std::optional<std::size_t> direct_index;
 };
 
 /// 每个采集器实例一份、运行期不可变的路由表。
@@ -51,7 +52,8 @@ public:
     /// - 空列表显式禁用输出，不回退默认值。
     static BuildResult build(const std::string& collector_name,
                              const std::string& config_name,
-                             const std::vector<OutputChannel>& declared);
+                             const std::vector<OutputChannel>& declared,
+                             CollectorScope scope = CollectorScope::Undefined);
 
     const std::vector<OutputChannel>& channels() const { return channels_; }
     const ResolvedChannel* find(std::string_view name) const;

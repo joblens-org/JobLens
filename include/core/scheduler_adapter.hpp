@@ -105,6 +105,7 @@ struct SchedulerAdapterSettings {
 struct AdapterTraits {
     bool cgroup_scoped_membership = false;  // cgroup.procs is authoritative membership
     bool kernel_attribution = false;        // participates in pid2job/cgroup2job
+    bool requires_empty_execution_scope = false;  // no manager/PID-only automatic retirement
 };
 
 // Structured namespace facts one adapter discriminates by: one value per
@@ -118,8 +119,8 @@ using NamespaceFacts = std::vector<std::string>;
 // The registry owns the decision; the adapter only reports evidence:
 //   * manager                — liveness of the execution manager (Unknown is
 //                              never death evidence);
-//   * cgroup_empty_confirmed — the job cgroup was read and listed no process
-//                              (positive evidence, not missing data);
+//   * cgroup_empty_confirmed — positive empty execution-scope evidence, not a
+//                              failed read or a missing path on its own;
 //   * any_pid_identity_live        — at least one member process answered Alive;
 //   * pid_identity_inconclusive    — at least one member could not be judged.
 struct RefreshResult {
@@ -127,6 +128,11 @@ struct RefreshResult {
     bool cgroup_empty_confirmed = false;
     bool any_pid_identity_live = false;
     bool pid_identity_inconclusive = false;
+    bool execution_scope_populated = false;    // live tasks in the bound scope (possibly unreadable PIDs)
+    // The adapter checked both enumerated and previously recorded membership.
+    // The resulting vector can replace the old one even when partial/empty.
+    bool membership_reconciled = false;
+    std::string cgroup_empty_source;  // optional adapter-specific provenance for the retirement log
 };
 
 // Component-wise compatibility: a component where both sides hold a known,
@@ -243,6 +249,10 @@ public:
         (void)job;
         return {};
     }
+
+    // Exact cgroup inode for the kernel map. An adapter with a bound scope can
+    // resolve this from a checked directory FD instead of reopening a path.
+    virtual uint64_t attributionCgroupId(const Job& job) const;
 
     // ---- structured namespace (scheduler-owned semantics) -----------------
     //

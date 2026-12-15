@@ -76,6 +76,10 @@ install(DIRECTORY ${BPF_OBJECT_DIR}/
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/joblens/bpf_obj/
         FILES_MATCHING PATTERN "*.bpf.o")
 
+# Retain the BSD grant for the BCC-derived ON-CPU attach helper in binaries.
+install(FILES ${CMAKE_SOURCE_DIR}/licenses/BCC-profile.BSD-2-Clause
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/joblens)
+
 # 配置文件
 # 0640：配置里可能出现 ES 凭据；普通用户不得读取。
 install(FILES ${CMAKE_SOURCE_DIR}/config/config.example.yaml
@@ -88,6 +92,11 @@ install(DIRECTORY DESTINATION /var/JobLens
         DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 install(DIRECTORY DESTINATION /var/JobLens/node_pids
         DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+# FileWriter 默认输出目录：默认配置写 /var/log/joblens/output.log，裸装后
+# 该目录必须已存在，否则 writer 因父目录缺失而注册失败。
+install(DIRECTORY DESTINATION /var/log/joblens
+        DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                              GROUP_READ GROUP_EXECUTE)
 
 # 清理 date 库的冗余安装产物
 install(CODE "

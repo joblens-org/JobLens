@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include "core/collector_type.h"
 #include "common/local_rpc.hpp"
+#include "writer/stream_writer.hpp"
 
 #include <random>
 #include <sstream>
@@ -137,7 +138,15 @@ void WriterManager::createAllWritersLocked(){
                 spdlog::error("WriterManager: factory for writer type '{}' returned nullptr, skipping", writer.type);
                 continue;
             }
-            newInst->set_perf(enable_writer_perf, perf_win_size);
+            if (auto stream = std::dynamic_pointer_cast<joblens::profile::StreamWriter>(newInst)) {
+                if (profile_writer_) {
+                    spdlog::error("WriterManager: only one StreamWriter is permitted, skipping '{}'", writer.name);
+                    continue;
+                }
+                profile_writer_ = std::move(stream);
+            } else {
+                newInst->set_perf(enable_writer_perf, perf_win_size);
+            }
             writers_.push_back(std::move(newInst));
             spdlog::info("WriterManager: registered writer '{}' of type '{}'", writer.name, writer.type);
         }catch(const std::exception& e){
@@ -152,8 +161,16 @@ void WriterManager::shutdown() {
     std::vector<std::shared_ptr<BaseWriter>> writers;
     {
         std::lock_guard lg(m_);
+        // Writers only exist after initialize(). Command-line paths (--version,
+        // "collector ...", "writer ...") never initialize the manager, so the
+        // static destructor must not report a shutdown that never happened.
+        // Clearing the flag also makes an explicit shutdown idempotent and
+        // keeps the process-exit destructor from logging it a second time.
+        if (!initialized_) return;
+        initialized_ = false;
         spdlog::info("WriterManager: shutting down...");
         writers.swap(writers_);
+        profile_writer_.reset();
     }
     // 不持 registry 锁 join worker，避免与 writer 回调中的查询互相等待。
     for (auto& writer : writers) {
@@ -178,6 +195,12 @@ const BaseWriter* WriterManager::find(const std::string& name) const
     for (const auto& writer : writers_)
         if (writer->get_name() == name) return writer.get();
     return nullptr;
+}
+
+std::shared_ptr<joblens::profile::StreamWriter> WriterManager::profile_writer() const
+{
+    std::lock_guard lg(m_);
+    return profile_writer_;
 }
 
 std::vector<std::string> WriterManager::names() const

@@ -711,6 +711,55 @@ The v2 job representation includes `JobID`, `revision`, `state`,
 `dump_job` shape is reconstructed by the Trigger adapter from the same record, so
 old clients do not need to change.
 
+### Opt-in node profile relay
+
+For a live CPU or NewIO document stream, the instance must already be
+collecting this job. CPU rates use the same tick accounting as the persistent
+collector (including children at reap time). They are not a measure of CPU
+time consumed strictly inside the interval: do not sum a reaped child's
+historical samples with the parent's later increase. NewIO requires
+`include_process_details: true` to emit verified member samples. A route
+alone does not guarantee any samples. First samples have no rate; a zero
+rate is a measured zero over a valid interval.
+
+This is a protected **node service** endpoint, not the end-user Attach Job API.
+It requires the node service token and is off unless `profile_stream.enabled`
+is set to `true` in the Trigger configuration. The pilot requires the
+packaged Gunicorn 21.2.0 with one `gthread` worker and eight threads. It admits
+at most four simultaneous stream handshakes or responses per worker.
+
+- `GET /joblens/v2/capabilities?include_profile_stream=true` distinguishes
+  `profile_stream_version` (what Core implements) from `profile_stream_ready`
+  (whether Trigger can accept a v1 stream request here). Neither field promises
+  that a particular job or collector can stream.
+- `GET /joblens/v2/jobs/<JobID>?include_stream_identity=true` asks Core for the
+  current verified `execution_id`, if available.
+- `GET /joblens/v2/profile/routes` returns the read-only Core route table
+  (`streams/routes` RPC). It needs the node token but works whether or not
+  `profile_stream.enabled` is on, and it never reserves a subscription. Each
+  entry has `name`, `type`, `scope`, `trigger`, `config_name`, `route_ok`,
+  `route_error`, and `channels`. Each channel has `name`, `kind`,
+  `carries_observation_window`, `writers` (the `{name, type}` of every writer
+  currently bound to it), `direct_writer` (the demand writer, normally the
+  `StreamWriter`, or `null`), `stream` (true only for a Job-scope channel wired
+  directly to a demand writer) and `formats` (`ndjson` for `document`, `framed`
+  for `binary`; empty when the channel cannot serve a v1 relay request). An
+  empty `writers` list means the channel is unbound; `route_ok=false` means the
+  instance failed route compilation and `route_error` says why. This table is
+  the discovery path; `streams/open` remains the admission check.
+- `GET /joblens/v2/jobs/<JobID>/profile/stream?execution_id=...&collector_name=...&format=ndjson|framed`
+  subscribes to one already registered execution. The response starts only
+  after Trigger verifies the FIFO and the complete `meta` frame. The
+  `X-JobLens-Stream-Id` header identifies that subscription. `ndjson` embeds
+  profile JSON as `data`; `framed` preserves the Core v1 byte stream.
+
+No request to this endpoint starts or stops collection. A disconnect releases
+the subscription; reconnecting creates a new stream with no replay. `meta`
+confirms the connection, not that samples are available. EOF without a
+complete `end` frame indicates an interrupted stream. Before response headers,
+capacity exhaustion is `429` for quotas or `503` for insufficient FIFO
+capacity, invalid `meta` is `502`, and a handshake deadline is `504`.
+
 ---
 
 ## Response Status Code Summary

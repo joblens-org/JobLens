@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <thread>
 #include <atomic>
+#include <optional>
 #include <algorithm>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -130,28 +131,18 @@ public:
     
     void register_default_methods() {
         // health检查方法
-        methods_["health"] = [this](const json& params) {
+        register_method("health", [this](const json&) {
             json response;
             response["status"] = "healthy";
             response["timestamp"] = time(nullptr);
-            response["methods_count"] = methods_.size();
+            response["methods_count"] = get_registered_methods().size();
             response["running"] = running_.load();
             response["socket_path"] = socket_path_;
             return response;
-        };
-        
-        // 函数列表方法
-        methods_["func_list"] = [this](const json& params) {
-            std::vector<std::string> method_names;
-            for (const auto& pair : methods_) {
-                method_names.push_back(pair.first);
-            }
-            // 按字母顺序排序
-            std::sort(method_names.begin(), method_names.end());
-            
-            json response = method_names;
-            return response;
-        };
+        }, Access::Local);
+        register_method("func_list", [this](const json&) -> json {
+            return get_registered_methods();
+        }, Access::Local);
     }
     
     void start() {
@@ -199,16 +190,15 @@ public:
             throw RPCError("listen failed");
         }
 
-        loop_thread_ = std::thread(&Impl::handle_loop, this);
-
         running_ = true;
+        loop_thread_ = std::thread(&Impl::handle_loop, this);
         spdlog::info("LocalRPC: server started successfully");
         
     }
     
     void stop() {
+        if (!running_.exchange(false)) return;
         spdlog::info("LocalRPC: stopping server");
-        running_ = false;
         // Hand the descriptor over exactly once: the accept loop may be reading
         // it concurrently (TSan-confirmed race on the plain int), and closing a
         // reused fd would be far worse than the shutdown hiccup.
@@ -226,7 +216,7 @@ public:
         // issued from inside a handler (the loop's own thread) must not
         // self-join; that path keeps the detached behaviour and reports it.
         if (loop_thread_.joinable()) {
-            if (std::this_thread::get_id() == loop_thread_id_) {
+            if (std::this_thread::get_id() == loop_thread_.get_id()) {
                 spdlog::warn("LocalRPC: server stopped from its own handler thread; "
                              "leaving the loop to finish the request");
                 loop_thread_.detach();
@@ -252,7 +242,6 @@ public:
     }
 
     void handle_loop() {
-        loop_thread_id_ = std::this_thread::get_id();
         spdlog::info("LocalRPC: entering main server loop");
         
         while (running_) {
@@ -277,9 +266,10 @@ public:
         spdlog::info("LocalRPC: server loop ended");
     }
 
-    void register_method(const std::string& name, std::function<json(const json&)> func) {
+    void register_method(const std::string& name, std::function<json(const json&)> func, Access access) {
         spdlog::info("LocalRPC: registering method: {}", name);
-        methods_[name] = std::move(func);
+        std::lock_guard lock(methods_mutex_);
+        methods_[name] = {std::move(func), access};
         spdlog::debug("LocalRPC: total registered methods: {}", methods_.size());
     }
     
@@ -292,6 +282,7 @@ public:
     }
     
     std::vector<std::string> get_registered_methods() const {
+        std::lock_guard lock(methods_mutex_);
         std::vector<std::string> method_names;
         for (const auto& pair : methods_) {
             method_names.push_back(pair.first);
@@ -309,6 +300,7 @@ private:
             std::string request_data = recv_all(client_fd);
             if (request_data.empty()) {
                 spdlog::warn("LocalRPC: received empty request from client");
+                untrack_client(client_fd);
                 close(client_fd);
                 return;
             }
@@ -322,8 +314,17 @@ private:
             spdlog::info("LocalRPC: processing method call: {}", method);
             
             json result;
-            if (methods_.count(method)) {
-                result = methods_[method](params);
+            std::optional<Method> entry;
+            {
+                std::lock_guard lock(methods_mutex_);
+                const auto it = methods_.find(method);
+                if (it != methods_.end()) entry = it->second;
+            }
+            if (entry && entry->access == Access::SameUser && !same_user(client_fd)) {
+                result = {{"status", "error"}, {"code", "stream_unavailable"},
+                          {"msg", "subscription requires a private local peer"}};
+            } else if (entry) {
+                result = entry->call(params);
                 spdlog::debug("LocalRPC: method {} executed successfully", method);
             } else {
                 result = {"error", "method not found: " + method};
@@ -347,8 +348,19 @@ private:
     std::thread loop_thread_;
     mutable std::mutex client_mutex_;
     std::set<int> clients_;
-    std::thread::id loop_thread_id_{};
-    std::unordered_map<std::string, std::function<json(const json&)>> methods_;
+    static bool same_user(int fd) {
+        ucred peer{};
+        socklen_t length = sizeof peer;
+        return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) == 0 &&
+               length == sizeof peer && peer.uid == geteuid();
+    }
+
+    struct Method {
+        std::function<json(const json&)> call;
+        Access access = Access::Local;
+    };
+    mutable std::mutex methods_mutex_;
+    std::unordered_map<std::string, Method> methods_;
 };
 
 
@@ -371,10 +383,9 @@ RPCServer::RPCServer(const std::string& socket_path)
 
 RPCServer::~RPCServer() = default;
 
-void RPCServer::register_method(const std::string& name, std::function<nlohmann::json(const nlohmann::json&)> func) {
-    impl_->register_method(name, [func = std::move(func)](const nlohmann::json& params) {
-        return func(params);
-    });
+void RPCServer::register_method(const std::string& name, std::function<nlohmann::json(const nlohmann::json&)> func,
+                                Access access) {
+    impl_->register_method(name, std::move(func), access);
 }
 
 void RPCServer::start() { impl_->start(); }

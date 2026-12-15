@@ -50,13 +50,11 @@ public:
         // A pid exited: the heartbeat may schedule a targeted refresh. Must
         // not do I/O on this thread.
         virtual void attributionExitHint(pid_t pid) = 0;
-        // The execution cgroup of one instance as told by its adapter
-        // (cgroupPathOf); empty = none. Lets this component stay free of
-        // scheduler-facts knowledge.
-        virtual std::string attributionCgroupPath(uint64_t job_id)
+        // The execution cgroup's exact kernel ID, resolved by its adapter.
+        virtual uint64_t attributionCgroupId(uint64_t job_id)
         {
             (void)job_id;
-            return {};
+            return 0;
         }
     };
 

@@ -18,15 +18,7 @@
 #include <chrono>
 #include <thread>
 
-#include "common/ebpf_common.hpp"
 #include "core/job_pid_tracker.hpp"
-
-namespace {
-
-// （job_cgroup_path 已移除：cgroup 路径由 Host::attributionCgroupPath 提供，
-// registry 在那里按 record.adapter 分派到 adapter 的 cgroupPathOf。）
-
-}  // namespace
 
 KernelAttribution::KernelAttribution(Host& host) : host_(host) {}
 
@@ -101,9 +93,7 @@ uint64_t KernelAttribution::resolveCgroupId(const Job& job)
         const auto cached = cgroup_ids_.find(job.JobID);
         if (cached != cgroup_ids_.end()) return cached->second;
     }
-    const auto cg = host_.attributionCgroupPath(job.JobID);
-    if (cg.empty()) return 0;
-    const auto id = EbpfCommon::cgroup_path_to_id(cg).value_or(0);
+    const auto id = host_.attributionCgroupId(job.JobID);
     if (id != 0) {
         std::lock_guard<std::mutex> lock(cache_mtx_);
         cgroup_ids_[job.JobID] = id;

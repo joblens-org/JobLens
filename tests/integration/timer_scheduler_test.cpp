@@ -254,9 +254,12 @@ static void injected_executor_ownership()
 // the same lane.
 static void timer_cancellation_preserves_caller_work()
 {
+    // The executor is declared first so an assertion that exits while a
+    // callback still waits on a gate destroys the gates first: Gate's
+    // destructor releases the waiter before the executor joins it.
+    TaskExecutor executor({1, 64});
     Gate blocker_entered;
     Gate release_blocker;
-    TaskExecutor executor({1, 64});
     std::atomic<int> lane_runs{0};
 
     auto blocker = executor.registerTask("blocker", [&] {
@@ -303,9 +306,10 @@ static void timer_cancellation_preserves_caller_work()
 // T4: repeatedly changing a deadline keeps one active deadline per timer.
 static void reschedule_replaces_deadline()
 {
+    // Declared before the gates for the same unwind-safety reason as T3.
+    TaskExecutor executor({1, 64});
     Gate blocker_entered;
     Gate release_blocker;
-    TaskExecutor executor({1, 64});
     auto blocker = executor.registerTask("blocker", [&] {
         blocker_entered.open();
         release_blocker.wait();
@@ -320,9 +324,25 @@ static void reschedule_replaces_deadline()
     for (int index = 0; index < 100; ++index)
         check(scheduler.triggerTimer(timer), "T4 trigger timer");
 
-    const auto status = scheduler.getPerformanceStats();
-    check(status.at("currentTimerTasks") == 1, "T4 accumulated stale deadlines");
-    check(status.at("tasks").size() == 1, "T4 duplicated timer entries");
+    // The scheduler removes a due deadline while it dispatches it, so an
+    // instantaneous snapshot may legitimately show no pending deadline. The
+    // invariant this case owns is "never more than one deadline per timer":
+    // before the re-arm fix a trigger racing the dispatch left several
+    // entries. Wait for the armed state to settle and reject accumulation.
+    bool armed = false;
+    const auto settle_by = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < settle_by) {
+        const auto status = scheduler.getPerformanceStats();
+        const auto pending = status.at("currentTimerTasks").get<size_t>();
+        check(pending <= 1, "T4 accumulated stale deadlines");
+        check(status.at("tasks").size() == 1, "T4 duplicated timer entries");
+        if (pending == 1) {
+            armed = true;
+            break;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    check(armed, "T4 timer lost its one deadline");
 
     release_blocker.open();
     scheduler.shutdown();
@@ -333,9 +353,10 @@ static void reschedule_replaces_deadline()
 // deadline or releases the callback while it is still executing.
 static void running_cancellation_does_not_revive()
 {
+    // Executor first: a failing check must release the callback before join.
+    TaskExecutor executor({1, 64});
     Gate entered;
     Gate release;
-    TaskExecutor executor({1, 64});
     std::atomic<int> runs{0};
     auto capture = std::make_shared<int>(7);
     std::weak_ptr<int> observer = capture;
@@ -365,9 +386,10 @@ static void running_cancellation_does_not_revive()
 // saturation.
 static void deadline_versus_execution_start()
 {
+    // Executor first: a failing check must release the callback before join.
+    TaskExecutor executor({1, 64});
     Gate blocker_entered;
     Gate release_blocker;
-    TaskExecutor executor({1, 64});
     auto blocker = executor.registerTask("blocker", [&] {
         blocker_entered.open();
         release_blocker.wait();

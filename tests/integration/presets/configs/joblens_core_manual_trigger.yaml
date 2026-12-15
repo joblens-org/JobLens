@@ -5,9 +5,9 @@ lens_config:
   log_level: debug
 
 job_registry_config:
+  reconcile_interval_sec: 5
   job_db_path: /var/JobLens/job.db
-  auto_add_condorjob: false
-  auto_add_slurmjob: false
+  auto_discovery_types: []
 
 condor_job_watcher:
   auto_add_collectors:
@@ -42,9 +42,16 @@ writers_config:
     - name: file_writer
       type: FileWriter
       config: file_writer_config
+    # Trigger 的 /metrics 通过此实例提供的 RPC 读取指标。
+    - name: prmxs_writer
+      type: PrometheusExporterWriter
+      config: prmxs_writer_config
 
 file_writer_config:
   path: /var/log/joblens/output.log
+
+prmxs_writer_config:
+  fifo_path: /var/JobLens/prometheus.fifo
 
 service_registry:
   enabled: false

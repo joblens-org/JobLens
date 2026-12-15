@@ -11,11 +11,35 @@
 #include <sys/un.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 
 namespace {
+class PrivateTestDir {
+public:
+    PrivateTestDir() {
+        char pattern[] = "/tmp/joblens-writer-batch-XXXXXX";
+        char* created = mkdtemp(pattern);
+        if (!created) throw std::runtime_error("could not create private writer test directory");
+        path_ = created;
+    }
+    ~PrivateTestDir() {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+    std::string file(const std::string& name) const { return (path_ / name).string(); }
+private:
+    std::filesystem::path path_;
+};
+
+PrivateTestDir& test_dir() {
+    static PrivateTestDir dir;
+    return dir;
+}
+
 void check(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -56,7 +80,7 @@ nlohmann::json text_data(const nlohmann::json& document) {
 }
 
 void file_batch() {
-    const std::string base = "/tmp/joblens-writer-batch-" + std::to_string(getpid());
+    const std::string base = test_dir().file("batch");
     const std::string path_a = base + "-a.txt";
     const std::string path_b = base + "-b.txt";
     unlink(path_a.c_str());
@@ -86,7 +110,7 @@ void file_batch() {
     check(a == "a1\na2\n", "FileWriter changed text bytes or per-collector routing");
     check(b == "b1\n", "FileWriter changed routing or ordering");
     config.getRawNode("es_test")["outputs"] = YAML::Node(YAML::NodeType::Sequence);
-    config.getRawNode("es_test")["path"] = "/tmp/joblens-writer-batch-default.txt";
+    config.getRawNode("es_test")["path"] = test_dir().file("default.txt");
 }
 
 class TestKafkaWriter : public KafkaWriter {
@@ -374,15 +398,17 @@ void prometheus_batch(const std::string& socket_path) {
 }
 
 void writer_raii() {
-    const std::string path = "/tmp/joblens-writer-raii-" + std::to_string(getpid()) + ".txt";
+    const std::string path = test_dir().file("raii.txt");
     unlink(path.c_str());
     Config::instance().getRawNode("es_test")["path"] = path;
+    std::string accepted;
     {
         FileWriter writer("file_raii", "FileWriter", "es_test");
         for (int i = 0; i < 512; ++i) {
             const auto text = std::to_string(i) + ":" + std::string(1024, 'x') + "\n";
             check(writer.try_enqueue(make_record("file_raii", make_job(i + 1), i, Text{text})) == EnqueueCode::Accepted,
                   "raii enqueue rejected");
+            accepted += text;
         }
     }
     std::ifstream input(path);
@@ -390,6 +416,7 @@ void writer_raii() {
     unlink(path.c_str());
     check(actual.find("0:") == 0 && actual.find("511:") != std::string::npos,
           "FileWriter destructor lost accepted records");
+    check(actual == accepted, "FileWriter destructor changed the accepted FIFO sequence");
 
     HttpFixture http;
     {
@@ -426,21 +453,22 @@ void writer_raii() {
 }
 
 void file_writer_rejects_symlink() {
-    const std::string link = "/tmp/joblens-writer-symlink-" + std::to_string(getpid()) + ".txt";
+    const std::string link = test_dir().file("symlink.txt");
     unlink(link.c_str());
     check(symlink("/etc/hostname", link.c_str()) == 0, "create symlink fixture");
 
     auto& config = Config::instance();
-    config.getRawNode("symlink_test")["path"] = link;
+    config.getRawNode("es_test")["path"] = link;
 
     bool threw = false;
     try {
-        FileWriter writer("symlink", "FileWriter", "symlink_test");
-    } catch (const std::exception&) {
-        threw = true;
+        FileWriter writer("symlink", "FileWriter", "es_test");
+    } catch (const std::exception& error) {
+        threw = std::string(error.what()).find("refusing to follow symlink") != std::string::npos;
     }
     check(threw, "file_writer must refuse a symlink output path");
     unlink(link.c_str());
+    config.getRawNode("es_test")["path"] = test_dir().file("default.txt");
 }
 
 int main(int argc, char** argv) {
@@ -452,6 +480,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     for (const auto& test : std::vector<std::pair<const char*, std::function<void()>>>{
             {"FileWriter text routing", file_batch},
+            {"FileWriter rejects symlink", file_writer_rejects_symlink},
             {"ESWriter document envelope and identity", es_batch},
             {"Prometheus PID merging, order, and RPC", [&] { rpc.start(); prometheus_batch(socket_path); }},
             {"KafkaWriter document wire format", kafka_batch},

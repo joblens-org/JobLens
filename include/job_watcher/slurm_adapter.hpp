@@ -114,6 +114,7 @@ public:
                                const std::string& clusterTag) const override;
     void renderNamespace(Job& job) const override;
     std::string cgroupPathOf(const Job& job) const override;
+    uint64_t attributionCgroupId(const Job& job) const override;
 
 private:
     Job readMemberFacts(const Job& job, const Job* recorded) const;

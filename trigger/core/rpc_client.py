@@ -14,8 +14,8 @@
 import json
 import logging
 import socket
-import os
 import time
+from contextlib import contextmanager
 from typing import Any, Optional, List
 
 logger = logging.getLogger(__name__)
@@ -24,118 +24,84 @@ class RPCError(Exception):
     """RPC调用异常"""
     pass
 
+class RPCDeadlineExceeded(RPCError):
+    """The RPC exceeded its absolute deadline; its result is unknown."""
+
+
 class RPCClient:
-    """
-    与C++ RPC服务端通信的Python客户端
-    """
-    
+    """Each call owns one connection; the client can be shared by request threads."""
+
     def __init__(self, socket_path: str = "/tmp/JobLens/rpc.sock", timeout: float = 5.0):
         self.socket_path = socket_path
         self.timeout = timeout
-        self._sock: Optional[socket.socket] = None
-        
-    def connect(self):
-        """连接到RPC服务端"""
-        if self._sock is not None:
-            return
-            
-        if not os.path.exists(self.socket_path):
-            raise RPCError(f"Socket file not found: {self.socket_path}")
-            
-        try:
-            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._sock.settimeout(self.timeout)
-            self._sock.connect(self.socket_path)
-        except socket.error as e:
-            self._sock = None
-            raise RPCError(f"Failed to connect to RPC server: {e}")
-    
-    def close(self):
-        """关闭连接"""
-        if self._sock:
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RPCDeadlineExceeded("RPC deadline exceeded")
+        return remaining
+
+    @contextmanager
+    def _connection(self, deadline: float):
+        self._remaining(deadline)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             try:
-                self._sock.close()
-            except:
-                pass
-            finally:
-                self._sock = None
-    
-    def _send_all(self, data: bytes):
-        """发送所有数据"""
-        if self._sock is None:
-            raise RPCError("Not connected to server")
-            
-        total_sent = 0
-        while total_sent < len(data):
-            try:
-                sent = self._sock.send(data[total_sent:])
-                if sent == 0:
-                    raise RPCError("Socket connection broken")
-                total_sent += sent
-            except socket.error as e:
-                raise RPCError(f"Send failed: {e}")
-    
-    def _recv_all(self) -> str:
-        chunks = []
-        self._sock.settimeout(self.timeout)
+                sock.settimeout(self._remaining(deadline))
+                sock.connect(self.socket_path)
+            except FileNotFoundError as e:
+                raise RPCError(f"Socket file not found: {self.socket_path}") from e
+            except socket.timeout as e:
+                raise RPCDeadlineExceeded("RPC deadline exceeded") from e
+            except OSError as e:
+                raise RPCError(f"Failed to connect to RPC server: {e}") from e
+            yield sock
+
+    def check_connection(self) -> None:
+        """Probe Core at startup without retaining the connection."""
+        with self._connection(time.monotonic() + self.timeout):
+            pass
+
+    def call(self, method: str, params: Any = None, *, deadline: Optional[float] = None) -> Any:
+        """Use one monotonic deadline for connect, send and the EOF-delimited reply."""
+        call_deadline = time.monotonic() + self.timeout
+        if deadline is not None:
+            call_deadline = min(call_deadline, deadline)
+        request = {"method": method, "params": params if params is not None else {}}
+
         try:
-            while True:
-                chunk = self._sock.recv(4096)
-                if not chunk:
-                    break  # 对端关闭
-                chunks.append(chunk)
-        except socket.timeout:
-            pass  # 超时也算读完
-        return b''.join(chunks).decode('utf-8')
-    
-    def call(self, method: str, params: Any = None) -> Any:
-        """
-        调用远程方法
-        """
-        self.connect()
-        
-        request = {
-            "method": method,
-            "params": params if params is not None else {}
-        }
-        
-        try:
-            request_data = json.dumps(request)
-            logger.debug("RPC request: method=%s, params_size=%d", method, len(request_data))
-            self._send_all(request_data.encode('utf-8'))
-            
-            # 关闭连接的写端，让服务器知道请求结束
-            self._sock.shutdown(socket.SHUT_WR)
-            
-            response_data = self._recv_all()
-            if not response_data:
+            request_data = json.dumps(request).encode("utf-8")
+            logger.debug("RPC request: method=%s, size=%d", method, len(request_data))
+            with self._connection(call_deadline) as sock:
+                sock.settimeout(self._remaining(call_deadline))
+                sock.sendall(request_data)
+                sock.shutdown(socket.SHUT_WR)
+
+                chunks = bytearray()
+                while True:
+                    sock.settimeout(self._remaining(call_deadline))
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+
+            self._remaining(call_deadline)
+            if not chunks:
                 raise RPCError("Empty response from server")
-                
-            response = json.loads(response_data)
-            if (isinstance(response, list) and len(response) == 2
-                    and response[0] == "error" and isinstance(response[1], str)):
-                raise RPCError(response[1])
-            if isinstance(response, dict):
-                logger.debug("RPC response: method=%s, status=%s, msg=%s",
-                             method, response.get('status'), response.get('msg', ''))
-            else:
-                logger.debug("RPC response: method=%s, type=%s, len=%d",
-                             method, type(response).__name__,
-                             len(response) if hasattr(response, '__len__') else -1)
-            
-            self.close()
-            return response
-            
-        except json.JSONDecodeError as e:
-            logger.error("RPC JSON decode error: method=%s, error=%s", method, str(e))
-            raise RPCError(f"Invalid JSON response: {e}")
-        except Exception as e:
-            self.close()
-            if isinstance(e, RPCError):
-                raise
-            logger.error("RPC call exception: method=%s, error=%s", method, str(e))
-            raise RPCError(f"RPC call failed: {e}")
-        
+            response = json.loads(chunks.decode("utf-8"))
+        except socket.timeout as e:
+            # A valid-looking JSON prefix is not a reply until Core closes its
+            # write end. Never replay a timed-out request; Core may have acted.
+            raise RPCDeadlineExceeded("RPC deadline exceeded") from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise RPCError(f"Invalid JSON response: {e}") from e
+        except (OSError, TypeError, ValueError) as e:
+            raise RPCError(f"RPC call failed: {e}") from e
+
+        if (isinstance(response, list) and len(response) == 2
+                and response[0] == "error" and isinstance(response[1], str)):
+            raise RPCError(response[1])
+        return response
 
     def health_check(self) -> bool:
         """检查服务健康状态"""

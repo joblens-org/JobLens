@@ -21,6 +21,7 @@
 #include "common/utils.hpp"
 
 #include <iostream>
+#include <algorithm>
 #include <tuple>
 #include <fmt/core.h>
 #include "common/local_rpc.hpp"
@@ -785,8 +786,70 @@ void CollectorScheduler::updateJobCollect(const Job& job){
     notifySystemCollectors(job, JobEvent::Updated);
 }
 
+std::optional<bool> CollectorScheduler::profileRoute(const std::string& name, OutputKind kind) {
+    std::lock_guard lock(m_);
+    const auto it = collector_info_dict.find(name);
+    if (it == collector_info_dict.end()) return std::nullopt;
+    const auto& info = it->second;
+    if (!info.route_ok() || !info.router || info.scope != CollectorScope::Job) return false;
+    for (const auto& channel : info.router->channels()) {
+        if (channel.kind == kind && info.router->find(channel.name)->direct_index) return true;
+    }
+    return false;
+}
+
+nlohmann::json CollectorScheduler::profileRoutes() {
+    std::lock_guard lock(m_);
+    std::vector<std::string> names;
+    names.reserve(collector_info_dict.size());
+    for (const auto& entry : collector_info_dict) names.push_back(entry.first);
+    std::sort(names.begin(), names.end());
+
+    nlohmann::json routes = nlohmann::json::array();
+    for (const auto& name : names) {
+        const auto& info = collector_info_dict.at(name);
+        nlohmann::json channels = nlohmann::json::array();
+        for (const auto& channel : info.channels) {
+            const ResolvedChannel* resolved = info.router ? info.router->find(channel.name) : nullptr;
+            nlohmann::json writers = nlohmann::json::array();
+            nlohmann::json direct = nullptr;
+            if (resolved) {
+                for (const auto& target : resolved->targets)
+                    writers.push_back({{"name", target.writer_name}, {"type", target.writer_type}});
+                if (resolved->direct_index && *resolved->direct_index < resolved->targets.size())
+                    direct = resolved->targets[*resolved->direct_index].writer_name;
+            }
+            // A v1 relay request only succeeds for a Job-scope collector whose
+            // channel is wired directly to a demand writer (StreamWriter).
+            const bool stream = info.route_ok() && info.scope == CollectorScope::Job &&
+                                resolved && resolved->direct_index.has_value();
+            nlohmann::json formats = nlohmann::json::array();
+            if (stream) {
+                if (channel.kind == OutputKind::Document) formats.push_back("ndjson");
+                else if (channel.kind == OutputKind::Binary) formats.push_back("framed");
+            }
+            channels.push_back({{"name", channel.name},
+                                {"kind", to_string(channel.kind)},
+                                {"carries_observation_window", channel.carries_observation_window},
+                                {"writers", std::move(writers)},
+                                {"direct_writer", std::move(direct)},
+                                {"stream", stream},
+                                {"formats", std::move(formats)}});
+        }
+        routes.push_back({{"name", info.name},
+                          {"type", info.type},
+                          {"scope", to_string(info.scope)},
+                          {"trigger", to_string(info.trigger)},
+                          {"config_name", info.config_name},
+                          {"route_ok", info.route_ok()},
+                          {"route_error", info.route_error},
+                          {"channels", std::move(channels)}});
+    }
+    return {{"status", "ok"}, {"routes", std::move(routes)}};
+}
+
 void CollectorScheduler::buildOutputRoute(collector_info& info) {
-    auto result = OutputRouter::build(info.name, info.config_name, info.channels);
+    auto result = OutputRouter::build(info.name, info.config_name, info.channels, info.scope);
     if (!result.ok()) {
         info.route_error = result.error;
         runtime_->error(info.name, result.error);

@@ -62,6 +62,10 @@ def _expected_token() -> str:
     return os.environ.get(TOKEN_ENV, "").strip()
 
 
+def protected_routes_enabled() -> bool:
+    return not _auth_disabled() and bool(_expected_token())
+
+
 def _supplied_token() -> str:
     header = request.headers.get("Authorization", "") or ""
     if header.lower().startswith("bearer "):

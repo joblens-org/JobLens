@@ -40,6 +40,11 @@
 
 struct Document { nlohmann::json value; };
 struct Text { std::string value; };
+struct Binary { std::vector<uint8_t> bytes; std::string format; };
+
+inline bool operator==(const Binary& a, const Binary& b) {
+    return a.bytes == b.bytes && a.format == b.format;
+}
 
 inline bool operator==(const Document& a, const Document& b) { return a.value == b.value; }
 inline bool operator==(const Text& a, const Text& b) { return a.value == b.value; }
@@ -90,7 +95,7 @@ inline bool operator==(const MetricBatch& a, const MetricBatch& b)
     return a.samples == b.samples;
 }
 
-using OutputPayload = std::variant<Document, Text, MetricBatch>;
+using OutputPayload = std::variant<Document, Text, MetricBatch, Binary>;
 
 inline OutputKind kind_of(const OutputPayload& payload)
 {
@@ -98,6 +103,7 @@ inline OutputKind kind_of(const OutputPayload& payload)
         case 0: return OutputKind::Document;
         case 1: return OutputKind::Text;
         case 2: return OutputKind::Metrics;
+        case 3: return OutputKind::Binary;
     }
     return OutputKind::Document;
 }
@@ -111,6 +117,13 @@ struct SampleMetadata {
     std::chrono::system_clock::time_point sampled_at;
 };
 
+// Same-host CLOCK_MONOTONIC (steady_clock on Linux). This is observation
+// evidence supplied by the collector, never an emit or session timestamp.
+struct ObservationWindow {
+    std::chrono::steady_clock::time_point begin;
+    std::chrono::steady_clock::time_point end;
+};
+
 struct OutputRecord {
     std::shared_ptr<const SampleMetadata> sample;
     std::string channel;
@@ -118,13 +131,14 @@ struct OutputRecord {
     std::string record_id;
     OutputPayload payload;
     size_t accounted_bytes = 0;
+    std::optional<ObservationWindow> observed;
 };
 
 using OutputRecordPtr = std::shared_ptr<const OutputRecord>;
 
 /// 入队结果。放在 output_record.h 中，BaseWriter 在路由层之前即可使用。
 enum class EnqueueCode {
-    Accepted, QueueFull, TooLarge, Closed, Unsupported, Failed
+    Accepted, QueueFull, TooLarge, Closed, Unsupported, Failed, NotSubscribed, StreamDropped
 };
 
 inline const char* to_string(EnqueueCode code)
@@ -136,8 +150,16 @@ inline const char* to_string(EnqueueCode code)
         case EnqueueCode::Closed:      return "closed";
         case EnqueueCode::Unsupported: return "unsupported";
         case EnqueueCode::Failed:      return "failed";
+        case EnqueueCode::NotSubscribed: return "not_subscribed";
+        case EnqueueCode::StreamDropped: return "stream_dropped";
     }
     return "unknown";
+}
+
+inline bool enqueue_failed(EnqueueCode code)
+{
+    return code != EnqueueCode::Accepted && code != EnqueueCode::NotSubscribed &&
+           code != EnqueueCode::StreamDropped;
 }
 
 namespace output_size {
@@ -182,6 +204,8 @@ inline size_t estimate_output_bytes(const OutputPayload& payload)
             total += output_size::estimate_json(value.value);
         } else if constexpr (std::is_same_v<T, Text>) {
             total += value.value.capacity() + 32;
+        } else if constexpr (std::is_same_v<T, Binary>) {
+            total += value.bytes.capacity() + value.format.capacity();
         } else if constexpr (std::is_same_v<T, MetricBatch>) {
             total += value.samples.capacity() * sizeof(MetricSample);
             for (const auto& sample : value.samples) {

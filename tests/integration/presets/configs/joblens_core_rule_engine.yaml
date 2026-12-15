@@ -6,21 +6,21 @@ lens_config:
 
 job_registry_config:
   job_db_path: /var/JobLens/job.db
-  auto_add_condorjob: true
-  auto_add_slurmjob: true
-  rules_dir: /var/JobLens/integration-rules
+  auto_discovery_types: [condor, slurm]
+  capture_all: false
+  reconcile_interval_sec: 5
 
 condor_job_watcher:
+  auto_add: rule
+  rules_dir: /var/JobLens/integration-rules
   auto_add_collectors:
     - cpumem_collector
-  use_rules: true
-  rules_prefix: condor_job_
 
 slurm_job_watcher:
+  auto_add: rule
+  rules_dir: /var/JobLens/integration-rules
   auto_add_collectors:
     - cpumem_collector
-  use_rules: true
-  rules_prefix: slurm_job_
 
 collectors_config:
   enable_collector_perf: true

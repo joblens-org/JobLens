@@ -67,18 +67,25 @@ std::size_t positive_limit(const std::string& writer_name, const char* key,
 
 // -------------------- 构造 / 析构 --------------------
 BaseWriter::BaseWriter(std::string name, std::string type, std::string config_name)
+    : BaseWriter(std::move(name), std::move(type), std::move(config_name), Admission::Buffered)
+{}
+
+BaseWriter::BaseWriter(std::string name, std::string type, std::string config_name,
+                       Admission admission)
     : name_(std::move(name)),
       type_(std::move(type)),
       config_name_(std::move(config_name)),
-      buf_capacity_(positive_limit(name_, "buffer_capacity", "", 1024)),
-      max_pending_records_(positive_limit(name_, "max_pending_records", config_name_, 4096)),
-      max_pending_bytes_(positive_limit(name_, "max_pending_bytes", config_name_, 67108864)),
-      max_record_bytes_(positive_limit(name_, "max_record_bytes", config_name_, 8388608)),
-      front_(std::make_unique<Buffer>(buf_capacity_)),
-      back_(std::make_unique<Buffer>(buf_capacity_))
+      direct_(admission == Admission::Direct),
+      buf_capacity_(direct_ ? 0 : positive_limit(name_, "buffer_capacity", "", 1024)),
+      max_pending_records_(direct_ ? 0 : positive_limit(name_, "max_pending_records", config_name_, 4096)),
+      max_pending_bytes_(direct_ ? 0 : positive_limit(name_, "max_pending_bytes", config_name_, 67108864)),
+      max_record_bytes_(direct_ ? 0 : positive_limit(name_, "max_record_bytes", config_name_, 8388608))
 {
+    if (direct_) return;
     if (max_record_bytes_ > max_pending_bytes_)
         throw std::invalid_argument("BaseWriter '" + name_ + "': max_record_bytes cannot exceed max_pending_bytes");
+    front_ = std::make_unique<Buffer>(buf_capacity_);
+    back_ = std::make_unique<Buffer>(buf_capacity_);
     // 所有 worker 可见字段初始化完成后才启动线程。
     flush_thread_ = std::thread(&BaseWriter::flush_worker, this);
 }
@@ -105,8 +112,14 @@ void BaseWriter::shutdown()
 }
 
 // -------------------- 公有接口 --------------------
-EnqueueCode BaseWriter::try_enqueue(OutputRecordPtr record)
+EnqueueCode BaseWriter::try_enqueue(OutputRecordPtr record, uint64_t ticket)
 {
+    if (direct_) {
+        if (!record) return EnqueueCode::Failed;
+        if (!accepts(kind_of(record->payload))) return EnqueueCode::Unsupported;
+        if (!ticket) return EnqueueCode::NotSubscribed;
+        return enqueue_direct(std::move(record), ticket);
+    }
     if (!record) {
         std::lock_guard<std::mutex> lg(mtx_);
         ++stats_.rejected_invalid;

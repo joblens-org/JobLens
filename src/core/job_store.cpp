@@ -274,6 +274,10 @@ nlohmann::json record_json(const JobRecord& record) {
     // Execution evidence: the local run that produced the facts, rebuilt from
     // a read on the next observation.
     out["manager"]        = manager_to_json(record.job.execution.manager);
+    if (const auto& scope = record.job.execution.cgroup_scope; scope && record.job.execution.manager.complete()) {
+        out["execution_cgroup"] = {{"root", scope->root}, {"device", scope->device},
+                                   {"inode", scope->inode}, {"manager_path", scope->manager_path_at_bind}};
+    }
     out["pid_identities"] = nlohmann::json::array();
     for (const auto& pid_identity : pid_identities_of(record.job)) {
         out["pid_identities"].push_back(pid_identity_to_json(pid_identity));
@@ -344,6 +348,19 @@ JobRecord parse_record(const std::string& raw, uint64_t job_id,
     record.index_key = j.value("index_key", std::string{});
     if (j.contains("manager") && j["manager"].is_object()) {
         execution.manager = manager_from_json(j["manager"]);
+    }
+    if (const auto scope = j.find("execution_cgroup"); execution.manager.complete() &&
+        scope != j.end() && scope->is_object()) {
+        // Optional evidence, not a schema/version gate. Legacy (and malformed)
+        // fields cannot bind a directory without a fresh live observation.
+        const auto root = scope->find("root"), device = scope->find("device"),
+                   inode = scope->find("inode"), anchor = scope->find("manager_path");
+        if (root != scope->end() && device != scope->end() && inode != scope->end() && anchor != scope->end() &&
+            root->is_string() && device->is_number_unsigned() && inode->is_number_unsigned() && anchor->is_string()) {
+            const auto ino = inode->get<std::uint64_t>();
+            if (ino != 0) execution.cgroup_scope = ExecutionCgroup{root->get<std::string>(),
+                device->get<std::uint64_t>(), ino, anchor->get<std::string>()};
+        }
     }
     const auto pid_identities_it = j.find("pid_identities");
     if (pid_identities_it != j.end() && pid_identities_it->is_array()) {

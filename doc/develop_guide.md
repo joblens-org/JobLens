@@ -4,15 +4,18 @@
 
 ### 1.1 Core Branches
 - **main**: Production stable branch
-  - Contains only released production code
-  - Can only be merged via Pull Request (PR)
+  - Tracks the stable release line. Published versions are identified by `ver-X.Y.Z` tags.
+  - Accepts pull requests only from `develop` in this repository
   - Protected branch, direct pushes are forbidden
   - Triggers the GitHub Actions CI/CD workflow for production validation
 
-- **develop**: Integration branch
+- **develop**: Development and integration branch
   - Daily development integration branch
   - All feature development is merged here upon completion
+  - Protected branch, direct pushes are forbidden
   - Triggers the GitHub Actions CI/CD workflow for dev/test validation
+
+Both branches require a pull request approved by at least one reviewer. New changes invalidate earlier approvals.
 
 ### 1.2 Temporary Branches
 - **feature/***: Feature branches
@@ -26,7 +29,7 @@
   - Format: `hotfix/<issue-description>-<date>`
   - Example: `hotfix/fix-crash-20231015`
   - Created from the `main` branch
-  - Merged into both `main` and `develop` after the fix
+  - Merged into `develop` before promotion to `main`
   - **Does not trigger automatic deployment**
 
 ## 2. Development Workflow
@@ -65,13 +68,12 @@
 2. Fix and test
    # Fix the issue and test thoroughly
 
-3. Create two Pull Requests
-   PR1: hotfix → main
-   PR2: hotfix → develop
+3. Open a pull request from hotfix to develop
+   - Merge after review and required checks pass
 
-4. Merge order
-   - Merge into main first (deploy to production)
-   - Then merge into develop (keep in sync)
+4. Promote develop to main
+   - Open a separate pull request from this repository's develop to main
+   - Review the full develop-to-main diff and wait for the required checks
 ```
 
 ## 3. Commit Conventions
@@ -135,21 +137,13 @@ Linked issue numbers: #123
 ## Screenshots (if applicable)
 ```
 
-## 5. CI/CD Deployment
+## 5. Stable releases
 
-### 5.1 Automatic Trigger Rules
-- **develop branch**: 
-  - Automatically builds after each merge
-  - Deploys to dev/test environment
-  - Runs the configured build and packaging checks
-
-- **main branch**:
-  - Automatically builds after each merge
-  - Deploys to production environment
-  - Runs production validation checks
-
-### 5.2 Manual Deployment
-To manually trigger deployment-related workflows, operate on the GitHub Actions page.
+1. Branch from `develop`. Update the project version in `CMakeLists.txt` and add a matching `## vX.Y.Z (YYYY-MM-DD)` section ending in `---` to `CHANGELOG.md`. Submit these changes to `develop` through a PR.
+2. Check the actual merge candidate and wait for the applicable CI and develop gate results. Include any outstanding stable fixes in the development line before promotion.
+3. Open a same-repository PR from `develop` to `main`. Review the full release diff, wait for its checks and use a merge commit to preserve the history of both branches.
+4. Verify that the resulting `main` tree matches the reviewed release, then push a new `ver-X.Y.Z` tag on that commit. Never move a published tag.
+5. The tag triggers the Release workflow. Verify the published RPMs, TGZs and `SHA256SUMS.txt`. Branch CI and release publication do not install packages on production hosts.
 
 ## 6. C++ Development Notes
 
@@ -237,3 +231,8 @@ git push origin feature/xxx --force-with-lease
 ---
 
 **Note**: This guideline serves as the foundation for team collaboration. Adjustments can be made flexibly under special circumstances, but must be discussed and agreed upon by the team. If you have any questions, consult the technical lead promptly.
+# Develop PR test gate
+
+For each feature PR describe the new behavior, existing guarantees that must remain, the function/module/VM tests that exercise them, and applicable risk-triggered checks with evidence for the actual merge-candidate SHA. See `tests/gate/catalog.yaml` and `tests/integration/README.md` for the single inventory and extension workflow. A removed or weakened assertion needs an explicit replacement guarantee and review.
+
+The PR UI groups the aggregate as `JobLens / develop-gate` (workflow / job); its GitHub check-run name and protection context is `develop-gate`, from the `github-actions` app. The check-run's GitHub `head_sha` is the PR head; the plan and evidence instead bind the actual merge-candidate SHA. It is not yet an enabled required check: full isolated merge-candidate acceptance and administrator approval are prerequisites. Offline fixture results, package preparation, or a skipped/neutral check do not establish acceptance.

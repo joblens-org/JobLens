@@ -110,6 +110,8 @@ void registerJobsRpc(JobRegistry& registry) {
                     "not_found",
                     "no current job record with JobID '" + job_id_text + "'");
             auto out = job_record_json(registry, *record);
+            if (req.contains("include_stream_identity") && req["include_stream_identity"] == true)
+                if (auto identity = registry.verifiedProfileExecution(*record)) out["execution_id"] = *identity;
             out["status"] = "ok";
             return out;
         }

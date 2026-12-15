@@ -30,6 +30,7 @@
  * adapters report as an explicit source note; the process-table manager pass is
  * the part under test.
  */
+#include "core/job_registry.hpp"
 #include "core/job_identity.hpp"
 #include "core/job_discovery.hpp"
 #include "core/liveness.hpp"
@@ -40,6 +41,7 @@
 #include "job_watcher/slurm_adapter.hpp"
 #include "job_watcher/slurm_job_watcher.hpp"
 #include "common/config.hpp"
+#include "collection_runtime_fixture.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -244,6 +246,7 @@ DiscoveryOptions fixture_options(const Fixture& fixture,
     options.enable_event_source = false;  // unprivileged fixture: no eBPF
     options.discovery.proc_root = fixture.proc.string();
     options.discovery.cgroup_root = fixture.cgroup.string();
+    options.discovery.fixture_cgroup = true;
     options.discovery.clusterName = clusterName;
     options.clock = [] { return kFakeNowMs; };
     return options;
@@ -840,6 +843,17 @@ void slurm_adapter_refresh_evidence(const Fixture& fixture)
     attr.cgroup_path = (fixture.cgroup / "slurm" / "job_9002" / "step_3").string();
     job.sub_attr = attr;
     job.execution.pid_identities = {ProcessIdentity{5110, 8010, "boot-fixture-0001"}};
+
+    // A persisted shared daemon tree (an older row) must not become this job's
+    // scope for probing or kernel attribution.
+    Job shared_path = job;
+    SlurmJobAttr shared_attr = attr;
+    shared_attr.cgroup_path = (fixture.cgroup / "system.slice" / "slurmd.service").string();
+    shared_path.sub_attr = shared_attr;
+    check(adapter.cgroupPathOf(shared_path).empty(),
+          "a shared slurmd cgroup must never be reported as the job scope");
+    check(adapter.cgroupPathOf(job) == attr.cgroup_path,
+          "a job-scoped step cgroup must stay this job's scope");
 
     std::vector<pid_t> asked;
     const ProcessLivenessProbe process_probe = recording_probe(asked, 5101);
@@ -1560,48 +1574,31 @@ void condor_daemon_shared_cgroup_falls_back(const Fixture& /*shared*/)
           "a children-only read is partial evidence");
 }
 
-void slurm_empty_cgroup_stays_authoritative(const Fixture& /*shared*/)
+void slurm_manager_only_step_has_no_payload_members(const Fixture& shared)
 {
-    // A readable step cgroup answers for the execution scope even when it lists
-    // no process: an empty member set is positive evidence ("nothing runs in
-    // this scope"), unlike an unreadable cgroup, which stays partial. This is
-    // what lets the unified update chain clear members on an authoritative
-    // empty list.
     Fixture fixture;
-    make_fixture(fixture, "/tmp/job_watcher_scan_empty_cgroup");
-    make_process(fixture.proc, 5301, "slurmstepd", 1, 8201, {{"SLURM_VERSION", "24.05"}},
-                 "/slurm/job_9004/step_2");
+    make_fixture(fixture, (shared.root / "slurm-empty-payload").string());
+    const std::string step = "/slurm/job_9004/step_2";
+    make_process(fixture.proc, 5301, "slurmstepd", 1, 8201, {}, step);
     make_process(fixture.proc, 5310, "sleep", 5301, 8210,
-                 {{"SLURM_JOB_ID", "9004"},
-                  {"SLURM_STEP_ID", "2"},
-                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}},
-                 "/slurm/job_9004/step_2");
+                 {{"SLURM_JOB_ID", "9004"}, {"SLURM_STEP_ID", "2"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}}, step);
     make_children(fixture.proc, 5301, {5310});
-    // Readable and empty: no process in the step scope.
-    make_cgroup(fixture.cgroup, "/slurm/job_9004/step_2", {});
+    make_cgroup(fixture.cgroup, step, {5301, 5310});
+    SlurmSchedulerAdapter adapter(SchedulerAdapterSettings{});
+    auto& watcher = dynamic_cast<SlurmJobWatcher&>(adapter.source());
+    watcher.set_discovery_environment(fixture_options(fixture, "").discovery);
+    auto job = watcher.observeForHint(5310, 5301);
+    check(job && job->execution.pid_identities_authoritative, "expected initial step evidence");
 
-    auto options = fixture_options(fixture, "");
-    SlurmJobWatcher watcher(options);
-    const auto pass = run_pass(watcher);
-    check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
-    const auto* job = find_complete(pass.jobs, "9004");
-    check(job != nullptr, "the stepd must still publish from its children");
-    check(job->execution.pid_identities_authoritative,
-          "a readable empty step cgroup must stay authoritative (an empty set is evidence)");
-    const auto members = member_pids(*job);
-    check(members.size() == 1 && members[0] == 5310,
-          "the children list still supplies the member pid");
-
-    // The unreadable counterpart must stay partial: the same execution with the
-    // cgroup file removed cannot claim a confirmed member set.
-    fs::remove(fixture.cgroup / "slurm" / "job_9004" / "step_2" / "cgroup.procs");
-    const auto unreadable = run_pass(watcher);
-    check(unreadable.set.error.empty(),
-          "the pass must survive an unreadable cgroup: " + unreadable.set.error);
-    const auto* partial = find_complete(unreadable.jobs, "9004");
-    check(partial != nullptr, "the stepd must still publish from its children");
-    check(!partial->execution.pid_identities_authoritative,
-          "an unreadable step cgroup must not claim an authoritative member set");
+    fs::remove_all(fixture.proc / "5310");
+    make_cgroup(fixture.cgroup, step, {5301});
+    const auto evidence = adapter.refreshFacts(*job,
+        make_proc_liveness_probe(fixture.proc.string(), "boot-fixture-0001"), {});
+    check(job->execution.pid_identities_authoritative && job->execution.pid_identities.empty(),
+          "a complete read of a manager-only step must clear departed payloads");
+    check(evidence.manager == LivenessState::Alive && !evidence.cgroup_empty_confirmed,
+          "empty payload membership does not prove that the step has ended");
 }
 
 } // namespace
@@ -1795,6 +1792,589 @@ void slurm_batch_step_derived_from_cgroup(const Fixture& /*shared*/)
     }
 }
 
+// A node without Slurm per-job cgroups keeps every process in the shared
+// daemon tree ("/system.slice/slurmd.service"). That tree answers for the
+// whole node, so it must never become one job's membership or its recorded
+// cgroup: doing so leaked another job's stepd children into accepted samples
+// and kept a finished job alive through slurmd. The batch step still publishes
+// from the stepd's own children and is named by the missing step id.
+void slurm_shared_daemon_cgroup_is_not_job_scope(const Fixture& /*shared*/)
+{
+    Fixture fixture;
+    make_fixture(fixture, "/tmp/job_watcher_scan_slurm_shared_cgroup");
+
+    make_process(fixture.proc, 5400, "slurmd", 1, 9000,
+                 {}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5401, "slurmstepd", 5400, 8200,
+                 {{"SLURM_VERSION", "23.02"}}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5410, "bash", 5401, 8210,
+                 {{"SLURM_JOB_ID", "9201"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"},
+                  {"SLURM_JOB_USER", "alice"}},
+                 "/system.slice/slurmd.service");
+    // A grandchild of the stepd is still this job's process.
+    make_process(fixture.proc, 5411, "python3", 5410, 8211, {},
+                 "/system.slice/slurmd.service");
+    // Another job's stepd and payload in the same shared cgroup.
+    make_process(fixture.proc, 5421, "slurmstepd", 5400, 8220,
+                 {{"SLURM_VERSION", "23.02"}}, "/system.slice/slurmd.service");
+    make_process(fixture.proc, 5430, "sleep", 5421, 8230,
+                 {{"SLURM_JOB_ID", "9202"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}},
+                 "/system.slice/slurmd.service");
+    make_children(fixture.proc, 5401, {5410});
+    make_children(fixture.proc, 5410, {5411});
+    make_children(fixture.proc, 5421, {5430});
+    make_cgroup(fixture.cgroup, "/system.slice/slurmd.service",
+                {5400, 5401, 5410, 5411, 5421, 5430});
+
+    auto options = fixture_options(fixture, "");
+    SlurmJobWatcher watcher(options);
+    const auto pass = run_pass(watcher);
+    check(pass.set.error.empty(), "the pass must succeed: " + pass.set.error);
+
+    const auto* job = find_complete(pass.jobs, "9201");
+    check(job != nullptr, "the batch job must publish from its stepd children");
+    if (job) {
+        const auto& attr = std::get<SlurmJobAttr>(job->sub_attr);
+        check(attr.step_id == SlurmJob::kSlurmBatchStepValue,
+              "a step id-less job without a job-scoped cgroup is the batch step");
+        check(attr.cgroup_path.empty(),
+              "a shared daemon cgroup must not be recorded for kernel attribution, got '" +
+                  attr.cgroup_path + "'");
+        const auto members = member_pids(*job);
+        check(members.size() == 2 && members[0] == 5410 && members[1] == 5411,
+              "the batch scope must be the stepd subtree, got " +
+                  std::to_string(members.size()));
+        check(std::find(members.begin(), members.end(), 5430) == members.end(),
+              "another job's payload must not be attributed");
+        check(!job->execution.pid_identities_authoritative,
+              "children-only membership is partial evidence, not the whole scope");
+    }
+
+    const auto* other = find_complete(pass.jobs, "9202");
+    check(other != nullptr, "the other job must publish too");
+    if (other) {
+        const auto members = member_pids(*other);
+        check(members.size() == 1 && members[0] == 5430,
+              "the other job must keep only its own child");
+    }
+}
+
+// Independent fixture oracle: the ELF and its Python wrapper live in
+// different leaves, and task_2 is not in the daemon's process tree at all.
+const std::string kNestedStep = "/system.slice/slurmstepd.scope/job_9310/step_1";
+const std::string kNeighborStep = "/system.slice/slurmstepd.scope/job_9310/step_2";
+const std::string kFixtureBoot = "boot-fixture-0001";
+const std::vector<ProcessIdentity> kStepMembers{
+    {5610, 8410, kFixtureBoot}, {5611, 8411, kFixtureBoot}, {5612, 8412, kFixtureBoot}};
+
+fs::path step_file(const Fixture& fixture, const std::string& relative)
+{
+    return fixture.cgroup / fs::path(kNestedStep + relative).relative_path();
+}
+
+void make_nested_step(Fixture& fixture, const Fixture& shared, const std::string& name)
+{
+    make_fixture(fixture, (shared.root / name).string());
+    make_process(fixture.proc, 5601, "slurmstepd", 1, 8400, {}, kNestedStep + "/slurm");
+    make_process(fixture.proc, 5610, "python3", 5601, 8410,
+                 {{"SLURM_JOB_ID", "9310"}, {"SLURM_STEP_ID", "1"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}}, kNestedStep + "/user/task_0");
+    make_process(fixture.proc, 5611, "probe-elf", 5610, 8411, {}, kNestedStep + "/user/task_1");
+    make_process(fixture.proc, 5612, "other-task", 1, 8412, {}, kNestedStep + "/user/task_2");
+    make_process(fixture.proc, 5630, "other-step", 5621, 8430,
+                 {{"SLURM_JOB_ID", "9310"}, {"SLURM_STEP_ID", "1"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}}, kNeighborStep + "/user/task_0");
+    make_children(fixture.proc, 5601, {5610});
+    make_children(fixture.proc, 5610, {5611});
+    make_cgroup(fixture.cgroup, kNestedStep, {});
+    make_cgroup(fixture.cgroup, kNestedStep + "/slurm", {5601});
+    make_cgroup(fixture.cgroup, kNestedStep + "/user", {});
+    make_cgroup(fixture.cgroup, kNestedStep + "/user/task_0", {5610});
+    make_cgroup(fixture.cgroup, kNestedStep + "/user/task_1", {5611});
+    make_cgroup(fixture.cgroup, kNestedStep + "/user/task_2", {5612});
+    make_cgroup(fixture.cgroup, kNeighborStep + "/user/task_0", {5630});
+    write_file(step_file(fixture, "/cgroup.events"), "populated 1\nfrozen 0\n");
+}
+
+void slurm_step_membership_crosses_own_leaf_groups(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm_nested_step");
+    fs::create_directory_symlink(fixture.cgroup / fs::path(kNeighborStep).relative_path(),
+                                 step_file(fixture, "/outside"));
+    SlurmJobWatcher watcher(fixture_options(fixture, ""));
+    const auto pass = run_pass(watcher);
+    const auto* discovered = find_complete(pass.jobs, "9310");
+    check(discovered && pid_identities_of(*discovered) == kStepMembers,
+          "nested step must include all member triples across leaves and exclude the adjacent step");
+    const auto hint = watcher.observeForHint(5610, 5601);
+    check(hint && pid_identities_of(*hint) == kStepMembers && hint->execution.pid_identities_authoritative,
+          "one Slurm hint must read the whole verified step, not just the daemon leaf");
+
+    SlurmSchedulerAdapter adapter(SchedulerAdapterSettings{});
+    auto& adapter_watcher = dynamic_cast<SlurmJobWatcher&>(adapter.source());
+    adapter_watcher.set_discovery_environment(fixture_options(fixture, "").discovery);
+    Job without_hint = *discovered;
+    without_hint.execution.pid_identities.clear();
+    adapter.refreshFacts(without_hint, {}, make_cgroup_membership_probe());
+    check(pid_identities_of(without_hint) == kStepMembers && without_hint.execution.pid_identities_authoritative,
+          "manager-only refresh must read the recorded step subtree");
+
+    Job wrong_step = without_hint;
+    std::get<SlurmJobAttr>(wrong_step.sub_attr).cgroup_path =
+        (fixture.cgroup / fs::path(kNeighborStep + "/user/task_0").relative_path()).string();
+    check(adapter.cgroupPathOf(wrong_step).empty(), "an adjacent step must not authorize a cgroup lookup");
+    struct stat leaf{};
+    check(::stat(step_file(fixture, "/slurm").c_str(), &leaf) == 0 &&
+              adapter.attributionCgroupId(*discovered) == leaf.st_ino,
+          "kernel attribution must keep the checked daemon leaf inode, not the step root inode");
+    fs::rename(step_file(fixture, "/slurm"), fixture.root / "other-daemon-leaf");
+    fs::create_directory_symlink(fixture.root / "other-daemon-leaf", step_file(fixture, "/slurm"));
+    check(adapter.attributionCgroupId(*discovered) == 0,
+          "a symlink replacing the recorded leaf must not reach the kernel attribution map");
+    fs::remove(step_file(fixture, "/slurm"));
+    fs::rename(fixture.root / "other-daemon-leaf", step_file(fixture, "/slurm"));
+
+    fs::remove(step_file(fixture, "/user/task_2/cgroup.procs"));
+    const auto partial = watcher.observeForHint(5610, 5601);
+    check(partial && !partial->execution.pid_identities_authoritative &&
+              pid_identities_of(*partial) == std::vector<ProcessIdentity>({kStepMembers[0], kStepMembers[1]}),
+          "a missing leaf must keep verified members of readable leaves without claiming completeness");
+}
+
+void slurm_stale_hint_cannot_seed_scope(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-stale-hint");
+    SlurmJobWatcher watcher(fixture_options(fixture, ""));
+    check(!watcher.observeForHint(5630, 5601),
+          "the hint's supplied PPID is stale: the adjacent step cannot be a child of this stepd");
+
+    write_file(fixture.proc / "5630/stat", stat_line(5630, "migrated-child", 5601, 8430));
+    check(!watcher.observeForHint(5630, 5601),
+          "even a real child in a neighboring cgroup cannot seed this execution");
+    const auto pass = run_pass(watcher);
+    const auto* job = find_complete(pass.jobs, "9310");
+    check(job && pid_identities_of(*job) == kStepMembers,
+          "the manager's scan must exclude children which migrated out of its step");
+}
+
+void slurm_scope_rejects_intermediate_symlink(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-symlink");
+    const auto slice = fixture.cgroup / "system.slice";
+    fs::rename(slice, fixture.root / "outside-slice");
+    fs::create_directory_symlink(fixture.root / "outside-slice", slice);
+    auto options = fixture_options(fixture, "");
+    SlurmJobWatcher watcher(options);
+    check(!watcher.observeForHint(5610, 5601),
+          "a job/step-shaped path beneath an intermediate symlink does not authorize any read");
+    fs::remove(slice);
+    fs::rename(fixture.root / "outside-slice", slice);
+    options.discovery.fixture_cgroup = false;
+    watcher.set_discovery_environment(options.discovery);
+    check(!watcher.observeForHint(5610, 5601), "production requires a cgroup2 mount, not a regular directory");
+}
+
+void slurm_step_read_errors_do_not_prove_empty(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-cgroup-read-error");
+    SlurmJobWatcher watcher(fixture_options(fixture, ""));
+    const auto procs = step_file(fixture, "/user/task_2/cgroup.procs");
+    write_file(procs, "5612oops\n0\n2147483648\n");
+    auto job = watcher.observeForHint(5610, 5601);
+    check(job && !job->execution.pid_identities_authoritative &&
+              pid_identities_of(*job) == std::vector<ProcessIdentity>({kStepMembers[0], kStepMembers[1]}),
+          "malformed, zero and out-of-range PID tokens are not authoritative data");
+    fs::remove(procs);
+    fs::create_directory(procs);  // open/read error even when tests run as root
+    write_file(step_file(fixture, "/user/task_2/cgroup.type"), "threaded\n");
+    job = watcher.observeForHint(5610, 5601);
+    check(job && !job->execution.pid_identities_authoritative &&
+              pid_identities_of(*job) == std::vector<ProcessIdentity>({kStepMembers[0], kStepMembers[1]}),
+          "an unreadable threaded leaf is partial, not an exception or an empty step");
+    fs::remove(fixture.proc / "5610/environ");
+    fs::create_directory(fixture.proc / "5610/environ");
+    check(!watcher.observeForHint(5610, 5601),
+          "a procfs environment read error must yield unknown, not throw from streambuf underflow");
+}
+
+JobRegistryOptions slurm_registry_options(const Fixture& fixture, SlurmJobWatcher& source)
+{
+    JobRegistryOptions options;
+    options.db_path = (fixture.root / "registry-db").string();
+    options.enable_pid_tracker = false;
+    options.register_rpc = false;
+    options.test_sources = {{"slurm", &source}};
+    options.test_process_probe = make_proc_liveness_probe(fixture.proc.string(), kFixtureBoot);
+    options.test_cgroup_probe = make_cgroup_membership_probe();
+    return options;
+}
+
+void set_registry_slurm_environment(JobRegistry& registry, const Fixture& fixture)
+{
+    auto* adapter = const_cast<ISchedulerAdapter*>(registry.adapterNamed("slurm"));
+    auto* watcher = adapter ? dynamic_cast<SlurmJobWatcher*>(&adapter->source()) : nullptr;
+    check(watcher != nullptr, "registry must use the real Slurm facts adapter");
+    watcher->set_discovery_environment(fixture_options(fixture, "").discovery);
+}
+
+std::optional<JobRecord> nested_step_record(JobRegistry& registry)
+{
+    const auto key = canonicalize(NativeSelector{"slurm", "slurm-fixture", "", "9310", "1"});
+    check(key.has_value(), "fixture key must name step 1");
+    return registry.jobRecordByKey(*key);
+}
+
+void slurm_registry_refresh_rechecks_migration_and_reuse(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-migration");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && pid_identities_of(initial->job) == kStepMembers, "registry must start with all triples");
+
+    // The wrapper moved before binding and the ELF's number was recycled in
+    // step 2. Both numbers still appear in the stale cgroup.procs fixture.
+    write_file(fixture.proc / "5610/cgroup", "0::" + kNeighborStep + "/user/task_0\n");
+    make_process(fixture.proc, 5611, "reused-pid", 1, 9411, {}, kNeighborStep + "/user/task_0");
+    check(registry.reconcileNow(), "migration refresh did not run");
+    const auto refreshed = nested_step_record(registry);
+    check(refreshed && refreshed->job.JobID == initial->job.JobID &&
+              pid_identities_of(refreshed->job) == std::vector<ProcessIdentity>({kStepMembers[2]}),
+          "registry must retain the same-step triple, not commit the moved or recycled process");
+    check(!refreshed->job.execution.pid_identities_authoritative,
+          "a cgroup list inconsistent with current procfs must be non-authoritative");
+
+    // Restore the same fixture members under a new directory incarnation.
+    // The recorded manager is still alive, so manager equality alone cannot
+    // protect a job from a same-name scope replacement on the exec path.
+    fs::rename(step_file(fixture, ""), fixture.root / "old-step");
+    fs::copy(fixture.root / "old-step", step_file(fixture, ""), fs::copy_options::recursive);
+    write_file(fixture.proc / "5610/cgroup", "0::" + kNestedStep + "/user/task_0\n");
+    make_process(fixture.proc, 5611, "probe-elf", 5610, 8411, {}, kNestedStep + "/user/task_1");
+    const auto replacement = source.observeForHint(5610, 5601);
+    check(replacement && !registry.upsertObservedJob(*replacement).ok,
+          "a same-manager observation must not replace the bound step directory");
+    check(registry.reconcileNow(), "replacement refresh did not run");
+    const auto kept = nested_step_record(registry);
+    check(kept && !kept->presumed_live && !kept->job.execution.pid_identities_authoritative &&
+              pid_identities_of(kept->job) == pid_identities_of(refreshed->job),
+          "a replaced step is unknown; retry without publishing authority from a different inode");
+
+    write_file(fixture.proc / "5601/cgroup", "0::/system.slice/slurmd.service\n");
+    write_file(fixture.proc / "5610/cgroup", "0::/system.slice/slurmd.service\n");
+    const auto unscoped = source.observeForHint(5610, 5601);
+    check(unscoped && !unscoped->execution.cgroup_scope && !registry.upsertObservedJob(*unscoped).ok,
+          "an unscoped observation cannot revive or add members to an already bound scope");
+}
+
+void slurm_registry_partial_read_keeps_verified_members(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-partial");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && pid_identities_of(initial->job) == kStepMembers, "registry must start with all triples");
+
+    fs::remove(step_file(fixture, "/user/task_2/cgroup.procs"));
+    const auto partial = source.observeForHint(5610, 5601);
+    check(partial && registry.upsertObservedJob(*partial).ok, "registry must accept a partial observation");
+    const auto after_event = nested_step_record(registry);
+    check(after_event && pid_identities_of(after_event->job) == kStepMembers,
+          "a partial exec observation must not erase a still-valid recorded member");
+    check(registry.reconcileNow(), "partial refresh did not run");
+    const auto after_refresh = nested_step_record(registry);
+    check(after_refresh && pid_identities_of(after_refresh->job) == kStepMembers &&
+              !after_refresh->job.execution.pid_identities_authoritative,
+          "a partial refresh must retain the live member outside the daemon process tree");
+}
+
+void slurm_registry_waits_for_recursive_empty(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-retirement");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && pid_identities_of(initial->job) == kStepMembers, "registry must start with all triples");
+    fs::remove_all(fixture.proc / "5601");
+    make_cgroup(fixture.cgroup, kNestedStep + "/slurm", {});
+    write_file(step_file(fixture, "/cgroup.events"), "populated 1\nfrozen 0\n");
+    for (int pass = 0; pass < 3; ++pass) check(registry.reconcileNow(), "live-payload pass did not run");
+    const auto running = nested_step_record(registry);
+    check(running && running->state == RecordState::Active && running->presumed_live &&
+              pid_identities_of(running->job) == kStepMembers,
+          "an empty daemon leaf and an absent stepd must not retire a populated step");
+    write_file(step_file(fixture, "/cgroup.events"), "populated 0\n");
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "an inconsistent empty report cannot override a verified live step member");
+
+    for (const auto& member : kStepMembers) fs::remove_all(fixture.proc / std::to_string(member.pid));
+    for (int task = 0; task < 3; ++task)
+        make_cgroup(fixture.cgroup, kNestedStep + "/user/task_" + std::to_string(task), {});
+    // A readable but invalid stat cannot prove a different generation or death.
+    make_process(fixture.proc, 5601, "slurmstepd", 1, 0, {}, kNestedStep + "/slurm");
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "invalid manager start ticks must not be used as death evidence");
+    fs::remove_all(fixture.proc / "5601");
+    fs::remove(step_file(fixture, "/cgroup.events"));
+    for (int pass = 0; pass < 3; ++pass) check(registry.reconcileNow(), "unknown-step pass did not run");
+    check(nested_step_record(registry).has_value(), "missing cgroup.events is unknown even after complete absences");
+    write_file(step_file(fixture, "/cgroup.events"), "populated 0\npopulated 1\n");
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "conflicting populated fields do not constitute empty evidence");
+
+    // Same names, different cgroup directory. Empty evidence from this new
+    // incarnation must not be applied to the old stepd's job record.
+    fs::rename(step_file(fixture, ""), fixture.root / "old-step");
+    make_cgroup(fixture.cgroup, kNestedStep, {});
+    make_cgroup(fixture.cgroup, kNestedStep + "/slurm", {});
+    write_file(step_file(fixture, "/cgroup.events"), "populated 0\nfrozen 0\n");
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "the same textual path at a replacement inode is not the recorded step");
+    fs::remove_all(step_file(fixture, ""));
+    fs::rename(fixture.root / "old-step", step_file(fixture, ""));
+    write_file(step_file(fixture, "/cgroup.events"), "populated 0\nfrozen 0\n");
+    check(registry.reconcileNow() && !nested_step_record(registry),
+          "a dead stepd and populated=0 from the original step root must retire the record");
+}
+
+void slurm_registry_retires_after_step_and_job_cgroups_disappear(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-removed-step");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && initial->state == RecordState::Active && initial->presumed_live &&
+              initial->job.execution.cgroup_scope && pid_identities_of(initial->job) == kStepMembers,
+          "the first scan must bind the populated step");
+    const auto id = initial->job.JobID;
+    const std::vector<std::string> collectors{"new_io_usage"};
+    registry.setCollectorValidator(nullptr);
+    install_deferred_drain(registry);
+    check(registry.applyOneAutoSelection(id, collectors, "fixture") && test_runtime(registry).reconcile(id) &&
+              registry.actualCollection(id).collectors == collectors,
+          "the fixture runtime must hold a collector before teardown");
+
+    // All teardown happens between scans: the step never reports populated=0.
+    fs::remove_all(fixture.proc / "5601");
+    for (const auto& member : kStepMembers) fs::remove_all(fixture.proc / std::to_string(member.pid));
+    fs::remove_all(fixture.proc / "5630");
+    check(fs::remove_all(step_file(fixture, "").parent_path()) > 0, "fixture must delete the job subtree");
+
+    check(registry.reconcileNow(), "teardown pass did not run");
+    const auto closing = registry.jobRecord(id);
+    check(closing && closing->state == RecordState::Closing,
+          "JobRecord did not enter Closing on the first teardown scan (step and job cgroups gone, stepd dead)");
+    check(pid_identities_of(closing->job).empty() && !closing->presumed_live &&
+              registry.actualCollection(id).draining,
+          "retirement must clear stale members and request the normal collector drain");
+    check(test_runtime(registry).completeDrain(id) && !nested_step_record(registry) &&
+              registry.actualCollection(id).collectors.empty(),
+          "the drain acknowledgement must release collectors and remove the active record");
+}
+
+void slurm_registry_missing_step_waits_for_migrated_payload(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-removed-step-migration");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && initial->job.execution.cgroup_scope && pid_identities_of(initial->job) == kStepMembers,
+          "the first scan must bind the step with the future migrated member");
+
+    const auto job_group = step_file(fixture, "").parent_path();
+    const auto job_relative = kNestedStep.substr(0, kNestedStep.rfind('/'));
+    // The former wrapper is now an orphan in another leaf of job_9310, not in step_1.
+    make_process(fixture.proc, 5610, "python3", 1, 8410, {}, job_relative + "/holding");
+    make_cgroup(fixture.cgroup, job_relative + "/holding", {5610});
+    make_cgroup(fixture.cgroup, job_relative, {});  // empty non-recursive file, live subtree
+    write_file(job_group / "cgroup.events", "populated 1\nfrozen 0\n");
+    for (const auto* pid : {"5601", "5611", "5612", "5630"}) fs::remove_all(fixture.proc / pid);
+    fs::remove_all(fixture.cgroup / fs::path(kNeighborStep).relative_path());
+    fs::remove_all(step_file(fixture, ""));
+    for (int pass = 0; pass < 3; ++pass) check(registry.reconcileNow(), "migration pass did not run");
+    const auto kept = nested_step_record(registry);
+    check(kept && kept->state == RecordState::Active && !kept->presumed_live &&
+              !kept->job.execution.pid_identities_authoritative,
+          "a populated job subtree blocks retirement without providing authoritative step membership");
+
+    fs::remove_all(fixture.proc / "5610");
+    fs::remove_all(job_group / "holding");
+    fs::remove(job_group / "cgroup.events");
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "a missing job-level cgroup.events file cannot prove an existing job cgroup empty");
+    write_file(job_group / "cgroup.events", "populated 0\nfrozen 0\n");
+    fs::create_directory_symlink(fixture.root / "not-a-cgroup", step_file(fixture, ""));
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "a symlink at the bound step path is a lookup error, not an absent step");
+    fs::remove(step_file(fixture, ""));
+    check(registry.reconcileNow() && !nested_step_record(registry),
+          "a missing step and recursively empty job must retire on the next scan");
+}
+
+void slurm_registry_missing_step_waits_for_manager_death(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-removed-step-manager");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && initial->job.execution.cgroup_scope, "the first scan must bind the step");
+
+    write_file(fixture.proc / "5601/cgroup", "0::/system.slice/slurmd.service\n");
+    make_cgroup(fixture.cgroup, "/system.slice/slurmd.service", {5601});
+    for (const auto* pid : {"5610", "5611", "5612", "5630"}) fs::remove_all(fixture.proc / pid);
+    fs::remove_all(step_file(fixture, "").parent_path());
+    for (int pass = 0; pass < 3; ++pass) check(registry.reconcileNow(), "live-manager pass did not run");
+    const auto kept = nested_step_record(registry);
+    check(kept && kept->state == RecordState::Active && !kept->presumed_live &&
+              !kept->job.execution.pid_identities_authoritative,
+          "a live stepd with no bound cgroup must stay unverified, not retire");
+    write_file(fixture.proc / "5601/stat", stat_line(5601, "slurmstepd", 1, 0));
+    check(registry.reconcileNow() && nested_step_record(registry).has_value(),
+          "an unreadable manager identity cannot substitute for a dead manager");
+}
+
+void slurm_registry_restores_bound_scope_after_stepd_exit(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-registry-reopen");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    auto options = slurm_registry_options(fixture, source);
+    uint64_t id = 0;
+    {
+        JobRegistry registry(options);
+        const auto started = nested_step_record(registry);
+        check(started && started->job.execution.cgroup_scope, "initial scan must bind a scope");
+        id = started->job.JobID;
+        check(registry.deinit(), "failed to checkpoint the bound execution");
+    }
+    fs::remove_all(fixture.proc / "5601");
+    make_cgroup(fixture.cgroup, kNestedStep + "/slurm", {});
+    // Recycle the manager PID into a different step before the first refresh.
+    make_process(fixture.proc, 5601, "unrelated-pid", 1, 9400, {}, kNeighborStep + "/slurm");
+    JobRegistry reopened(options);
+    set_registry_slurm_environment(reopened, fixture);
+    check(reopened.reconcileNow(), "reopen refresh did not run");
+    const auto running = nested_step_record(reopened);
+    check(running && running->job.JobID == id && running->presumed_live &&
+              running->job.execution.manager == ProcessIdentity{5601, 8400, kFixtureBoot} &&
+              pid_identities_of(running->job) == kStepMembers,
+          "reopen must keep the original manager generation and live payload, not rebind the recycled stepd PID");
+    check(reopened.deinit(), "could not close the reopened registry");
+}
+
+void slurm_step_walk_budget_is_observable_partial(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-step-budget");
+    SlurmJobWatcher watcher(fixture_options(fixture, ""));
+    auto job = watcher.observeForHint(5610, 5601);
+    check(job && job->execution.cgroup_scope, "budget fixture must start with a bound step");
+    // Nest beyond the traversal depth budget, but well below PATH_MAX.
+    std::string deep = kNestedStep + "/user";
+    for (int i = 0; i < 65; ++i) {
+        deep += "/child";
+        make_cgroup(fixture.cgroup, deep, {});
+    }
+    const auto result = SlurmJob::read_step(fixture_options(fixture, "").discovery,
+        *job->execution.cgroup_scope, job->execution.manager, false, kStepMembers);
+    check(result.scope && !result.reconciled && result.coverage == SlurmJob::StepMembership::Coverage::Partial &&
+              result.note.find("budget exceeded: depth") != std::string::npos,
+          "over-budget traversal must be observable and not publish a destructive replacement");
+}
+
+// A manual record's first pid can belong to the job's batch step while the
+// record names an srun step (the trigger forwards scontrol listpids). The
+// targeted refresh must not adopt that narrower step's membership and drop the
+// requested step's processes; only the record's own step may replace evidence.
+void slurm_refresh_keeps_manual_members_across_steps(const Fixture& /*shared*/)
+{
+    Fixture fixture;
+    make_fixture(fixture, "/tmp/job_watcher_scan_slurm_manual_steps");
+    const std::string shared = "/system.slice/slurmd.service";
+
+    make_process(fixture.proc, 5501, "slurmstepd", 1, 8300,
+                 {{"SLURM_VERSION", "23.02"}}, shared);
+    make_process(fixture.proc, 5510, "srun", 5501, 8310,
+                 {{"SLURM_JOB_ID", "9301"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}}, shared);
+    make_children(fixture.proc, 5501, {5510});
+
+    make_process(fixture.proc, 5521, "slurmstepd", 1, 8320,
+                 {{"SLURM_VERSION", "23.02"}}, shared);
+    make_process(fixture.proc, 5530, "python3", 5521, 8330,
+                 {{"SLURM_JOB_ID", "9301"},
+                  {"SLURM_STEP_ID", "1"},
+                  {"SLURM_CLUSTER_NAME", "slurm-fixture"}}, shared);
+    make_process(fixture.proc, 5531, "python3", 5530, 8340, {}, shared);
+    make_children(fixture.proc, 5521, {5530});
+    make_children(fixture.proc, 5530, {5531});
+    make_cgroup(fixture.cgroup, shared, {5501, 5510, 5521, 5530, 5531});
+
+    SlurmSchedulerAdapter adapter(SchedulerAdapterSettings{});
+    auto* watcher = dynamic_cast<SlurmJobWatcher*>(&adapter.source());
+    check(watcher != nullptr, "the slurm adapter must expose its watcher");
+    watcher->set_discovery_environment(fixture_options(fixture, "").discovery);
+
+    const ProcessLivenessProbe process_probe = [](const ProcessIdentity& identity) {
+        LivenessResult result;
+        result.state = identity.pid > 0 ? LivenessState::Alive : LivenessState::Unknown;
+        return result;
+    };
+    const CgroupMembershipProbe cgroup_probe = make_cgroup_membership_probe();
+
+    Job job;
+    job.subtype = JobSubType::Slurm;
+    job.subtype_name = "slurm";
+    job.JobNativeID = "9301";
+    SlurmJobAttr attr;
+    attr.job_id = 9301;
+    attr.step_id = 1;
+    attr.clusterName = "slurm-fixture";
+    job.sub_attr = attr;
+    job.execution.pid_identities = {
+        ProcessIdentity{5510, 8310, "boot-fixture-0001"},
+        ProcessIdentity{5530, 8330, "boot-fixture-0001"},
+        ProcessIdentity{5531, 8340, "boot-fixture-0001"}};
+
+    adapter.refreshFacts(job, process_probe, cgroup_probe);
+    check(!job.execution.manager.complete(),
+          "a hint in another step must not adopt that step's manager");
+    const auto kept = member_pids(job);
+    check(kept == std::vector<pid_t>({5510, 5530, 5531}),
+          "the requested step members must survive a batch-step hint, got " +
+              std::to_string(kept.size()));
+
+    // The matching step may refresh its membership from the stepd subtree,
+    // including a grandchild the direct-children read would miss.
+    Job matched = job;
+    matched.execution.pid_identities = {ProcessIdentity{5530, 8330, "boot-fixture-0001"}};
+    adapter.refreshFacts(matched, process_probe, cgroup_probe);
+    check(matched.execution.manager.pid == 5521,
+          "the step's own hint must resolve its stepd");
+    const auto refreshed = member_pids(matched);
+    check(refreshed == std::vector<pid_t>({5530, 5531}),
+          "the matching step must refresh the whole subtree, got " +
+              std::to_string(refreshed.size()));
+}
+
 int main(int argc, char** argv)
 {
     const std::string base =
@@ -1843,8 +2423,25 @@ int main(int argc, char** argv)
              slurm_observe_matches_enumerated_managers},
             {"condor_daemon_shared_cgroup_falls_back",
              condor_daemon_shared_cgroup_falls_back},
-            {"slurm_empty_cgroup_stays_authoritative", slurm_empty_cgroup_stays_authoritative},
+            {"slurm_manager_only_step_has_no_payload_members", slurm_manager_only_step_has_no_payload_members},
+            {"slurm_step_membership_crosses_own_leaf_groups", slurm_step_membership_crosses_own_leaf_groups},
+            {"slurm_stale_hint_cannot_seed_scope", slurm_stale_hint_cannot_seed_scope},
+            {"slurm_scope_rejects_intermediate_symlink", slurm_scope_rejects_intermediate_symlink},
+            {"slurm_step_read_errors_do_not_prove_empty", slurm_step_read_errors_do_not_prove_empty},
+            {"slurm_registry_refresh_rechecks_migration_and_reuse", slurm_registry_refresh_rechecks_migration_and_reuse},
+            {"slurm_registry_partial_read_keeps_verified_members", slurm_registry_partial_read_keeps_verified_members},
+            {"slurm_registry_waits_for_recursive_empty", slurm_registry_waits_for_recursive_empty},
+            {"slurm_registry_retires_after_step_and_job_cgroups_disappear",
+             slurm_registry_retires_after_step_and_job_cgroups_disappear},
+            {"slurm_registry_missing_step_waits_for_migrated_payload", slurm_registry_missing_step_waits_for_migrated_payload},
+            {"slurm_registry_missing_step_waits_for_manager_death", slurm_registry_missing_step_waits_for_manager_death},
+            {"slurm_registry_restores_bound_scope_after_stepd_exit", slurm_registry_restores_bound_scope_after_stepd_exit},
+            {"slurm_step_walk_budget_is_observable_partial", slurm_step_walk_budget_is_observable_partial},
             {"slurm_batch_step_derived_from_cgroup", slurm_batch_step_derived_from_cgroup},
+            {"slurm_shared_daemon_cgroup_is_not_job_scope",
+             slurm_shared_daemon_cgroup_is_not_job_scope},
+            {"slurm_refresh_keeps_manual_members_across_steps",
+             slurm_refresh_keeps_manual_members_across_steps},
             // Fact refresh without a readable cgroup, appended last: it adds
             // its own starter/child pair to the shared fixture.
             {"condor_refresh_without_cgroup_reads_children",

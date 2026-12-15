@@ -153,6 +153,13 @@ fi
 cp "${RUNTIME_DIR}/slurm.conf" /etc/slurm/slurm.conf
 echo "   slurm.conf 已安装"
 
+# The VM tests need real Slurm step scopes, not the shared slurmd cgroup.
+# proctrack/cgroup creates the scopes; do not enable task resource limits.
+[[ $(stat -fc %T /sys/fs/cgroup) == cgroup2fs ]] || fatal "Slurm test worker requires cgroup v2"
+cat > /etc/slurm/cgroup.conf <<'CGROUP_EOF'
+CgroupPlugin=cgroup/v2
+CGROUP_EOF
+
 # ---- 6. 创建 slurmd spool 和日志目录 ----
 echo "==> 创建 slurmd 目录..."
 mkdir -p /var/spool/slurmd /var/log/slurm
