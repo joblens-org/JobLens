@@ -152,7 +152,10 @@ journalctl -u joblens-trigger | grep -i 'etcd'
 - systemd `CapabilityBoundingSet` 尚未收窄：core 需要 BPF 与读他人 `/proc/<pid>/fd`
   的能力，必须在目标内核上逐项验证后再加。
 - Elasticsearch 侧的保留期、索引生命周期与访问控制属于运维配置，不在本仓库。
-- `%config(noreplace)` 会保留旧配置：升级后请在启动日志确认新开关是否生效。
+- 统一 RPM 保留两份站点 YAML 和已有的 `secrets.env`。自 0.5.0-2 起，
+  `/etc/JobLens/trigger/gunicorn.conf.py` 是随包更新的 worker 启动代码，
+  不要在 Puppet 中固定该文件。升级前将自定义监听参数迁到 Trigger YAML
+  或 `JOBLENS_TRIGGER_BIND`；不要把旧版 `.rpmnew` 或 `.rpmsave` 覆盖回去。
 
 ---
 
@@ -160,9 +163,7 @@ journalctl -u joblens-trigger | grep -i 'etcd'
 
 - **默认监听从 `0.0.0.0` 改为 `127.0.0.1`**：远程调用会断，需要在 trigger 配置里
   显式写 `service.host: 0.0.0.0`（或设 `JOBLENS_TRIGGER_BIND`），并在防火墙层限制来源。
-  注意 `gunicorn.conf.py` 是 `%config(noreplace)`：**只有被改过的文件才会保留**；
-  旧版本原样安装（包默认值、未修改）的节点，升级时会被替换成新版本，
-  监听随之变成回环。
+  不要依赖旧版 `gunicorn.conf.py` 中写死的监听地址。
 - **鉴权默认开启**：旧脚本调用受保护接口会收到 401/403。RPM 的 `%post` 会在
   `/etc/JobLens/secrets.env`（0600）中自动生成 `JOBLENS_TRIGGER_TOKEN`（已有则
   保留），从该文件读取后放进运维脚本的请求头即可，无需手写配置。

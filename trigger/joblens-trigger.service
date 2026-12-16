@@ -24,7 +24,9 @@ RestrictSUIDSGID=yes
 # 参考 grpc/grpc doc/fork_support.md：两个变量必须同时设置。
 Environment=GRPC_ENABLE_FORK_SUPPORT=true
 Environment=GRPC_POLL_STRATEGY=poll
-ExecStart=/usr/lib/joblens/trigger-venv/bin/gunicorn \
+# 直接运行 venv 的解释器。EL9 上 /usr/lib 下的 console script 可能让
+# worker 留在 init_t，导致 SELinux 拒绝访问 Core 的 Unix socket。
+ExecStart=/usr/lib/joblens/trigger-venv/bin/python3 -m gunicorn \
     --config /etc/JobLens/trigger/gunicorn.conf.py \
     --chdir /var/lib/joblens \
     trigger.app:app
