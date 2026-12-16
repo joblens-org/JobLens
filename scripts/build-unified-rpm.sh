@@ -236,7 +236,7 @@ build_rpm() {
     # 计算 BUILD_ID：优先使用 JOBLENS_BUILD_ID 环境变量，否则尝试 git short SHA
     local build_id="${JOBLENS_BUILD_ID:-}"
     if [[ -z "$build_id" ]]; then
-        if command -v git &>/dev/null && [[ -d "$PROJECT_ROOT/.git" ]]; then
+        if command -v git &>/dev/null && [[ -e "$PROJECT_ROOT/.git" ]]; then
             build_id=$(cd "$PROJECT_ROOT" && git rev-parse --short=7 HEAD 2>/dev/null || echo "unknown")
         else
             build_id="unknown"
@@ -287,10 +287,14 @@ build_rpm() {
 verify_rpm() {
     log_info "验证 RPM 产物..."
 
-    local rpm_file
-    rpm_file=$(ls ~/rpmbuild/RPMS/x86_64/joblens-${VERSION}*.rpm 2>/dev/null | head -1)
+    # 同一版本可以有多个 Release，不能用 ls | head 选到上次的旧包。
+    local rpm_file rpm_name
+    rpm_name=$(rpmspec -q --rpms --define "_version ${VERSION}" \
+        --qf '%{ARCH}/%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm\n' \
+        "$SCRIPT_DIR/rpm/joblens-unified.spec")
+    rpm_file="$HOME/rpmbuild/RPMS/$rpm_name"
 
-    if [[ -z "$rpm_file" ]]; then
+    if [[ ! -f "$rpm_file" ]]; then
         log_error "未找到 RPM 产物（搜索路径: ~/rpmbuild/RPMS/x86_64/）"
         log_error "可用包列表:"
         find ~/rpmbuild/RPMS -name '*.rpm' 2>/dev/null || true
@@ -327,6 +331,7 @@ verify_rpm() {
     fi
 
     log_info "Python ABI 依赖验证通过: python(abi) = $python_abi, /usr/bin/python$python_abi"
+    bash "$SCRIPT_DIR/verify-unified-rpm.sh" "$rpm_file"
 
     echo ""
     echo -e "${GREEN}╔══════════════════════════════════════════════════════════════╗${NC}"
@@ -335,7 +340,7 @@ verify_rpm() {
     echo -e "${GREEN}║${NC}  产物: $rpm_file"
     echo -e "${GREEN}║${NC}  大小: $rpm_size"
     echo -e "${GREEN}╠══════════════════════════════════════════════════════════════╣${NC}"
-    echo -e "${GREEN}║${NC}  安装: sudo rpm -ivh $rpm_file"
+    echo -e "${GREEN}║${NC}  部署: 发布到站点 Yum 仓库后由 Puppet 升级"
     echo -e "${GREEN}╚══════════════════════════════════════════════════════════════╝${NC}"
     echo ""
 }

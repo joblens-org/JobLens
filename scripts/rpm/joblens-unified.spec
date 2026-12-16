@@ -60,7 +60,7 @@ Name:           joblens
 %{!?_version: %define _version 0.0.0 }
 Version:        %{_version}
 
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        JobLens — high-performance job monitoring agent with RESTful trigger gateway
 
 License:        Apache-2.0
@@ -333,7 +333,8 @@ rm -rf %{buildroot}%{_libdir}/cmake/date 2>/dev/null || :
 %config(noreplace) %attr(0600, root, root) %{_sysconfdir}/JobLens/config.yaml
 %config(noreplace) %attr(0600, root, root) %{_sysconfdir}/JobLens/trigger/config.yaml
 %{_sysconfdir}/JobLens/trigger/config.example.yaml
-%config(noreplace) %attr(0600, root, root) %{_sysconfdir}/JobLens/trigger/gunicorn.conf.py
+# Worker 启动代码与 Trigger 必须同版；站点参数由上面的 YAML 或环境变量提供。
+%attr(0600, root, root) %{_sysconfdir}/JobLens/trigger/gunicorn.conf.py
 
 # ===== systemd unit 文件 =====
 %{_unitdir}/joblens.service
@@ -360,7 +361,7 @@ rm -rf %{buildroot}%{_libdir}/cmake/date 2>/dev/null || :
 # 来源：scripts/rpm/preinstall.sh（core）+ trigger 配置备份扩展
 # $1 = 1 (首次安装) / 2 (升级)
 #
-# 升级时将现有配置文件移出 RPM 视线，
+# 升级时只将两份站点 YAML 移出 RPM 视线，
 # 防止 RPM 因数据库记录"未修改"而覆盖用户配置。
 # %%post 脚本会将备份恢复（如内容不同则保留旧版）。
 
@@ -381,9 +382,6 @@ if [ "$1" -eq 2 ]; then
     # trigger 配置备份
     if [ -f %{_sysconfdir}/JobLens/trigger/config.yaml ]; then
         mv %{_sysconfdir}/JobLens/trigger/config.yaml %{_sysconfdir}/JobLens/trigger/config.yaml.rpmorig
-    fi
-    if [ -f %{_sysconfdir}/JobLens/trigger/gunicorn.conf.py ]; then
-        mv %{_sysconfdir}/JobLens/trigger/gunicorn.conf.py %{_sysconfdir}/JobLens/trigger/gunicorn.conf.py.rpmorig
     fi
 fi
 
@@ -422,7 +420,6 @@ restore_config() {
 
 restore_config %{_sysconfdir}/JobLens/config.yaml
 restore_config %{_sysconfdir}/JobLens/trigger/config.yaml
-restore_config %{_sysconfdir}/JobLens/trigger/gunicorn.conf.py
 
 # ---- 收紧历史版本遗留的宽松权限 ----
 # %config(noreplace) 升级不会修改已存在文件的权限，%attr 也只对新建文件生效，

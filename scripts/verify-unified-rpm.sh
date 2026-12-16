@@ -10,11 +10,11 @@
 #
 # 检查项（共 10 项）：
 #   1.  /usr/bin/JobLens 二进制存在
-#   2.  /usr/lib/joblens/trigger-venv/bin/gunicorn 存在（venv 入口）
+#   2.  Trigger venv 包含 Python 入口和 Gunicorn 模块
 #   3.  /usr/lib/systemd/system/joblens.service 存在
 #   4.  /usr/lib/systemd/system/joblens-trigger.service 存在
 #   5.  bpf_obj/*.bpf.o eBPF 对象文件存在
-#   6.  /etc/JobLens/config.yaml 和 /etc/JobLens/trigger/config.yaml 存在
+#   6.  站点 YAML 保留、Gunicorn 随包更新
 #   7.  Requires 不含 python3dist( venv 依赖泄漏
 #   8.  Requires 不含自引用 joblens 依赖
 #   9.  scriptlets 含 systemd post/preun/postun 维护脚本
@@ -60,11 +60,11 @@ usage() {
     echo ""
     echo "检查项（共 10 项）:"
     echo "  1.  /usr/bin/JobLens 二进制"
-    echo "  2.  trigger-venv/bin/gunicorn 入口"
+    echo "  2.  Trigger venv Python 入口和 Gunicorn 模块"
     echo "  3.  joblens.service systemd unit"
     echo "  4.  joblens-trigger.service systemd unit"
     echo "  5.  eBPF *.bpf.o 对象文件"
-    echo "  6.  配置文件 /etc/JobLens/config.yaml 等"
+    echo "  6.  站点 YAML 保留、Gunicorn 随包更新"
     echo "  7.  Requires 不含 python3dist( 泄漏"
     echo "  8.  Requires 不含自引用 joblens"
     echo "  9.  含 systemd scriptlets (post/preun/postun)"
@@ -150,17 +150,15 @@ $(echo "$files" | grep '/usr/bin/' || echo '  (无匹配)')"
     fi
 }
 
-# 检查 2: /usr/lib/joblens/trigger-venv/bin/gunicorn 存在
+# 检查 2: systemd 使用 venv 的 python3 -m gunicorn
 check_2_gunicorn() {
     local files
     files=$(get_filelist "$RPM_FILE")
-    if grep -q '/usr/lib/joblens/trigger-venv/bin/gunicorn$' <<< "$files"; then
-        pass_check "2/10" "trigger-venv/bin/gunicorn 入口存在"
+    if grep -qxF '/usr/lib/joblens/trigger-venv/bin/python3' <<< "$files" &&
+       grep -qE '^/usr/lib/joblens/trigger-venv/lib/python3\.[0-9]+/site-packages/gunicorn/__main__\.py$' <<< "$files"; then
+        pass_check "2/10" "Trigger venv Python 入口和 Gunicorn 模块存在"
     else
-        fail_check "2/10" "trigger-venv/bin/gunicorn 入口存在" \
-            "预期: /usr/lib/joblens/trigger-venv/bin/gunicorn
-实际 trigger-venv/bin/ 文件:
-$(echo "$files" | grep 'trigger-venv/bin/' || echo '  (无匹配)')"
+        fail_check "2/10" "Trigger venv 不完整" "缺少 bin/python3 或 gunicorn/__main__.py"
     fi
 }
 
@@ -209,45 +207,17 @@ $(echo "$files" | grep 'bpf_obj/' || echo '  (无匹配)')"
     fi
 }
 
-# 检查 6: /etc/JobLens/config.yaml 和 /etc/JobLens/trigger/config.yaml
+# 检查 6: YAML 由站点管理，Gunicorn worker 代码必须随 RPM 更新。
 check_6_configs() {
     local files
-    files=$(get_filelist "$RPM_FILE")
-    local ok=true
-    local missing=""
-
-    if ! grep -q '/etc/JobLens/config\.yaml$' <<< "$files"; then
-        ok=false
-        missing="$missing  - /etc/JobLens/config.yaml
-"
-    fi
-
-    if ! grep -q '/etc/JobLens/trigger/config\.yaml$' <<< "$files"; then
-        ok=false
-        missing="$missing  - /etc/JobLens/trigger/config.yaml
-"
-    fi
-
-    # 额外检查：gunicorn.conf.py 也应在
-    local gunicorn_ok=true
-    if ! grep -q '/etc/JobLens/trigger/gunicorn\.conf\.py$' <<< "$files"; then
-        gunicorn_ok=false
-    fi
-
-    if $ok && $gunicorn_ok; then
-        pass_check "6/10" "配置文件存在 (config.yaml ×2 + gunicorn.conf.py)"
-    elif $ok && ! $gunicorn_ok; then
-        # config.yaml 文件都存在，但 gunicorn.conf.py 缺失 — 小问题，仅警告
-        pass_check "6/10" "配置文件存在 (config.yaml ×2, 但 gunicorn.conf.py 缺失)"
+    files=$(rpm -qp --qf '[%{FILENAMES} flags=%{FILEFLAGS:fflags} %{FILEMODES:perms} %{FILEUSERNAME}:%{FILEGROUPNAME}\n]' "$RPM_FILE")
+    if grep -qxF '/etc/JobLens/config.yaml flags=cn -rw------- root:root' <<< "$files" &&
+       grep -qxF '/etc/JobLens/trigger/config.yaml flags=cn -rw------- root:root' <<< "$files" &&
+       grep -qxF '/etc/JobLens/trigger/gunicorn.conf.py flags= -rw------- root:root' <<< "$files"; then
+        pass_check "6/10" "站点 YAML 保留，Gunicorn 配置随包替换（root:root 0600）"
     else
-        fail_check "6/10" "配置文件存在" \
-            "预期: /etc/JobLens/config.yaml
-       /etc/JobLens/trigger/config.yaml
-       /etc/JobLens/trigger/gunicorn.conf.py
-缺失:
-${missing}
-实际 /etc/JobLens/ 文件:
-$(echo "$files" | grep '/etc/JobLens/' || echo '  (无匹配)')"
+        fail_check "6/10" "统一包配置文件缺失或升级策略不正确" \
+            "两个 config.yaml 必须为 %config(noreplace)，gunicorn.conf.py 必须为普通包文件，三者均须 root:root 0600。"
     fi
 }
 
