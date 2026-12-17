@@ -53,14 +53,19 @@ def attempt_witness(record):
 
         if not same_starter():
             return None
-        trusted = {0, pwd.getpwnam("condor").pw_uid}
-        if proc.stat().st_uid not in trusted:
+        daemon_uids = {0, pwd.getpwnam("condor").pw_uid}
+        if proc.stat().st_uid not in daemon_uids:
             return None
         fd = os.open(proc / "cwd" / ".job.ad", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in trusted or
-                    info.st_mode & 0o022 or info.st_size > 1 << 20):
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                    or info.st_size > 1 << 20):
+                return None
+            # HTCondor switches to user privileges before WriteAdFiles().
+            # Compare with Core's owner, never with a name supplied by the file itself.
+            if (info.st_uid not in daemon_uids
+                    and pwd.getpwuid(info.st_uid).pw_name != record["attributes"]["owner"]):
                 return None
             content = stream.read((1 << 20) + 1)
             if len(content) != info.st_size or os.fstat(fd).st_mtime_ns != info.st_mtime_ns:
