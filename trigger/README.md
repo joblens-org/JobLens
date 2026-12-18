@@ -221,7 +221,7 @@ After=network.target
 User=<username>
 WorkingDirectory=/var/lib/joblens
 Environment="JOBLENS_CONFIG_PATH=/etc/JobLens/config.yaml"
-ExecStart=/usr/lib/joblens/trigger-venv/bin/gunicorn --config /etc/JobLens/trigger/gunicorn.conf.py trigger.app:app
+ExecStart=/usr/lib/joblens/trigger-venv/bin/python3 -m gunicorn --config /etc/JobLens/trigger/gunicorn.conf.py trigger.app:app
 Restart=on-failure
 RestartSec=3
 StartLimitInterval=0
@@ -238,9 +238,13 @@ sudo systemctl start joblens-trigger
 ```
 
 ### Gunicorn Configuration
-Gunicorn config file (`gunicorn.conf.py`) key settings:
+The unified RPM replaces `/etc/JobLens/trigger/gunicorn.conf.py` on upgrade.
+Keep site settings in the two YAML files or systemd environment overrides,
+not in the worker startup code.
+
+Gunicorn settings:
 - Bind address: `service.host:service.port` from the trigger config, default `127.0.0.1:7592` (`JOBLENS_TRIGGER_BIND` overrides)
-- Worker count: 1 (sync mode)
+- Worker count: 1 (sync by default; gthread with 8 threads when `point_capture.enabled` or `profile_stream.enabled` is true)
 - Timeout: 120 seconds
 - Log level: info
 
