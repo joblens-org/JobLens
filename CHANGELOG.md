@@ -14,6 +14,8 @@
 - Allocate a distinct internal JobID when two known scheduler identities request the same number. Preserve duplicate detection for the same identity.
 - Prevent concurrent timer changes from leaving duplicate deadlines or reporting running callbacks as queued.
 - Create the default FileWriter log directory during installation so a fresh installation can write samples.
+- Launch the Trigger's Gunicorn worker with the virtual environment Python and package `gunicorn.conf.py` as runtime code while preserving site YAML files and existing credentials; the RPM release is now 2 so nodes already on 0.5.0-1 upgrade cleanly. ([#19](https://github.com/joblens-org/JobLens/pull/19))
+- Accept a Condor `.job.ad` owned by the local account matching Core's recorded job owner, as written by newer HTCondor starters running as the job user, while keeping the existing starter, PID, execution, slot and host checks and rejecting symlinks and group- or world-writable files. ([#20](https://github.com/joblens-org/JobLens/pull/20))
 
 ### Upgrade notes
 
