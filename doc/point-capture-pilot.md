@@ -128,9 +128,14 @@ the measured values against a known workload.
 For the single-node Condor MCP pilot, Spectra requests
 `GET /joblens/v2/jobs/<JobID>?include_stream_identity=true&include_attempt=true`.
 Only a verified local execution is eligible. Trigger reads the starter's
-current working directory, matches the starter PID and birth ticks before
-and after reading a daemon-owned regular `.job.ad`, and checks the owner,
-schedd, native ID, slot and host. A successful `attempt_witness` carries
+current working directory and matches the starter PID and birth ticks before
+and after reading `.job.ad`. The starter must belong to root or condor.
+HTCondor can write the ad as the job user: a regular file owned by root,
+condor or the local account matching Core's recorded owner is accepted.
+Symlinks and group- or world-writable files are rejected. The ad is a
+snapshot, not authorization: Trigger still checks the owner, schedd,
+native ID, slot and host, and Spectra compares the attempt with the live
+scheduler before binding. A successful `attempt_witness` carries
 `global_job_id`, `num_job_starts` (zero is valid), `job_current_start_date`
 and `remote_host`. Missing or inconsistent evidence gives no usable witness;
 Spectra must refuse the grant or tool call. This does not change the legacy
