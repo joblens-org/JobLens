@@ -14,8 +14,11 @@
 - Allocate a distinct internal JobID when two known scheduler identities request the same number. Preserve duplicate detection for the same identity.
 - Prevent concurrent timer changes from leaving duplicate deadlines or reporting running callbacks as queued.
 - Create the default FileWriter log directory during installation so a fresh installation can write samples.
-- Launch the Trigger's Gunicorn worker with the virtual environment Python and package `gunicorn.conf.py` as runtime code while preserving site YAML files and existing credentials; the RPM release is now 2 so nodes already on 0.5.0-1 upgrade cleanly. ([#19](https://github.com/joblens-org/JobLens/pull/19))
+- Launch the Trigger's Gunicorn worker with the virtual environment Python and package `gunicorn.conf.py` as runtime code while preserving site YAML files and existing credentials; the RPM release was bumped to 2 so nodes already on 0.5.0-1 upgrade cleanly. ([#19](https://github.com/joblens-org/JobLens/pull/19))
 - Accept a Condor `.job.ad` owned by the local account matching Core's recorded job owner, as written by newer HTCondor starters running as the job user, while keeping the existing starter, PID, execution, slot and host checks and rejecting symlinks and group- or world-writable files. ([#20](https://github.com/joblens-org/JobLens/pull/20))
+- Complete manual Condor registration facts (owner, scheduler namespace, job-ad path and manager identity) synchronously before the record is published, preserve the manual record's zero discovery read order, and merge the first matching observation during refresh so an accepted monitoring registration is immediately profile-verifiable. ([#23](https://github.com/joblens-org/JobLens/pull/23), [#24](https://github.com/joblens-org/JobLens/pull/24))
+- Throttle repeated collector initialization/attach failure logs and GPU NVML initialization failure logs while the collector remains unavailable. ([#23](https://github.com/joblens-org/JobLens/pull/23))
+- Bump the RPM release to 3 so nodes already on 0.5.0-2 upgrade cleanly to the rebuilt 0.5.0 package. ([#23](https://github.com/joblens-org/JobLens/pull/23), [#24](https://github.com/joblens-org/JobLens/pull/24))
 
 ### Upgrade notes
 
