@@ -343,6 +343,8 @@ void manual_condor_create_derives_execution_facts(const std::string& base)
     check(record->job.execution.manager.complete() &&
               record->job.execution.manager.pid == 4801,
           "a manual create must complete the manager identity before returning");
+    check(record->job.execution.read_order == 0,
+          "a manual create must not acquire a discovery read order before the first refresh");
     const auto* facts_adapter = registry.adapterNamed("condor");
     check(facts_adapter && facts_adapter->cgroupPathOf(record->job) == facts.slots_cgroup_path &&
               JobRegistryNamespaceTestAccess::attributionCgroupId(registry, id) ==
