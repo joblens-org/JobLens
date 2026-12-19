@@ -89,6 +89,8 @@ def wait_for_retired_execution(api, job_id):
         selection = api.get(path + '/collection')
         if selection.status_code == 404:
             return True
+        if selection.status_code == 503 and selection.json().get('code') == 'instance_closing':
+            return False
         status = utils._checked_json(selection, 'profile selection after scheduler exit')
         return not status['applied_collectors'] and not status['draining']
 

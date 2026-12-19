@@ -602,10 +602,11 @@ void run(const std::string& base)
 
     // The bound instance produces events through the existing source.
     FakeJobEvent::extra_job_id.store(bound.job_id);
+    const size_t bound_events_before = CaptureWriter::count("job_event");
     send_byte(FakeJobEvent::writer_fd.load(), '3');
-    eventually([&] {
-        return CaptureWriter::count("job_event") >= 3;
-    }, "bound job instance did not produce output");
+    const auto bound_events = CaptureWriter::wait_for("job_event", bound_events_before + 1);
+    check(bound_events.back()->sample->job.JobID == bound.job_id,
+          "bound job instance output used the wrong Job snapshot");
 
     // A persistent stop detaches the lane but keeps the job record.
     const int removed_before_stop = FakeJobEvent::removed.load();
