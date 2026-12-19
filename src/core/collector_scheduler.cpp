@@ -88,9 +88,16 @@ bool CollectorScheduler::initializeCollector(const std::string& name,
     CollectorInitContext init_context(info.scope, registrar);
     if (!info.init_handle(j_config, init_context)) {
         initializing.fail("Collector initialization returned false");
-        spdlog::error("CollectorScheduler: collector {} init failed", name);
+        auto state_it = collector_state_dict.find(name);
+        if (state_it == collector_state_dict.end() ||
+            !state_it->second.init_failure_logged.exchange(true)) {
+            spdlog::error("CollectorScheduler: collector {} init failed (further retries are "
+                          "logged again only after init succeeds)", name);
+        }
         return false;
     }
+    if (auto state_it = collector_state_dict.find(name); state_it != collector_state_dict.end())
+        state_it->second.init_failure_logged.store(false);
     return true;
 }
 
@@ -449,10 +456,16 @@ bool CollectorScheduler::addJob2Collector(const Job& job, const std::string& col
             attach_tokens_.erase(job.JobID);
             attach_revisions_.erase(job.JobID);
         }
-        attach_errors_[job.JobID] = "collector '" + collector + "' failed to start";
-        if (error != nullptr) *error = attach_errors_[job.JobID];
-        spdlog::error("CollectorScheduler: {} could not attach JobID {}; retrying on the "
-                      "next reconcile", collector, job.JobID);
+        const std::string attach_error = "collector '" + collector + "' failed to start";
+        const auto previous_error = attach_errors_.find(job.JobID);
+        const bool log_failure = previous_error == attach_errors_.end() ||
+                                 previous_error->second.find(collector) == std::string::npos;
+        attach_errors_[job.JobID] = attach_error;
+        if (error != nullptr) *error = attach_error;
+        if (log_failure) {
+            spdlog::error("CollectorScheduler: {} could not attach JobID {}; retrying on the "
+                          "next reconcile", collector, job.JobID);
+        }
         return false;
     }
     // init 失败时采集器没有进入运行态，不投递 Job 钩子，避免采集器在未初始化状态被回调

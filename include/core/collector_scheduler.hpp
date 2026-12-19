@@ -92,6 +92,7 @@ private:
         mutable std::mutex      m_;
         size_t task_id = 0;
         std::atomic<bool>        running{false};
+        std::atomic<bool>        init_failure_logged{false};
         bool initialized = false;
 
         // One serial lane per collector instance. Periodic timers and event
