@@ -60,7 +60,7 @@ Name:           joblens
 %{!?_version: %define _version 0.0.0 }
 Version:        %{_version}
 
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        JobLens — high-performance job monitoring agent with RESTful trigger gateway
 
 License:        Apache-2.0

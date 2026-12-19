@@ -555,16 +555,25 @@ RefreshResult CondorSchedulerAdapter::refreshFacts(
     // The manager IS the execution identity. A record that never carried a
     // complete one (a manual row, an interrupted discovery) recovers it from
     // any member pid it still knows.
-    const ProcessIdentity recorded_manager = execution.manager;
     const auto boot = read_boot_id(env.proc_root);
     const auto recorded_member = std::find_if(execution.pid_identities.begin(),
         execution.pid_identities.end(), [](const ProcessIdentity& pid) { return pid.pid > 0; });
     const bool member_reused = recorded_member != execution.pid_identities.end() &&
         recorded_member->complete() &&
         *recorded_member != read_process_identity(env.proc_root, boot, recorded_member->pid);
-    const pid_t member_hint = member_reused ? 0 : firstPid(job);
+    pid_t member_hint = member_reused ? 0 : firstPid(job);
     if (!execution.manager.complete() && member_hint > 0) {
         if (const auto manager = managerOfPid(member_hint)) execution.manager = *manager;
+    }
+    if (!execution.manager.complete() && !member_reused) {
+        for (const auto& member : execution.pid_identities) {
+            if (member.pid <= 0 || member.pid == member_hint) continue;
+            if (const auto manager = managerOfPid(member.pid)) {
+                execution.manager = *manager;
+                member_hint = member.pid;
+                break;
+            }
+        }
     }
 
     // A record the discovery watcher never touched (manual registration, a row
@@ -589,8 +598,12 @@ RefreshResult CondorSchedulerAdapter::refreshFacts(
             matchesObservation(job, *observed)) {
             if (!observed->group_probed && observed->group_probe_attempts != 0 && !job.group_probed)
                 observed->group_probe_attempts += job.group_probe_attempts;
-            if (recorded_manager.complete() || shares_bound_member(execution, observed->execution))
-                mergeMissingFacts(job, *observed);
+            // The outer manager equality and matchesObservation() already fence
+            // this observation to the same execution. A manual row initially
+            // has no bound manager/member identities, so gating this merge on
+            // them dropped the first observation and delayed owner/namespace/
+            // job-ad facts by another full refresh cycle.
+            mergeMissingFacts(job, *observed);
             execution.manager = observed->execution.manager;
             // The record's job-scoped cgroup is the membership truth. The ad
             // read starts at the starter, which on nodes with per-slot cgroups

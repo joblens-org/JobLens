@@ -18,8 +18,13 @@
 #include "common/utils.hpp"
 #include <fmt/format.h>
 #include <algorithm>
+#include <atomic>
 #include <set>
 #include <sstream>
+
+namespace {
+std::atomic<bool> gpu_init_failure_logged{false};
+}
 
 AUTO_REGISTER_JOB_COLLECTOR(
     GPUUsageCollector,
@@ -62,7 +67,9 @@ bool GPUUsageCollector::load_nvml() {
         nvml_.handle = dlopen("libnvidia-ml.so", RTLD_NOW | RTLD_LOCAL);
     }
     if (!nvml_.handle) {
-        spdlog::warn("GPUUsageCollector: dlopen libnvidia-ml.so.1 / libnvidia-ml.so failed: {}", dlerror());
+        if (!gpu_init_failure_logged.exchange(true)) {
+            spdlog::warn("GPUUsageCollector: dlopen libnvidia-ml.so.1 / libnvidia-ml.so failed: {} (further init failures are suppressed until init succeeds)", dlerror());
+        }
         return false;
     }
 
@@ -86,7 +93,9 @@ bool GPUUsageCollector::load_nvml() {
         !nvml_.nvmlDeviceGetName || !nvml_.nvmlDeviceGetUtilizationRates ||
         !nvml_.nvmlDeviceGetMemoryInfo ||
         !nvml_.nvmlDeviceGetComputeRunningProcesses || !nvml_.nvmlDeviceGetGraphicsRunningProcesses) {
-        spdlog::error("GPUUsageCollector: one or more mandatory NVML symbols missing");
+        if (!gpu_init_failure_logged.exchange(true)) {
+            spdlog::error("GPUUsageCollector: one or more mandatory NVML symbols missing");
+        }
         dlclose(nvml_.handle);
         nvml_.handle = nullptr;
         return false;
@@ -102,7 +111,9 @@ bool GPUUsageCollector::init_nvml() {
     nvmlReturn_t ret = nvml_.nvmlInit();
     if (ret != NVML_SUCCESS) {
         const char* err = nvml_.nvmlErrorString ? nvml_.nvmlErrorString(ret) : "unknown";
-        spdlog::error("GPUUsageCollector: nvmlInit failed: {}", err);
+        if (!gpu_init_failure_logged.exchange(true)) {
+            spdlog::error("GPUUsageCollector: nvmlInit failed: {}", err);
+        }
         return false;
     }
     nvml_initialized = true;
@@ -179,7 +190,7 @@ bool GPUUsageCollector::init(const nlohmann::json& cfg, CollectorInitContext& /*
     if (freq_val <= 0.0) freq_val = 1.0;
     double refresh_sec = 1.0 / (freq_val * 1.5);
     refresh_interval_ = std::chrono::milliseconds(static_cast<long long>(refresh_sec * 1000));
-    spdlog::info("GPUUsageCollector: freq={} Hz, refresh_interval={} ms", freq_val, refresh_interval_.count());
+    spdlog::debug("GPUUsageCollector: freq={} Hz, refresh_interval={} ms", freq_val, refresh_interval_.count());
 
     if (!load_nvml()) {
         return false;
@@ -194,6 +205,7 @@ bool GPUUsageCollector::init(const nlohmann::json& cfg, CollectorInitContext& /*
     }
 
     inited = true;
+    gpu_init_failure_logged.store(false);
     spdlog::info("GPUUsageCollector init ok, found {} GPU(s)", gpu_handles_.size());
     return true;
 }

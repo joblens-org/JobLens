@@ -2275,6 +2275,21 @@ UpsertResult JobRegistry::createManualJob(Job& job) {
     // whole scope instead of the named pids.
     if (ISchedulerAdapter* const adapter = namespaceAdapterOf(job)) {
         adapter->deriveExecutionFacts(job);
+        // Complete the facts the live execution already exposes before the
+        // manual row is published. Profile verification reads owner,
+        // scheduler namespace, manager identity and job-ad path from the
+        // record; leaving them for a later refresh opens a visibility window
+        // where an accepted registration still fails execution verification.
+        try {
+            (void)adapter->refreshFacts(job, process_probe_, cgroup_probe_);
+        } catch (const std::exception& exception) {
+            spdlog::warn("JobRegistry: manual registration fact refresh for native job '{}' "
+                         "failed: {}", job.JobNativeID, exception.what());
+        }
+        // A manual record has no discovery read order until the registry's
+        // first refresh pass; synchronous fact completion at registration
+        // must not make it look like a discovery observation.
+        job.execution.read_order = 0;
         // clusterName (plus the native id and step) is the query contract: a
         // typed row without a canonical identity can never be matched by a
         // native selector, and every ES sample it writes is filtered out by

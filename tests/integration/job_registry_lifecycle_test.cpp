@@ -269,6 +269,16 @@ void manual_condor_create_derives_execution_facts(const std::string& base)
     make_process(4810, "sleep", 4801, 7510, "/htcondor/slot1");
     make_process(4811, "sleep", 4801, 7511, "/htcondor/slot1");
     write_text(cgroup / "htcondor" / "slot1" / "cgroup.procs", "4801\n4810\n4811\n");
+    const auto job_ad = root / "condor" / "ads" / "76226360.0.ad";
+    write_text(job_ad,
+               "GlobalJobId = \"scheduler@schedd.example.com#76226360.0#1775723895\"\n"
+               "Owner = \"alice\"\n"
+               "AcctGroup = \"fixture.long\"\n"
+               "PrimaryUnixGroup = \"fixture\"\n"
+               "Cmd = \"/bin/sleep\"\n");
+    std::string starter_env = "_CONDOR_JOB_AD=" + job_ad.string();
+    starter_env.push_back('\0');
+    write_text(proc / "4801" / "environ", starter_env);
 
     JobRegistryOptions options;
     options.db_path = fresh_dir(base, "manual-condor-facts-db");
@@ -287,6 +297,8 @@ void manual_condor_create_derives_execution_facts(const std::string& base)
     DiscoveryEnvironment environment;
     environment.proc_root = proc.string();
     environment.cgroup_root = cgroup.string();
+    environment.clusterName = "pool.example.com";
+    environment.fixture_cgroup = true;
     watcher->set_discovery_environment(environment);
 
     Job job;
@@ -320,6 +332,19 @@ void manual_condor_create_derives_execution_facts(const std::string& base)
     check(facts.starter_pid == 4801,
           "a manual create must derive the starter pid from the member's parent, got " +
               std::to_string(facts.starter_pid));
+    check(facts.owner == "alice",
+          "a manual create must complete owner from the live job ad, got '" +
+              facts.owner + "'");
+    check(facts.scheduler_name == "scheduler@schedd.example.com",
+          "a manual create must complete scheduler namespace from the live job ad");
+    check(facts.job_ad_path == job_ad.string(),
+          "a manual create must complete job_ad_path from the live job ad, got '" +
+              facts.job_ad_path + "'");
+    check(record->job.execution.manager.complete() &&
+              record->job.execution.manager.pid == 4801,
+          "a manual create must complete the manager identity before returning");
+    check(record->job.execution.read_order == 0,
+          "a manual create must not acquire a discovery read order before the first refresh");
     const auto* facts_adapter = registry.adapterNamed("condor");
     check(facts_adapter && facts_adapter->cgroupPathOf(record->job) == facts.slots_cgroup_path &&
               JobRegistryNamespaceTestAccess::attributionCgroupId(registry, id) ==
