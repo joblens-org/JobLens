@@ -118,6 +118,16 @@ def _valid_success(method, payload):
             and all(_matches(name, _PRESET_NAME) for name in names)
             and names == sorted(set(names))
         )
+    if method == "captures/capabilities":
+        limits = payload.get("limits")
+        return (
+            payload.keys() == {"status", "protocol_version", "capture_protocol_version", "limits"}
+            and payload["protocol_version"] == 1
+            and payload["capture_protocol_version"] == 1
+            and isinstance(limits, dict)
+            and set(limits) == {"max_active", "max_slots", "max_records", "max_record_bytes", "retention_seconds"}
+            and all(type(limits[key]) is int and limits[key] > 0 for key in limits)
+        )
     # The capture and record contents are Core-owned; check the page envelope.
     if method == "captures/records":
         return (
@@ -209,6 +219,22 @@ def register_point_capture(app, core_rpc):
         if follow_socket() is None:
             return _error(503, "stream_unavailable", "Capture follow requires the supported Trigger worker")
         return forward("captures/presets", {})
+
+    @routes.get("/capabilities")
+    def capabilities():
+        if request.method != "GET":
+            return _error(405, "method_not_allowed", "Use GET to list capture capabilities")
+        if request.args:
+            return _error(400, "invalid_request", "Capture capability discovery takes no query parameters")
+        if follow_socket() is None:
+            return _error(503, "stream_unavailable", "Capture follow requires the supported Trigger worker")
+        payload = forward("captures/capabilities", {})
+        if isinstance(payload, tuple) and len(payload) == 2 and payload[1] == 200:
+            body = payload[0].get_json(silent=True) or {}
+            body["follow_supported"] = True
+            body["follow_max_readers"] = _FOLLOW_READERS
+            return jsonify(body), 200
+        return payload
 
     @routes.post("")
     def start():
