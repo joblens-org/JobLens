@@ -73,6 +73,9 @@ struct Snapshot {
     std::optional<ObservationBounds> observed;
 
     std::string folded() const;
+    // Bounded structured user-frame references for deferred symbolization.
+    // The folded string remains the compatibility representation.
+    nlohmann::json frameRefs() const;
 };
 
 // One mode-wide ring feeds many windows; both routing and take() are keyed by

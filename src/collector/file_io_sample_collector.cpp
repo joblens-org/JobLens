@@ -243,6 +243,7 @@ json sampleRecord(const IoCapture& probe, const BindingView& view, std::string_v
         if ((wire.stack_state == PROFILE_IO_STACK_COMPLETE || wire.stack_state == PROFILE_IO_STACK_PARTIAL) && !frames.empty()) {
             const bool partial = wire.stack_state == PROFILE_IO_STACK_PARTIAL || frames.size() != wire.stack_slots;
             data["stack"] = {{"state", partial ? "partial" : "available"}, {"frames", std::move(frames)},
+                             {"arch", "x86_64"}, {"offset_kind", "elf_file_offset"},
                              {"depth_limit_reached", wire.stack_slots == PROFILE_IO_STACK_MAX}};
             if (partial) data["stack"]["reason"] = "missing_build_ids";
         } else {
