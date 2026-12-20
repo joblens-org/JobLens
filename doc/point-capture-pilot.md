@@ -38,6 +38,16 @@ no follow reader. It does not promise that a specific target can be attached
 or that a slot is free. Capture disabled on either side returns HTTP 503
 `capture_disabled`; unsupported follow returns HTTP 503 `stream_unavailable`.
 
+`GET /joblens/v2/captures/capabilities` returns the additive arm contract and
+the packaged follow-worker facts, for example:
+`{"status":"ok","protocol_version":1,"capture_protocol_version":1,
+"limits":{"max_active":4,"max_slots":16,"max_records":64,
+"max_record_bytes":65536,"retention_seconds":300},
+"follow_supported":true,"follow_max_readers":2}`.
+This endpoint is read-only and takes no query parameters. The limits describe
+Core's retained in-memory session and Trigger's current follow reader budget;
+they do not promise that a particular job can attach or that a slot is free.
+
 | Preset | Record payload and node configuration |
 | --- | --- |
 | `point-getrusage` | Unchanged `point_count/v1` syscall counts per verified member. |
