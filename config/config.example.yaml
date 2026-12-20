@@ -188,6 +188,10 @@ point_capture:
       enabled: false
       record: {schema: file_io_sample/v1, kind: sample}
       params: {ops: [pread64, pwrite64], identity_mode: fd_only, sample_every: 1, tail_us: null}
+    file-io-summary:
+      enabled: false
+      record: {schema: file_io_sample/v1, kind: summary}
+      params: {ops: [pread64, pwrite64], identity_mode: fd_only, sample_every: 1, tail_us: null}
     on-cpu:
       enabled: false
       record: {schema: job_cpu_flamegraph/v1, kind: sample}
