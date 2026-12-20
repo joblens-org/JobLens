@@ -154,6 +154,20 @@ public:
         return {{"status", "ok"}, {"presets", std::move(names)}};
     }
 
+    json capabilities(const json& args) {
+        if (!args.is_object() || !args.empty()) return bad();
+        std::lock_guard lock(mu_);
+        if (done_) return disabled();
+        // This is an additive, arm-local contract.  Keep the legacy preset
+        // response unchanged; callers that need capacity/version facts use
+        // this method instead of inferring them from a name list.
+        return {{"status", "ok"}, {"protocol_version", 1},
+                {"capture_protocol_version", 1},
+                {"limits", {{"max_active", max_active}, {"max_slots", max_slots},
+                             {"max_records", max_records}, {"max_record_bytes", max_record_bytes},
+                             {"retention_seconds", ttl_ns / second}}}};
+    }
+
     json start(const json& args) {
         if (!args.is_object() || args.size() != 5) return bad();
         const auto job = parse_job_id_text(getText(args,"JobID"));
@@ -442,6 +456,9 @@ std::shared_ptr<CaptureSessions> registerCaptureRpc(JobRegistry& registry, bool 
     using Access = RPCServer::Access;
     server.register_method("captures/presets", [weak](const json& args) {
         auto self = weak.lock(); return self ? self->presets(args) : disabled();
+    }, Access::SameUser);
+    server.register_method("captures/capabilities", [weak](const json& args) {
+        auto self = weak.lock(); return self ? self->capabilities(args) : disabled();
     }, Access::SameUser);
     server.register_method("captures/start", [weak](const json& args) {
         auto self = weak.lock(); return self ? self->start(args) : disabled();

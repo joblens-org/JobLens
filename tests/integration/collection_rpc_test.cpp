@@ -1182,6 +1182,14 @@ int main(int argc, char** argv)
         check(rpc("captures/presets") ==
                   json{{"status", "ok"}, {"presets", {"on-cpu", "point-getrusage"}}},
               "capture discovery must return only sorted names of usable recipes");
+        const auto capabilities = rpc("captures/capabilities");
+        check(capabilities.value("status", "") == "ok" &&
+                  capabilities.value("protocol_version", 0) == 1 &&
+                  capabilities.value("capture_protocol_version", 0) == 1 &&
+                  capabilities.at("limits").value("max_active", 0) == 4 &&
+                  capabilities.at("limits").value("max_slots", 0) == 16 &&
+                  capabilities.at("limits").value("max_records", 0) == 64,
+              "capture capability discovery must expose the versioned arm limits");
         check(rpc("captures/presets", {{"JobID", "12"}}).value("code", "") == "invalid_request",
               "capture discovery must reject target selection");
 

@@ -348,6 +348,28 @@ def test_presets_are_read_only_and_use_the_live_core_allowlist(follower, names):
     core.assert_called_once_with("captures/presets", {}, None)
 
 
+def test_capabilities_exposes_version_and_arm_limits(follower):
+    _, core, get = follower
+    core.return_value = {
+        "status": "ok", "protocol_version": 1, "capture_protocol_version": 1,
+        "limits": {"max_active": 4, "max_slots": 16, "max_records": 64,
+                    "max_record_bytes": 65536, "retention_seconds": 300},
+    }
+    reply, _ = get(path=f"{BASE}/capabilities")
+    assert reply.status_code == 200
+    assert reply.json["follow_supported"] is True
+    assert reply.json["follow_max_readers"] == 2
+    assert reply.json["limits"]["max_active"] == 4
+    core.assert_called_once_with("captures/capabilities", {}, None)
+
+
+def test_capabilities_rejects_unversioned_core_reply(follower):
+    _, core, get = follower
+    core.return_value = {"status": "ok", "limits": {"max_active": 4}}
+    reply, _ = get(path=f"{BASE}/capabilities")
+    _expect_error(reply, 503, "rpc_unavailable")
+
+
 def test_presets_require_real_follow_support_and_no_query(follower):
     app, core, get = follower
     for overrides in [{"wsgi.multiprocess": True}, {"wsgi.multithread": False}, {"gunicorn.socket": None}]:
