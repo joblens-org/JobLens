@@ -169,7 +169,24 @@ using nlohmann::json;
 using ::profile::Window;
 using ::profile::BpfCapture;
 
-json readCount(BpfCapture& probe, const Window& w) {
+json targetFields(const PointOptions& options) {
+    if (const auto* syscall = std::get_if<Syscall>(&options.target))
+        return {{"kind", "syscall"}, {"name", syscallName(*syscall)}};
+    if (const auto* function = std::get_if<FunctionTarget>(&options.target)) {
+        json module = json::object();
+        if (function->module.basename) module["basename"] = *function->module.basename;
+        if (function->module.build_id) module["build_id"] = *function->module.build_id;
+        return {{"kind", "function"}, {"module", std::move(module)}, {"name", function->name}};
+    }
+    const auto& usdt = std::get<UsdtTarget>(options.target);
+    json module = json::object();
+    if (usdt.module.basename) module["basename"] = *usdt.module.basename;
+    if (usdt.module.build_id) module["build_id"] = *usdt.module.build_id;
+    return {{"kind", "usdt"}, {"module", std::move(module)},
+            {"provider", usdt.marker.provider}, {"name", usdt.marker.name}};
+}
+
+json readCount(BpfCapture& probe, const PointOptions& options, const Window& w) {
     std::array<uint64_t, PROFILE_MAX_MEMBERS> totals{};
     for (const auto& cpu : probe.readBank<profile_point_stats>(w.bank)) {
         for (size_t i = 0; i < probe.members().size(); ++i) {
@@ -183,7 +200,7 @@ json readCount(BpfCapture& probe, const Window& w) {
         groups.push_back({{"member", {{"tgid",p.pid}, {"start_ticks",std::to_string(p.start_ticks)}}},
                           {"hits",std::to_string(totals[i])}});
     }
-    return {{"target",{{"kind","syscall"},{"name","getrusage"}}},
+    return {{"target", targetFields(options)},
             {"groups", std::move(groups)}, {"window_seq",std::to_string(w.seq)},
             {"coverage_scope","verified_members_only"},
             {"kernel_quality_flags",std::to_string(probe.issues())},
@@ -192,23 +209,36 @@ json readCount(BpfCapture& probe, const Window& w) {
 }
 class PointProducer final : public BankProducer {
 public:
-    using BankProducer::BankProducer;
+    PointProducer(std::shared_ptr<BpfCapture> probe, PointOptions options)
+        : BankProducer(std::move(probe)), options_(std::move(options)) {}
     Batch readWindow(const std::optional<Window>& window, bool final) override {
         Batch out;
-        if (window) out.records.push_back(readCount(*probe_, *window));
+        if (window) out.records.push_back(readCount(*probe_, options_, *window));
         out.finished = out.tail_complete = final && probe_->tailRead();
         return out;
     }
+private:
+    PointOptions options_;
 };
 
 ProducerFactory configurePoint(const json& params, const RecordShape&) {
-    if (!params.empty()) throw std::invalid_argument("point-getrusage takes no parameters");
-    return [](const Job& job, uint64_t generation) {
-        return std::make_unique<PointProducer>(prepareGetrusage(job, generation));
+    if (params.empty()) {
+        return [](const Job& job, uint64_t generation) {
+            PointOptions options;
+            options.target = Syscall::Getrusage;
+            return std::make_unique<PointProducer>(prepareGetrusage(job, generation), std::move(options));
+        };
+    }
+    const auto options = std::get<PointOptions>(profile::parseOptions("PointCountCollector", params));
+    return [options](const Job& job, uint64_t generation) {
+        auto probe = attach(options, job, generation);
+        probe->prepare(job);
+        return std::make_unique<PointProducer>(std::move(probe), options);
     };
 }
 
-const PresetRegistration pointPreset{"point-getrusage", {{schema, "summary"}}, configurePoint};
+const PresetRegistration pointPreset{"point-getrusage", {{schema, "summary"}}, configurePoint,
+                                    LegacyOptions::None, true};
 } // namespace
 } // namespace joblens::capture
 

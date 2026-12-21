@@ -264,7 +264,9 @@ void testCapturePresets(const char* nodeConfig)
     const auto config = Utils::yamlToJson(YAML::LoadFile(nodeConfig)["point_capture"]);
     const auto recipes = configuredPresets(config);
     for (const auto& [name, options] : config.at("presets").items()) {
-        if (options.value("enabled", "true") == "false") continue;
+        if (const auto enabled = options.find("enabled"); enabled != options.end() &&
+            ((enabled->is_string() && enabled->get<std::string>() == "false") ||
+             (enabled->is_boolean() && !enabled->get<bool>()))) continue;
         check(recipes.count(name) == 1, "configured preset missing from linked Core: " + name);
         const auto& record = options.at("record");
         check(recipes.at(name).record.schema == record.at("schema") &&
@@ -291,6 +293,40 @@ void testCapturePresets(const char* nodeConfig)
           "do not relabel an unsupported record");
     check(allow({{"point-getrusage", {{"enabled","yes"}}}}).empty(), "invalid enable switch");
     check(allow({{"point-getrusage", {{"params", {{"typo",1}}}}}}).empty(), "reject unknown point option");
+}
+
+void testDynamicCaptureTargets(const char* nodeConfig)
+{
+    using namespace joblens::capture;
+    const auto config = Utils::yamlToJson(YAML::LoadFile(nodeConfig)["point_capture"]);
+    const auto recipes = configuredPresets(config);
+    check(recipes.at("point-getrusage").request_configurable,
+          "dynamic point target policy must enable the point primitive");
+    check(recipes.at("span-wall").request_configurable,
+          "dynamic span target policy must enable the span primitive");
+
+    const json function = {{"target", {{"kind", "function"},
+                                        {"module", {{"basename", "profile_observation_workload"}}},
+                                        {"name", "profile_count_point"}}},
+                           {"group_by", "member"}};
+    check(!recipes.at("point-getrusage").validate_request(function, 5000),
+          "dynamic function count should pass the configured policy");
+
+    const json blacklisted = {{"target", {{"kind", "function"},
+                                          {"module", {{"basename", "profile_observation_workload"}}},
+                                          {"name", "malloc"}}}};
+    check(recipes.at("point-getrusage").validate_request(blacklisted, 5000).has_value(),
+          "blacklisted dynamic function must be rejected");
+    check(recipes.at("point-getrusage").validate_request(function, 10001).has_value(),
+          "dynamic duration policy must be enforced");
+
+    const json usdt = {{"mode", "usdt_pair"},
+                       {"module", {{"basename", "profile_observation_workload"}}},
+                       {"begin", {{"provider", "joblens_profile"}, {"name", "begin"}}},
+                       {"end", {{"provider", "joblens_profile"}, {"name", "end"}}},
+                       {"pairing", "strict"}};
+    check(!recipes.at("span-wall").validate_request(usdt, 5000),
+          "dynamic USDT span should pass the configured policy");
 }
 
 void testStrictRejection()
@@ -336,6 +372,7 @@ int main(int argc, char** argv)
         json fixture;
         input >> fixture;
         testCapturePresets(argv[3]);
+        testDynamicCaptureTargets(argv[3]);
         testVectors(fixture);
         testDefaultsAndYaml();
         testStrictRejection();

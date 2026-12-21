@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 
 import pytest
 import utils
-from test_cases.test_profile_collectors import WORKLOAD, Workload, _build_fixture, _pair, _root, _submit
+from test_cases.test_profile_collectors import WORKLOAD, Workload, _build_fixture, _json_file, _pair, _root, _submit
 
 CAPTURES = '/joblens/v2/captures'
 
@@ -30,7 +30,7 @@ def _find(api, identity, stage):
     return row if row['phase'] == stage else None
 
 
-def _records(api, capture):
+def _records(api, capture, expected_target=None):
     result = []
     while True:
         response = _ok(api.get(f'{CAPTURES}/{capture}/records', params={'after_seq': len(result)}))
@@ -38,7 +38,16 @@ def _records(api, capture):
         for record in response['records']:
             assert record['capture_id'] == capture and int(record['seq']) == len(result) + 1
             assert 0 < int(record['observed_begin_ns']) <= int(record['observed_end_ns'])
-            assert record['target'] == {'kind':'syscall', 'name':'getrusage'}
+            if expected_target is not None:
+                    actual_target = record['target']
+                    assert actual_target.get('kind') == expected_target.get('kind')
+                    for key in ('name', 'provider', 'begin', 'end'):
+                        if key in expected_target:
+                            assert actual_target.get(key) == expected_target[key]
+                    expected_module = expected_target.get('module', {})
+                    actual_module = actual_target.get('module', {})
+                    for key, value in expected_module.items():
+                        assert actual_module.get(key) == value
             result.append(record)
         if not response['more']:
             assert int(response['capture']['last_seq']) == len(result)
@@ -52,10 +61,12 @@ def _count(records, member):
 
 
 @contextmanager
-def _live_job(scheduler, controller, worker, joblens_api, integration_root, tmp_path, *, slurm_oversubscribe=False):
+def _live_job(scheduler, controller, worker, joblens_api, integration_root, tmp_path, *,
+              slurm_oversubscribe=False, usdt=False):
     api = joblens_api
     fixture = tmp_path / WORKLOAD
-    _build_fixture(integration_root / 'test_jobs' / (WORKLOAD + '.c'), fixture)
+    _build_fixture(integration_root / 'test_jobs' / (WORKLOAD + '.c'), fixture,
+                   extra_flags=(['-DPROFILE_WORKLOAD_USDT'] if usdt else []))
     token = uuid.uuid4().hex
     root = f'/var/lib/joblens-gate/capture-{token}'
     uploaded = f'/tmp/joblens-capture-{token}.elf'
@@ -138,6 +149,90 @@ def test_point_capture_without_stream(scheduler, controller, worker, joblens_api
         assert second['released'] and second['execution_id'] == base['execution_id']
         assert _count(second_records,member) == 400 and _records(api,a)==first_records, (second,second_records)
         print(f'captures {job.native_id} {a}=200 {b}=400, distinct on same execution, read after successful exit', flush=True)
+
+
+@pytest.mark.parametrize('scheduler', ['condor', 'slurm'])
+def test_dynamic_function_and_usdt_observations(scheduler, controller, worker, joblens_api,
+                                                integration_root, tmp_path):
+    """Agent-style dynamic PointCount/SpanWall requests on one verified execution."""
+    api = joblens_api
+    with _live_job(scheduler, controller, worker, api, integration_root, tmp_path, usdt=True) as live:
+        target, job, member, job_path, base, cleanup = live
+
+        def capture(preset, params):
+            body = dict(base, preset=preset, duration_ms=5000,
+                        request_id=uuid.uuid4().hex, params=params)
+            status = 202 if preset == 'point-getrusage' else 200
+            row = _ok(api.post_json(CAPTURES, body), status)['capture']
+            cid = row['id']
+            cleanup.callback(api.delete, f'{CAPTURES}/{cid}')
+            utils.wait_phase(f'dynamic {preset} capture armed', lambda: _find(api, cid, 'running'), 20)
+            return cid
+
+        def seal(cid, expected_target):
+            _ok(api.delete(f'{CAPTURES}/{cid}'))
+            end = utils.wait_phase(f'dynamic capture {cid} ended', lambda: _find(api, cid, 'ended'), 15)
+            rows = _records(api, cid, expected_target)
+            assert end['released'] and end['execution_id'] == base['execution_id'], end
+            return end, rows
+
+        function_target = {
+            'target': {'kind': 'function', 'module': {'basename': WORKLOAD},
+                       'name': 'profile_count_point'},
+            'group_by': 'member',
+        }
+        function_count = capture('point-getrusage', function_target)
+        target.command('function')
+        truth = target.ack('function')
+        _, rows = seal(function_count, function_target['target'])
+        assert rows and all(row['target']['kind'] == 'function' for row in rows)
+        function_hits = sum(int(group['hits']) for row in rows for group in row['groups'])
+        assert function_hits >= int(truth['calls']), (truth, rows)
+
+        usdt_target = {
+            'target': {'kind': 'usdt', 'module': {'basename': WORKLOAD},
+                       'provider': 'joblens_profile', 'name': 'function_hit'},
+            'group_by': 'member',
+        }
+        usdt_count = capture('point-getrusage', usdt_target)
+        target.command('function')
+        truth = target.ack('function')
+        _, rows = seal(usdt_count, usdt_target['target'])
+        assert rows and all(row['target']['kind'] == 'usdt' for row in rows)
+        usdt_hits = sum(int(group['hits']) for row in rows for group in row['groups'])
+        assert usdt_hits >= int(truth['calls']) * 2, (truth, rows)
+
+        span_function = capture('span-wall', {
+            'mode': 'function', 'target': {'kind': 'function', 'module': {'basename': WORKLOAD},
+                                           'name': 'profile_span_point'},
+            'pairing': 'strict', 'tail_us': 1,
+        })
+        target.command('span')
+        utils.wait_phase('function span active',
+                         lambda: _json_file(worker, f'{target.directory}/active.{target.seq}.json'), 10)
+        _root(worker, f'touch {target.directory}/release.{target.seq}')
+        target.ack('span')
+        _, rows = seal(span_function, {'kind': 'function', 'module': {'basename': WORKLOAD},
+                                      'name': 'profile_span_point'})
+        assert rows and all(row['target']['kind'] == 'function' and int(row['elapsed_ns']) > 0 for row in rows)
+
+        span_usdt = capture('span-wall', {
+            'mode': 'usdt_pair', 'module': {'basename': WORKLOAD},
+            'begin': {'provider': 'joblens_profile', 'name': 'span_begin'},
+            'end': {'provider': 'joblens_profile', 'name': 'span_end'},
+            'pairing': 'strict', 'tail_us': 1,
+        })
+        target.command('span')
+        utils.wait_phase('USDT span active',
+                         lambda: _json_file(worker, f'{target.directory}/active.{target.seq}.json'), 10)
+        _root(worker, f'touch {target.directory}/release.{target.seq}')
+        target.ack('span')
+        _, rows = seal(span_usdt, {'kind': 'usdt_pair', 'module': {'basename': WORKLOAD},
+                                  'begin': {'provider': 'joblens_profile', 'name': 'span_begin'},
+                                  'end': {'provider': 'joblens_profile', 'name': 'span_end'}})
+        assert rows and all(row['target']['kind'] == 'usdt_pair' and int(row['elapsed_ns']) > 0 for row in rows)
+
+        _finish_job(controller, worker, api, target, job, job_path)
 
 
 @pytest.mark.parametrize('scheduler', ['condor', 'slurm'])

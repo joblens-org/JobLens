@@ -310,7 +310,8 @@ ProducerFactory configureSpan(const json& params, const RecordShape&) {
     };
 }
 
-const PresetRegistration preset{"span-wall", {{std::string(schema), "sample"}}, configureSpan, LegacyOptions::Flat};
+const PresetRegistration preset{"span-wall", {{std::string(schema), "sample"}}, configureSpan,
+                                LegacyOptions::Flat, true};
 } // namespace
 } // namespace joblens::capture
 

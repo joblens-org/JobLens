@@ -223,6 +223,7 @@ BASE_PACKAGES=(
     python3
     python3-pip
     bpftool
+    systemtap-sdt-devel
 )
 if [[ "$DRY_RUN" == true ]]; then
     echo "   [DRY-RUN] dnf install -y ${BASE_PACKAGES[*]}"

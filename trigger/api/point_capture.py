@@ -38,6 +38,7 @@ _CAPTURE_ID = re.compile(r"[0-9a-f]{32}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PRESET_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _START_FIELDS = {"JobID", "execution_id", "preset", "duration_ms", "request_id"}
+_START_OPTIONAL_FIELDS = {"params"}
 _MAX_START_BODY_BYTES = 64 * 1024
 _FOLLOW_POLL_SECONDS = 0.25
 _FOLLOW_HEARTBEAT_SECONDS = 4.0
@@ -54,6 +55,7 @@ _CORE_ERROR_HTTP = {
     "execution_mismatch": 409,
     "stream_expired": 409,
     "capture_quota": 429,
+    "capture_target_denied": 403,
     "capture_disabled": 503,
     "rpc_unavailable": 503,
 }
@@ -96,13 +98,15 @@ def _read_start_body():
 def _valid_start(payload):
     return (
         isinstance(payload, dict)
-        and payload.keys() == _START_FIELDS
+        and _START_FIELDS.issubset(payload.keys())
+        and payload.keys() <= (_START_FIELDS | _START_OPTIONAL_FIELDS)
         and _is_u64(payload["JobID"], minimum=1)  # 0 is the system sentinel.
         and _matches(payload["execution_id"], _EXECUTION_ID)
         and _matches(payload["preset"], _PRESET_NAME)
         and type(payload["duration_ms"]) is int
         and 100 <= payload["duration_ms"] <= 60000
         and _matches(payload["request_id"], _REQUEST_ID)
+        and ("params" not in payload or isinstance(payload["params"], dict))
     )
 
 
@@ -121,12 +125,14 @@ def _valid_success(method, payload):
     if method == "captures/capabilities":
         limits = payload.get("limits")
         return (
-            payload.keys() == {"status", "protocol_version", "capture_protocol_version", "limits"}
+            payload.keys() >= {"status", "protocol_version", "capture_protocol_version", "limits"}
             and payload["protocol_version"] == 1
             and payload["capture_protocol_version"] == 1
             and isinstance(limits, dict)
             and set(limits) == {"max_active", "max_slots", "max_records", "max_record_bytes", "retention_seconds"}
             and all(type(limits[key]) is int and limits[key] > 0 for key in limits)
+            and isinstance(payload.get("dynamic_presets", []), list)
+            and all(_matches(name, _PRESET_NAME) for name in payload.get("dynamic_presets", []))
         )
     # The capture and record contents are Core-owned; check the page envelope.
     if method == "captures/records":

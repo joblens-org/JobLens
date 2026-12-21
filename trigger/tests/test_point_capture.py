@@ -109,6 +109,16 @@ def test_start_returns_202_and_forwards_only_the_capture_fields(node, state):
     core.assert_called_once_with("captures/start", target, None)
 
 
+def test_start_forwards_optional_dynamic_params_without_changing_legacy_fields(node):
+    app, core = node
+    target = dict(TARGET, params={"target": {"kind": "function", "module": {"basename": "app"},
+                                      "name": "process_event"}})
+    core.return_value = {"status": "ok", "capture": CAPTURE}
+    response = app.test_client().post(BASE, json=target, headers=AUTH)
+    assert response.status_code == 202
+    core.assert_called_once_with("captures/start", target, None)
+
+
 def test_start_accepts_the_minimum_duration_and_job_id(node):
     app, core = node
     target = dict(TARGET, JobID="1", duration_ms=100, request_id="x")
@@ -230,6 +240,13 @@ def test_invalid_start_fields_never_reach_core(node, field, value):
     core.assert_not_called()
 
 
+def test_start_rejects_non_object_dynamic_params(node):
+    app, core = node
+    response = app.test_client().post(BASE, json={**TARGET, "params": []}, headers=AUTH)
+    _expect_error(response, 400, "invalid_request")
+    core.assert_not_called()
+
+
 @pytest.mark.parametrize("data", ["[{}]", "null", "{", json.dumps(TARGET)[:-1] + ', "JobID": "42"}'])
 def test_start_rejects_non_object_malformed_or_duplicate_json(node, data):
     app, core = node
@@ -265,6 +282,7 @@ def test_invalid_records_queries_never_reach_core(node, query):
         ("invalid_request", 400), ("not_found", 404), ("capture_conflict", 409),
         ("execution_unverified", 409), ("execution_mismatch", 409), ("stream_expired", 409),
         ("capture_quota", 429), ("capture_disabled", 503), ("rpc_unavailable", 503),
+        ("capture_target_denied", 403),
     ],
 )
 def test_structured_core_error_statuses(node, code, status):

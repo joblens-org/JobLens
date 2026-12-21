@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 struct Job;
@@ -27,12 +28,18 @@ enum class LegacyOptions { None, Flat };
 class PresetRegistration {
 public:
     PresetRegistration(std::string name, std::vector<RecordShape> shapes, ConfigurePreset,
-                       LegacyOptions legacy = LegacyOptions::None);
+                       LegacyOptions legacy = LegacyOptions::None,
+                       bool request_configurable = false);
 };
 
 struct ConfiguredPreset {
     RecordShape record;
     ProducerFactory create;
+    // Optional per-request configuration. The static preset factory remains
+    // the default path and old callers never enter this path.
+    std::function<ProducerFactory(const nlohmann::json&)> configure_request;
+    std::function<std::optional<std::string>(const nlohmann::json&, uint64_t)> validate_request;
+    bool request_configurable = false;
 };
 using Presets = std::map<std::string, ConfiguredPreset>;
 

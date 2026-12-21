@@ -24,6 +24,7 @@ tests:
     - test_cases/test_job_flamegraph_flow.py::test_job_cpu_flamegraphs[condor]
     - test_cases/test_profile_collectors.py::test_windowed_profiler_lifecycle_without_stream[condor-spanwall]
     - test_cases/test_profile_collectors.py::test_windowed_profiler_lifecycle_without_stream[condor-fileio]
+    - test_cases/test_point_capture_flow.py::test_dynamic_function_and_usdt_observations[condor]
     - test_cases/test_job_flamegraph_flow.py::test_flamegraph_lifecycle_without_stream[condor-oncpu]
     - test_cases/test_job_flamegraph_flow.py::test_flamegraph_lifecycle_without_stream[condor-offcpu]
   # Reuse the exact scheduler-specific selectors in ordinary mode.
@@ -33,6 +34,7 @@ tests:
     - test_cases/test_job_flamegraph_flow.py::test_job_cpu_flamegraphs[condor]
     - test_cases/test_profile_collectors.py::test_windowed_profiler_lifecycle_without_stream[condor-spanwall]
     - test_cases/test_profile_collectors.py::test_windowed_profiler_lifecycle_without_stream[condor-fileio]
+    - test_cases/test_point_capture_flow.py::test_dynamic_function_and_usdt_observations[condor]
     - test_cases/test_job_flamegraph_flow.py::test_flamegraph_lifecycle_without_stream[condor-oncpu]
     - test_cases/test_job_flamegraph_flow.py::test_flamegraph_lifecycle_without_stream[condor-offcpu]
     - test_cases/test_agent_profiler_captures.py

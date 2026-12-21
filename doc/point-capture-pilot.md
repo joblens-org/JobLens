@@ -48,6 +48,53 @@ This endpoint is read-only and takes no query parameters. The limits describe
 Core's retained in-memory session and Trigger's current follow reader budget;
 they do not promise that a particular job can attach or that a slot is free.
 
+When `point_capture.dynamic.enabled` is true, the existing `POST /captures`
+request accepts an optional `params` object for the `point-getrusage` and
+`span-wall` presets. The original five-field request remains valid and
+unchanged. Dynamic params use the same PointCount/SpanWall option grammar as
+node configuration and are checked against the configured duration and
+function/module blacklist. The request cannot provide BPF code, raw addresses,
+arguments, stacks, or a new collector type.
+
+Example dynamic function count:
+
+```json
+{
+  "JobID": "42",
+  "execution_id": "<verified-execution-id>",
+  "preset": "point-getrusage",
+  "duration_ms": 5000,
+  "request_id": "unique-request-id",
+  "params": {
+    "target": {"kind": "function", "module": {"basename": "app"}, "name": "process_event"},
+    "group_by": "member"
+  }
+}
+```
+
+Example dynamic strict wall span:
+
+```json
+{
+  "JobID": "42",
+  "execution_id": "<verified-execution-id>",
+  "preset": "span-wall",
+  "duration_ms": 5000,
+  "request_id": "unique-span-request-id",
+  "params": {
+    "mode": "function",
+    "target": {"kind": "function", "module": {"basename": "app", "build_id": "<lowercase-build-id>"}, "name": "process_event"},
+    "pairing": "strict",
+    "tail_us": 1000
+  }
+}
+```
+
+Dynamic requests still require a verified `execution_id`; target resolution,
+coverage, open intervals, target mapping failures, ring loss, release, and
+partial results retain normal capture semantics. A blacklist rejection returns
+`capture_target_denied` and does not arm a probe.
+
 | Preset | Record payload and node configuration |
 | --- | --- |
 | `point-getrusage` | Unchanged `point_count/v1` syscall counts per verified member. |
