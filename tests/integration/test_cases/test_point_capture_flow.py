@@ -65,8 +65,11 @@ def _live_job(scheduler, controller, worker, joblens_api, integration_root, tmp_
               slurm_oversubscribe=False, usdt=False):
     api = joblens_api
     fixture = tmp_path / WORKLOAD
-    _build_fixture(integration_root / 'test_jobs' / (WORKLOAD + '.c'), fixture,
-                   extra_flags=(['-DPROFILE_WORKLOAD_USDT'] if usdt else []))
+    source = integration_root / 'test_jobs' / (WORKLOAD + '.c')
+    if usdt:
+        _build_fixture(source, fixture, extra_flags=['-DPROFILE_WORKLOAD_USDT'])
+    else:
+        _build_fixture(source, fixture)
     token = uuid.uuid4().hex
     root = f'/var/lib/joblens-gate/capture-{token}'
     uploaded = f'/tmp/joblens-capture-{token}.elf'
