@@ -1,5 +1,13 @@
 # JobLens Changelog
 
+## v0.5.1 (2026-12-21)
+
+### Added
+
+- Add backward-compatible dynamic function and USDT count/span observations through the existing capture endpoint.
+- Add bounded dynamic target policy controls with configurable duration and function/module blacklists.
+- Add Condor and Slurm integration coverage for function count, USDT count, function wall spans, and USDT wall spans.
+
 ## v0.5.0 (2026-12-15)
 
 ### Added
