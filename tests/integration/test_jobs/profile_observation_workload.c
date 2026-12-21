@@ -215,11 +215,17 @@ static void *span_release(void *ptr)
 
 __attribute__((noinline, noclone, used)) void profile_span_point(const struct span_run *run)
 {
+#ifdef PROFILE_WORKLOAD_USDT
+    STAP_PROBE(joblens_profile, span_begin);
+#endif
     char report[128], byte;
     check(snprintf(report, sizeof(report), "{\"pid\":%ld,\"inside_ns\":\"%" PRIu64 "\"}", pid, now_ns())
           < (int)sizeof(report), "format span marker");
     publish(run->active, report);
     check(read_bytes(run->pipe[0], &byte, 1) == 1 && byte == '1', "span pipe release");
+#ifdef PROFILE_WORKLOAD_USDT
+    STAP_PROBE(joblens_profile, span_end);
+#endif
 }
 
 static void run_span(unsigned sequence, char *result, size_t capacity)
