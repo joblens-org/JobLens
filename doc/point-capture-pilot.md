@@ -53,6 +53,7 @@ they do not promise that a particular job can attach or that a slot is free.
 | `point-getrusage` | Unchanged `point_count/v1` syscall counts per verified member. |
 | `span-wall` | `span_wall/v1` sample per retained strict, same-thread completed span, with both kernel monotonic endpoints. Configure the function (or paired USDT markers) and ELF selector. A span may begin in one report bank and complete in another. The session uses the bounded tail bank (32 per bank) for actual completed observations, not the normal collector's `tail_us` output filter. |
 | `file-io` | `file_io_sample/v1` sample for each retained syscall entry/exit pair. Configure operations, `sample_every`, identity and optional tail/stack sampling. Underlying bank totals and ring watermarks establish loss/coverage; a sampled-out call is not a sample. |
+| `file-io-summary` | `file_io_sample/v1` per-window summary with operation counts, request-size histograms, sampling and counter-conservation quality. It drains the same bounded ring but does not return per-call records. |
 | `on-cpu` | `job_cpu_flamegraph/v1` folded stack samples in periodic nonempty snapshots; `unit: samples`. Each contribution is an actual CPU-clock sample instant. Configure `mode: oncpu` and sample frequency. |
 | `off-cpu` | `job_cpu_flamegraph/v1` folded stacks weighted by completed blocking time; `unit: nanoseconds`. Configure `mode: offcpu` and wait/rate limits. Unfinished waits are not completed or replayed into a later session. |
 

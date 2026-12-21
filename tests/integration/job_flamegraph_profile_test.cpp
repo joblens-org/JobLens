@@ -79,6 +79,10 @@ void format_stack()
     check(snapshot.folded() == "own;u:1200000000000000000000000000000000000000+0x10;"
                                "u:2100000000000000000000000000000000000000+0x55;k:wait 7\n",
           "folded stack did not reverse leaf-to-root frames within spaces or preserve the wait symbol");
+    const auto refs = snapshot.frameRefs();
+    check(refs.is_array() && refs.size() == 2 && refs[0]["offset_kind"] == "elf_file_offset" &&
+          refs[0]["build_id"].get<std::string>().size() == 40 && refs[0]["offset"] == "0x10",
+          "structured user frame references did not preserve build-id and offset semantics");
     check(snapshot.total_weight == 7 && windows.take(10).folded().empty(), "window replayed a sample");
 }
 

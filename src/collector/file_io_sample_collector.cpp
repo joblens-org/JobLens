@@ -243,6 +243,7 @@ json sampleRecord(const IoCapture& probe, const BindingView& view, std::string_v
         if ((wire.stack_state == PROFILE_IO_STACK_COMPLETE || wire.stack_state == PROFILE_IO_STACK_PARTIAL) && !frames.empty()) {
             const bool partial = wire.stack_state == PROFILE_IO_STACK_PARTIAL || frames.size() != wire.stack_slots;
             data["stack"] = {{"state", partial ? "partial" : "available"}, {"frames", std::move(frames)},
+                             {"arch", "x86_64"}, {"offset_kind", "elf_file_offset"},
                              {"depth_limit_reached", wire.stack_slots == PROFILE_IO_STACK_MAX}};
             if (partial) data["stack"]["reason"] = "missing_build_ids";
         } else {
@@ -388,8 +389,9 @@ namespace joblens::capture {
 namespace {
 class IoProducer final : public BankProducer {
 public:
-    IoProducer(std::shared_ptr<IoCapture> probe, const Job& job, const FileIOOptions& options)
-        : BankProducer(probe), io_(*probe), view_{job, io_.generation(), {}, "observed", {}}, options_(options) {}
+    IoProducer(std::shared_ptr<IoCapture> probe, const Job& job, const FileIOOptions& options, bool summary_only)
+        : BankProducer(probe), io_(*probe), view_{job, io_.generation(), {}, "observed", {}},
+          options_(options), summary_only_(summary_only) {}
 
     Batch readWindow(const std::optional<Window>& window, bool final) override {
         Batch out;
@@ -410,6 +412,7 @@ public:
                 out.faults |= producer_loss;
             if (sample.at("unique_ring_dropped") != "0" || !summary.at("quality").at("counter_conservation").get<bool>())
                 lost_ = true;
+            if (summary_only_) out.records.push_back(summary);
         }
 
         const auto backend = io_.object_mode ? "syscall_vfs_fentry" : "syscall_fd_only";
@@ -448,21 +451,24 @@ private:
     IoCapture& io_;
     const BindingView view_;
     const FileIOOptions options_;
+    const bool summary_only_;
     uint64_t submitted_ = 0, consumed_ = 0;
     bool lost_ = false;
     std::optional<unsigned long> final_pos_;
 };
 
-ProducerFactory configureIo(const json& params, const RecordShape&) {
+ProducerFactory configureIo(const json& params, const RecordShape& shape) {
     const auto options = std::get<FileIOOptions>(parseOptions("FileIOSampleCollector", params));
-    return [options](const Job& job, uint64_t generation) {
+    const bool summary_only = shape.kind == "summary";
+    return [options, summary_only](const Job& job, uint64_t generation) {
         auto probe = IoCapture::open(job, generation, options, nullptr);
         probe->prepare(job);
-        return std::make_unique<IoProducer>(std::move(probe), job, options);
+        return std::make_unique<IoProducer>(std::move(probe), job, options, summary_only);
     };
 }
 
 const PresetRegistration preset{"file-io", {{std::string(schema), "sample"}}, configureIo, LegacyOptions::Flat};
+const PresetRegistration summaryPreset{"file-io-summary", {{std::string(schema), "summary"}}, configureIo, LegacyOptions::Flat};
 } // namespace
 } // namespace joblens::capture
 

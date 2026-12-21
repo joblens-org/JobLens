@@ -220,6 +220,38 @@ std::string Snapshot::folded() const
     return out;
 }
 
+nlohmann::json Snapshot::frameRefs() const
+{
+    auto refs = nlohmann::json::array();
+    for (const auto& [stack, weight] : stacks) {
+        const auto separator = stack.find(';');
+        const auto comm = separator == std::string::npos ? stack : stack.substr(0, separator);
+        size_t begin = separator == std::string::npos ? stack.size() : separator + 1;
+        while (begin < stack.size()) {
+            const auto end = stack.find(';', begin);
+            const auto frame = stack.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+            if (frame.rfind("u:", 0) == 0) {
+                const auto plus = frame.find("+0x", 2);
+                const auto build = frame.substr(2, plus == std::string::npos ? std::string::npos : plus - 2);
+                const auto offset = plus == std::string::npos ? std::string{} : frame.substr(plus + 3);
+                const auto validHex = [](std::string_view value) {
+                    return !value.empty() && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+                        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                    });
+                };
+                if (build.size() == 40 && validHex(build) && validHex(offset)) {
+                    refs.push_back({{"comm", comm}, {"frame", frame}, {"build_id", build},
+                                    {"offset", "0x" + offset}, {"offset_kind", "elf_file_offset"},
+                                    {"weight", weight}});
+                }
+            }
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+    }
+    return refs;
+}
+
 void Windows::bind(uint64_t job, uint64_t cookie, uint64_t member_epoch)
 {
     if (!job || !cookie || !member_epoch) { erase(job); return; }
