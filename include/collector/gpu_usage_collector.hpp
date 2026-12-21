@@ -123,6 +123,10 @@ private:
         std::string name;
     };
     std::vector<GPUHandleInfo> gpu_handles_;
+    std::string last_data_quality_{"unsupported"};
+    std::string last_gpu_state_{"unavailable"};
+    uint64_t last_observed_begin_ns_{};
+    uint64_t last_observed_end_ns_{};
 
     /* ---- NVML dynamic loader ---- */
     struct NvmlLoader {

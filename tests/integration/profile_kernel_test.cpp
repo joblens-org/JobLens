@@ -213,8 +213,14 @@ void runPoint(const Job& job, const Worker& target, const Worker& other, const j
                 throw std::runtime_error("point attach failed: " + row->dump());
             }
             if (row->value("coverage_state", "") == "observed" && row->value("kind", "") == "summary") {
-                if (span) check(row->at("completed") == "0" && row->at("min_ns").is_null(), "not an empty span window");
+                if (span) {
+                    check(row->at("completed") == "0" && row->at("min_ns").is_null(), "not an empty span window");
+                    check(row->value("target_state", "") == "valid_zero",
+                          "empty span window must expose valid_zero target_state");
+                }
                 else {
+                    check(row->value("target_state", "") == "observed",
+                          "observed point window must expose observed target_state");
                     check(row->at("groups").size() == (second_member_hits ? 2 : 1), "empty window lost members");
                     for (const auto& group : row->at("groups")) check(group.at("hits") == "0", "not a valid empty window");
                 }
@@ -234,6 +240,8 @@ void runPoint(const Job& job, const Worker& target, const Worker& other, const j
     check(window && window->at("kind") == "summary" && window->at("coverage_state") == "observed" &&
           window->at("capture_id") == capture, "expected a summary of the same attached generation");
     if (span) {
+        check(window->value("target_state", "") == "observed",
+              "completed span window must expose observed target_state");
         check(window->at("begins") == std::to_string(expected) && window->at("ends") == std::to_string(expected) &&
               window->at("completed") == std::to_string(expected), "span pairs or attribution disagree: " + window->dump());
         unsigned counts = 0;
@@ -330,6 +338,10 @@ void runIo(const Job& job, const Worker& target, const Worker& other, bool objec
             if (row.at("kind") == "summary") {
                 check(row.at("coverage_state") == "observed" && row.at("ops").at(0).at("matched") == "0",
                       "I/O timer did not emit an empty qualified denominator");
+                check(row.at("population").at("matched_events") == "0" &&
+                      row.at("selection").at("unique_enqueued") == "0" &&
+                      row.at("retention").at("unique_ring_dropped") == "0",
+                      "empty I/O summary accounting is inconsistent");
                 empty = true;
             }
         }
@@ -352,6 +364,10 @@ void runIo(const Job& job, const Worker& target, const Worker& other, bool objec
             } else if (row.at("kind") == "summary") {
                 check(row.at("coverage_state") == "observed", "I/O summary not fully observed: " + row.dump());
                 matched += std::stoul(row.at("ops").at(0).at("matched").get<std::string>());
+                check(std::stoul(row.at("population").at("matched_events").get<std::string>()) ==
+                          std::stoul(row.at("ops").at(0).at("matched").get<std::string>()) &&
+                      row.at("retention").contains("unique_ring_dropped"),
+                      "I/O summary population/retention accounting missing");
             }
         }
     }

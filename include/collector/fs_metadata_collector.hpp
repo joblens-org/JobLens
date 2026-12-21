@@ -71,6 +71,8 @@ struct FSMetaProcStat {
 struct JobFSMetaStat {
     uint64_t job_id{0};
     double collect_period{0};                            ///< 距上次采集的墙钟间隔（秒）
+    std::string coverage_state{"observed"};             ///< observed / valid_zero / partial
+    std::string data_quality{"observed"};               ///< observed / partial / unavailable
     std::unordered_map<uint32_t, FSMetaOpCounters> job_ops;  ///< Job 级按 op 聚合（含短命进程）
     std::unordered_map<uint32_t, FSMetaLatencyHist> job_latency;  ///< Job 级各 op 的时延直方图
     u64 job_metadata_ops_total{0};                       ///< Job 级总调用次数
@@ -123,6 +125,7 @@ private:
     std::chrono::steady_clock::time_point last_dump_time_{};
     std::vector<fs_meta_key> dump_keys_;
     std::vector<fs_meta_stat> dump_vals_;
+    bool dump_complete_{true};
 
     // 速率差分基线按 JobID 隔离，避免不同 Job 或复用 PID 串用上次快照。
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, u64>> last_job_op_calls_;

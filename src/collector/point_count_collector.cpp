@@ -200,7 +200,16 @@ json readCount(BpfCapture& probe, const PointOptions& options, const Window& w) 
         groups.push_back({{"member", {{"tgid",p.pid}, {"start_ticks",std::to_string(p.start_ticks)}}},
                           {"hits",std::to_string(totals[i])}});
     }
+    const bool partial_members = [&probe] {
+        if (const auto* point = dynamic_cast<const PointProbe*>(&probe)) {
+            return std::find(point->covered.begin(), point->covered.end(), false) != point->covered.end();
+        }
+        return false;
+    }();
+    const auto target_state = partial_members ? "partial" :
+                              (probe.valid() ? "observed" : "failed");
     return {{"target", targetFields(options)},
+            {"target_state", target_state},
             {"groups", std::move(groups)}, {"window_seq",std::to_string(w.seq)},
             {"coverage_scope","verified_members_only"},
             {"kernel_quality_flags",std::to_string(probe.issues())},
@@ -280,6 +289,16 @@ CollectOutcome PointCountCollector::collect(const Job& job, OutputContext& outpu
         auto data = profile::record(schema, window.seq ? "summary" : "status", *view,
                                     get_name(), backend(*options_), window);
         data["target"] = target(*options_);
+        const auto targetState = [&] {
+            if (data.value("coverage_state", "") == "observed") return std::string("observed");
+            if (data.value("coverage_state", "") == "partial") return std::string("partial");
+            if (view->state == "observed") return std::string("observed");
+            if (view->state == "not_bound") return std::string("not_bound");
+            if (view->state == "unsupported") return std::string("unsupported");
+            if (view->state == "partial") return std::string("partial");
+            return std::string("failed");
+        }();
+        data["target_state"] = targetState;
         data["group_by"] = options_->group_by == GroupBy::Target ? "target" : "member";
         data["delivery"] = "unsampled";
         if (resolved) {
@@ -298,6 +317,7 @@ CollectOutcome PointCountCollector::collect(const Job& job, OutputContext& outpu
             data["groups"] = std::move(groups);
             if (resolved && std::find(resolved->covered.begin(), resolved->covered.end(), false) != resolved->covered.end()) {
                 data["coverage_state"] = "partial";
+                data["target_state"] = "partial";
                 data["coverage_scope"] = "attached_members_only";
                 data["reason"] = "target absent from one or more verified members";
                 // Do not emit an apparently whole-job aggregate for a subset.

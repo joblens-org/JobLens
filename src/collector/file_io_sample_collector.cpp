@@ -221,6 +221,7 @@ json sampleRecord(const IoCapture& probe, const BindingView& view, std::string_v
         {"append_flag_observed", item.append == PROFILE_IO_APPEND_UNKNOWN ? json(nullptr) : json(item.append == 1)},
         {"begin_ns", std::to_string(item.begin_ns)}, {"end_ns", std::to_string(item.end_ns)},
         {"reasons", json::array()}, {"stack", {{"state", "disabled"}}},
+        {"population_state", "retained"},
     });
     if (item.reasons & PROFILE_IO_RANDOM) data["reasons"].push_back("random");
     if (item.reasons & PROFILE_IO_TAIL) data["reasons"].push_back("tail");
@@ -277,6 +278,7 @@ json summaryRecord(IoCapture& probe, const FileIOOptions& options, const Binding
     };
     data["ops"] = json::array();
     bool counts_ok = true;
+    uint64_t matched_total = 0;
     uint64_t op_random_candidates = 0, op_tail_candidates = 0, op_random_kept = 0, op_tail_kept = 0, op_unique_kept = 0;
     for (const auto typed : options.ops) {
         const auto op = opIndex(typed);
@@ -312,6 +314,7 @@ json summaryRecord(IoCapture& probe, const FileIOOptions& options, const Binding
         op_random_kept = add(op_random_kept, count.random_kept);
         op_tail_kept = add(op_tail_kept, count.tail_kept);
         op_unique_kept = add(op_unique_kept, count.unique_kept);
+        matched_total = add(matched_total, count.matched);
         data["ops"].push_back({{"op", op_names[op]}, {"matched", std::to_string(count.matched)},
                               {"slow_total", std::to_string(count.slow)}, {"request_hist", {{"unit", "byte"}, {"bins", bins}}},
                               {"results", results}, {"random_candidates", std::to_string(count.random_candidates)},
@@ -328,6 +331,16 @@ json summaryRecord(IoCapture& probe, const FileIOOptions& options, const Binding
     data["sampling"] = {{"sample_every", options.sample_every}, {"tail_us", options.tail_us ? json(*options.tail_us) : json(nullptr)},
                         {"unique_enqueued", std::to_string(samples)}, {"unique_ring_dropped", std::to_string(dropped)},
                         {"dual_enqueued", std::to_string(dual)}, {"dual_ring_dropped", std::to_string(dual_dropped)}};
+    data["population"] = {
+        {"matched_events", std::to_string(matched_total)},
+        {"random_candidates", std::to_string(op_random_candidates)},
+        {"tail_candidates", std::to_string(op_tail_candidates)}
+    };
+    data["selection"] = {
+        {"unique_enqueued", std::to_string(samples)},
+        {"random_retained", std::to_string(op_random_kept)},
+        {"tail_retained", std::to_string(op_tail_kept)}
+    };
     uint64_t retained_sum = 0, dropped_sum = 0, contended = 0;
     for (unsigned i = 0; i < 2; ++i) {
         const auto reason = i == 0 ? "random" : "tail";
@@ -380,6 +393,12 @@ json summaryRecord(IoCapture& probe, const FileIOOptions& options, const Binding
     data["ring_capture_totals"] = {{"consumed", std::to_string(probe.consumed)},
                                    {"routed", std::to_string(probe.routed)},
                                    {"rejected", std::to_string(probe.rejected)}};
+    data["retention"] = {
+        {"unique_enqueued", std::to_string(samples)},
+        {"unique_ring_dropped", std::to_string(dropped)},
+        {"dual_enqueued", std::to_string(dual)},
+        {"dual_ring_dropped", std::to_string(dual_dropped)}
+    };
     if (loss || overflow || !counts_ok || probe.failed) data["coverage_state"] = "partial";
     return data;
 }
