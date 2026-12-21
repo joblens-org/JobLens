@@ -381,6 +381,19 @@ def test_capabilities_exposes_version_and_arm_limits(follower):
     core.assert_called_once_with("captures/capabilities", {}, None)
 
 
+def test_capabilities_exposes_dynamic_presets(follower):
+    _, core, get = follower
+    core.return_value = {
+        "status": "ok", "protocol_version": 1, "capture_protocol_version": 1,
+        "limits": {"max_active": 4, "max_slots": 16, "max_records": 64,
+                    "max_record_bytes": 65536, "retention_seconds": 300},
+        "dynamic_presets": ["point-getrusage", "span-wall"],
+    }
+    reply, _ = get(path=f"{BASE}/capabilities")
+    assert reply.status_code == 200
+    assert reply.json["dynamic_presets"] == ["point-getrusage", "span-wall"]
+
+
 def test_capabilities_rejects_unversioned_core_reply(follower):
     _, core, get = follower
     core.return_value = {"status": "ok", "limits": {"max_active": 4}}
