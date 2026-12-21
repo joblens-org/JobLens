@@ -82,6 +82,8 @@ const char* stateName(Phase phase) {
 struct Row {
     explicit Row(const ConfiguredPreset& recipe) : recipe(recipe) {}
     const ConfiguredPreset& recipe;  // owned by the immutable session config
+    json request_params = json::object();
+    bool dynamic = false;
     std::string id;
     std::string request;
     std::string execution;
@@ -106,7 +108,7 @@ json receipt(const Row& r) {
     const char* quality = r.phase != Phase::Done ? "pending" : !r.started ? "unobserved" :
         r.tail && r.released && !r.faults && (reason == "deadline" || reason == "stopped") ? "observed" : "partial";
     return {{"id",r.id}, {"JobID",std::to_string(r.job)}, {"execution_id",r.execution},
-            {"preset",r.preset}, {"phase",stateName(r.phase)}, {"clock","CLOCK_MONOTONIC"},
+            {"preset",r.preset}, {"dynamic",r.dynamic}, {"phase",stateName(r.phase)}, {"clock","CLOCK_MONOTONIC"},
             {"begin_earliest_ns",ns(r.first)}, {"begin_latest_ns",ns(r.started)},
             {"deadline_ns",ns(r.deadline)}, {"stop_bound_ns",ns(r.cutoff)},
             {"reason",r.reason}, {"coverage_state",quality}, {"tail_complete",r.tail},
@@ -161,20 +163,29 @@ public:
         // This is an additive, arm-local contract.  Keep the legacy preset
         // response unchanged; callers that need capacity/version facts use
         // this method instead of inferring them from a name list.
+        json dynamic_presets = json::array();
+        for (const auto& item : recipes_) if (item.second.request_configurable) dynamic_presets.push_back(item.first);
         return {{"status", "ok"}, {"protocol_version", 1},
                 {"capture_protocol_version", 1},
                 {"limits", {{"max_active", max_active}, {"max_slots", max_slots},
                              {"max_records", max_records}, {"max_record_bytes", max_record_bytes},
-                             {"retention_seconds", ttl_ns / second}}}};
+                             {"retention_seconds", ttl_ns / second}}},
+                {"dynamic_presets", std::move(dynamic_presets)}};
     }
 
     json start(const json& args) {
-        if (!args.is_object() || args.size() != 5) return bad();
+        if (!args.is_object() || (args.size() != 5 && args.size() != 6)) return bad();
+        for (const auto& item : args.items())
+            if (item.key() != "JobID" && item.key() != "execution_id" && item.key() != "preset" &&
+                item.key() != "duration_ms" && item.key() != "request_id" && item.key() != "params") return bad();
         const auto job = parse_job_id_text(getText(args,"JobID"));
         const auto exec = getText(args,"execution_id");
         const auto key = getText(args,"request_id");
         const auto preset = getText(args,"preset");
         const auto duration = args.find("duration_ms");
+        const auto params = args.find("params");
+        const bool dynamic = params != args.end();
+        if (dynamic && !params->is_object()) return bad();
         if (!job || !*job || is_reserved_job_id(*job) || !hex(exec,64) || !idempotencyKey(key) ||
             !registeredPreset(preset) || duration == args.end() || !duration->is_number_integer() ||
             *duration < 100 || *duration > 60000) return bad();
@@ -186,19 +197,32 @@ public:
         if (recipe == recipes_.end())
             return error_payload("capture_preset_unconfigured", "preset is not configured on this node");
         const auto nanos = ms * 1000000ULL;
+        const json request_params = dynamic ? *params : json::object();
+        if (dynamic) {
+            if (!recipe->second.request_configurable || !recipe->second.validate_request)
+                return error_payload("capture_target_denied", "dynamic target requests are not enabled for this preset");
+            if (const auto reason = recipe->second.validate_request(request_params, ms))
+                return error_payload("capture_target_denied", *reason);
+            try {
+                (void)recipe->second.configure_request(request_params);
+            } catch (const std::exception& error) {
+                return error_payload("invalid_request", error.what());
+            }
+        }
         {
             std::lock_guard lock(mu_);
             purgeExpired(monotonicNs());
-            if (auto match = replay(key,*job,exec,preset,nanos); !match.is_null()) return match;
+            if (auto match = replay(key,*job,exec,preset,nanos,request_params); !match.is_null()) return match;
         }
         auto r = std::make_shared<Row>(recipe->second);
         r->id = newId(); r->request = key; r->job = *job; r->execution = exec; r->preset = preset; r->duration = nanos;
+        r->request_params = request_params; r->dynamic = dynamic;
         r->queued = monotonicNs();
         json response;
         const auto bound = registry_.withProfileExecution({*job,exec,std::string(preset)}, [&] {
             std::lock_guard lock(mu_);
             purgeExpired(monotonicNs());
-            if (auto match = replay(key,*job,exec,preset,nanos); !match.is_null()) { response = std::move(match); return Error::None; }
+            if (auto match = replay(key,*job,exec,preset,nanos,request_params); !match.is_null()) { response = std::move(match); return Error::None; }
             size_t active = 0;
             for (const auto& [id,row] : rows_) {
                 if (row->phase == Phase::Done) continue;
@@ -257,9 +281,11 @@ private:
         }
     }
 
-    json replay(const std::string& key, uint64_t job, const std::string& exec, const std::string& preset, uint64_t duration) const {
+    json replay(const std::string& key, uint64_t job, const std::string& exec, const std::string& preset,
+                uint64_t duration, const json& params) const {
         for (const auto& [id,r] : rows_) if (r->request == key) {
-            if (r->job != job || r->execution != exec || r->preset != preset || r->duration != duration)
+            if (r->job != job || r->execution != exec || r->preset != preset || r->duration != duration ||
+                r->request_params != params)
                 return error_payload("capture_conflict","request_id was already used for different parameters");
             return {{"status","ok"},{"capture",receipt(*r)}};
         }
@@ -298,7 +324,9 @@ private:
         if (std::any_of(pid_identities_of(job).begin(), pid_identities_of(job).end(),
                         [](const auto& p) { return !p.complete(); }))
             throw ::profile::CaptureError("not_bound", "profile member identity is incomplete");
-        return r.recipe.create(job, ++generation_);
+        if (!r.dynamic) return r.recipe.create(job, ++generation_);
+        auto factory = r.recipe.configure_request(r.request_params);
+        return factory(job, ++generation_);
     }
 
     void prepare(Row& r) {

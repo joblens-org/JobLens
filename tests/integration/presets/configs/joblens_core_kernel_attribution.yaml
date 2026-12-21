@@ -86,6 +86,11 @@ rule_manager:
 # Authenticated Agent capture integration; isolated test workloads only.
 point_capture:
   enabled: true
+  dynamic:
+    enabled: true
+    max_duration_ms: 10000
+    function_blacklist: [malloc, free, calloc, realloc, memcpy, memmove]
+    module_blacklist: []
   presets:
     point-getrusage:
       params: {}

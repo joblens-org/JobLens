@@ -521,11 +521,13 @@ def _worker_now_ns(worker):
     return int(_root(worker, "python3 -c 'import time; print(time.monotonic_ns())'").stdout)
 
 
-def _build_fixture(source, binary):
+def _build_fixture(source, binary, extra_flags=()):
     # No compiler install on the guest. Prefer a static workload; on an EL9
     # host without glibc-static, allow only an EL9-compatible dynamic ELF.
+    usdt_include = os.environ.get("JOBLENS_USDT_INCLUDE")
+    include_flags = ["-I", usdt_include] if usdt_include and "-DPROFILE_WORKLOAD_USDT" in extra_flags else []
     command = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-Wl,--build-id",
-               str(source), "-o", str(binary)]
+               *include_flags, *extra_flags, str(source), "-o", str(binary)]
     static = subprocess.run([*command, "-static"], capture_output=True, text=True, timeout=30)
     if static.returncode:
         subprocess.run(command, check=True, timeout=30)
