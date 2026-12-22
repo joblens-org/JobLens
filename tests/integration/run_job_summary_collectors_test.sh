@@ -8,9 +8,15 @@ if [[ ${SKIP_BUILD:-0} != 1 ]]; then
     CMAKE_BUILD_PARALLEL_LEVEL=1 cmake --build "$build"
 fi
 work=$(mktemp -d)
-link=$(ninja -C "$build" -t commands JobLens | tail -1)
-c++ -std=c++17 -O0 -g -I"$build/include" -I"$root/include" -I/usr/include/libnl3 \
+joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
+    | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
+    | tr ' ' '\n' | grep -E '^-D[A-Za-z0-9_]+(=[A-Za-z0-9_.:+-]+)?$' \
+    | tr '\n' ' ' || true)
+c++ -std=c++17 -O0 -g $joblens_test_defines \
+    -I"$build/include" -I"$root/include" -I/usr/include/libnl3 \
     -c "$root/tests/integration/job_summary_collectors_test.cpp" -o "$work/test.o"
+link=$(ninja -C "$build" -t commands JobLens | grep ' -o JobLens ' | head -n1)
+[[ -n "$link" ]] || { echo 'Ninja JobLens link command not found' >&2; exit 1; }
 link=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/"$work\/test.o"}
 link=${link/ -o JobLens / -o "$work\/test" }
 (cd "$build"; bash -c "$link")
