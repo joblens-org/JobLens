@@ -268,6 +268,16 @@ net_sys_collector_config:
   auto_start: true     # 系统级收集器在启动时自动开始运行
 ```
 
+内置 NodeScope 压力摘要均为周期性系统收集器，不输出进程、作业、cgroup
+或 socket 身份字段：`NodeCPUPressureCollector` 读取 `/proc/stat` 和 CPU
+PSI，`NodeMemoryPressureCollector` 读取 `/proc/meminfo` 和内存 PSI，
+`NodeBlockPressureCollector` 读取 `/proc/diskstats`、I/O PSI，
+`NodeNetworkPressureCollector` 读取 `/proc/net/dev`、TCP 重传节点计数。
+每条 document 都带 `scope: node`、hostname/boot identity、单调时钟
+`window`、`data_quality`/`quality`。内核接口不可用时记录
+`partial`/`unsupported`；累计计数器的首个样本将速率标为
+`rate_quality: unobserved`，不伪造零值。
+
 ### 各收集器 `init()` JSON 配置参数
 
 收集器的 `init(json_cfg)` 方法接收从 YAML 配置节点转换的 JSON 对象。以下是各收集器识别的键：
@@ -286,6 +296,9 @@ net_sys_collector_config:
 | **GPUUsageCollector** | `summary` | string | 为 `"true"` 时，聚合所有进程的 GPU 使用数据 |
 | | `freq` | double | 在 `init()` 中额外读取：用于计算 GPU 缓存刷新间隔（`1.0 / (freq * 1.5)`）。这是调度器层 `freq` 之外的额外使用。 |
 | **TaskstatsCollector** | *(无)* | — | 无 init 配置参数。使用 Linux taskstats netlink 接口。**注意**：部分实现——在 taskstats 采样实现前，该采集器返回 `Skipped` 且不产生输出。 |
+| **JobSchedStateCollector** | `proc_root` | string | 仅用于 fixture 测试的 procfs 根目录，生产默认 `/proc`；只读取目标 execution 成员并输出 JobScope 调度摘要。 |
+| **JobCgroupResourceCollector** | *(无)* | — | 只读取已验证 execution cgroup 的 `cpu.stat`、`memory.*` 和 `io.stat`；缺失或身份元数据不完整时返回 `unsupported`/`unobserved`，不回退到节点聚合。 |
+| **JobBlockIOCollector** | `event_source` | string | 读取目标 execution cgroup 的 I/O 摘要；当前 block issue/complete 事件、延迟、错误和 loss 明确标记 `unsupported`，不伪造零值。 |
 | **FSMetadataCollector** | `include_process_details` | string | 为 `"true"`（默认）时，输出 Job 聚合数据和按进程明细；为 `"false"` 时，只输出 Job 聚合数据 |
 | | `freq` | double | 调度器层采样频率（Hz），由 `CollectorScheduler` 解析，不在 FSMetadataCollector 的 `init()` 中解析。建议元数据负载场景使用 1 Hz |
 | **NewIOUsageCollector** | `include_process_details` | string | 为 `"true"`（默认）时，输出 Job 聚合数据和进程级/文件级明细；为 `"false"` 时，只输出 Job 聚合数据（`processes`/`files` 为空），可显著降低高文件句柄作业的输出量 |
