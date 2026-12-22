@@ -2,12 +2,13 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
+source "$root/tests/integration/gate_core_test.sh"
 build=${1:-"$root/build"}
 build=$(cd "$build" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-if [[ ${SKIP_BUILD:-0} != 1 ]]; then cmake --build "$build" -j 2; fi
+if [[ ${SKIP_BUILD:-0} != 1 ]]; then CMAKE_BUILD_PARALLEL_LEVEL=1 cmake --build "$build"; fi
 
 joblens_test_defines=$(ninja -C "$build" -t commands JobLens 2>/dev/null \
     | grep 'src/main.cpp.o' | sed -n '1{s/ -o .*//;p;}' \
@@ -23,4 +24,4 @@ link=$(ninja -C "$build" -t commands JobLens | grep ' -o JobLens ' | head -n1)
 command=${link/CMakeFiles\/JobLens.dir\/src\/main.cpp.o/"$work\/test.o"}
 command=${command/ -o JobLens / -o "$work\/test" }
 (cd "$build"; bash -c "$command")
-"$work/test"
+gate_run_test 30 "$work/test"
