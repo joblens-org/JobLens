@@ -7,6 +7,15 @@
 - Add backward-compatible dynamic function and USDT count/span observations through the existing capture endpoint.
 - Add bounded dynamic target policy controls with configurable duration and function/module blacklists.
 - Add Condor and Slurm integration coverage for function count, USDT count, function wall spans, and USDT wall spans.
+- Add low-overhead evidence quality, coverage, release, identity and accounting fields across the active CPU/memory, flamegraph, point, span, file-I/O, filesystem metadata, NewIO, network and GPU collectors.
+- Add opt-in JobScope summaries for scheduler state, execution cgroup resources and block-I/O counters, with execution fencing and explicit unsupported/partial states.
+- Add NodeScope CPU, memory, block-device and network pressure summaries that expose node-only aggregates without job or process identity fields.
+- Add regression runners and develop-gate wiring for the new JobScope and NodeScope collectors.
+
+### Fixed
+
+- Keep new collector output compatible with FileWriter deployments by providing a text representation alongside document output.
+- Fail closed on stale or incomplete execution cgroup identity, malformed cgroup counters, malformed pressure input and non-authoritative process membership instead of fabricating zero-valued evidence.
 
 ## v0.5.0 (2026-12-15)
 
