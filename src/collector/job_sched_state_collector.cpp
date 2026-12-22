@@ -107,8 +107,6 @@ CollectOutcome JobSchedStateCollector::collect(const Job& job, OutputContext& ou
     if (output.enabled("document"))
         (void)output.emit("document", Document{doc});
     if (output.enabled("text"))
-        (void)output.emit("text", Text{"JobSchedStateCollector job_id=" +
-                                        std::to_string(job.JobID) + " status=" +
-                                        doc.value("status", "unobserved") + "\n"});
+        (void)output.emit("text", Text{doc.dump() + "\n"});
     return {};
 }

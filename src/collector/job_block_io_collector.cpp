@@ -233,14 +233,6 @@ CollectOutcome JobBlockIOCollector::collect(const Job& job, OutputContext& outpu
     if (!initialized_) return {CollectState::Failed, "JobBlockIOCollector not initialized"};
     const auto data = snapshot(job);
     if (output.enabled("document")) (void)output.emit("document", Document{data});
-    if (output.enabled("text")) {
-        std::ostringstream text;
-        text << "JobBlockIOCollector job_id=" << job.JobID
-             << " execution_id=" << job.profile_execution_id
-             << " status=" << data.at("status").get<std::string>()
-             << " devices=" << data.at("devices").size()
-             << " event_source=block_rq_issue_complete\n";
-        (void)output.emit("text", Text{text.str()});
-    }
+    if (output.enabled("text")) (void)output.emit("text", Text{data.dump() + "\n"});
     return {};
 }

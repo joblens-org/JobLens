@@ -31,9 +31,11 @@ static void check_contract(const char* name)
     CollectorInitContext context(CollectorScope::System, sources);
     require(collector.init({}, context), "node collector init failed");
     const auto channels = collector.output_channels();
-    require(channels.size() == 1 && channels[0].name == "document" &&
+    require(channels.size() == 2 && channels[0].name == "document" &&
                 channels[0].kind == OutputKind::Document &&
-                channels[0].carries_observation_window,
+                channels[0].carries_observation_window &&
+                channels[1].name == "text" && channels[1].kind == OutputKind::Text &&
+                channels[1].carries_observation_window,
             "node collector document contract changed");
     collector.deinit();
     require(CollectorRegistry::instance().getScope(name) == CollectorScope::System,

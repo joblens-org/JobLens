@@ -193,9 +193,15 @@ bool init_system(bool& initialized, CollectorInitContext& context)
 CollectOutcome emit_document(OutputContext& output, json document,
                              const Clock::time_point begin, const Clock::time_point end)
 {
-    if (!output.enabled("document")) return {};
-    (void)output.emit("document", Document{std::move(document)},
-                      ObservationWindow{begin, end});
+    const auto serialized = document.dump();
+    if (output.enabled("document")) {
+        (void)output.emit("document", Document{document},
+                          ObservationWindow{begin, end});
+    }
+    if (output.enabled("text")) {
+        (void)output.emit("text", Text{serialized + "\n"},
+                          ObservationWindow{begin, end});
+    }
     return {};
 }
 
@@ -257,7 +263,7 @@ void NodeCPUPressureCollector::deinit() noexcept
 
 std::vector<OutputChannel> NodeCPUPressureCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document, true}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text, true}};
 }
 
 CollectOutcome NodeCPUPressureCollector::collect(OutputContext& output)
@@ -312,7 +318,7 @@ void NodeMemoryPressureCollector::deinit() noexcept { initialized_ = false; }
 
 std::vector<OutputChannel> NodeMemoryPressureCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document, true}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text, true}};
 }
 
 CollectOutcome NodeMemoryPressureCollector::collect(OutputContext& output)
@@ -381,7 +387,7 @@ void NodeBlockPressureCollector::deinit() noexcept
 
 std::vector<OutputChannel> NodeBlockPressureCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document, true}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text, true}};
 }
 
 CollectOutcome NodeBlockPressureCollector::collect(OutputContext& output)
@@ -479,7 +485,7 @@ void NodeNetworkPressureCollector::deinit() noexcept
 
 std::vector<OutputChannel> NodeNetworkPressureCollector::output_channels() const
 {
-    return {{"document", OutputKind::Document, true}};
+    return {{"document", OutputKind::Document, true}, {"text", OutputKind::Text, true}};
 }
 
 CollectOutcome NodeNetworkPressureCollector::collect(OutputContext& output)
