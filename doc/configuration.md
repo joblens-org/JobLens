@@ -291,6 +291,36 @@ net_sys_collector_config:
   auto_start: true     # System‑level collector automatically starts running at startup
 ```
 
+The built-in NodeScope pressure summaries are periodic system collectors and
+never emit process, job, cgroup, or socket identity data:
+
+| Collector Type | Sources | Output |
+|----------------|---------|--------|
+| `NodeCPUPressureCollector` | `/proc/stat`, `/proc/pressure/cpu` | Node CPU counters, utilization delta, and PSI pressure |
+| `NodeMemoryPressureCollector` | `/proc/meminfo`, `/proc/pressure/memory` | Node memory totals/availability and PSI pressure |
+| `NodeBlockPressureCollector` | `/proc/diskstats`, `/proc/pressure/io` | Per-device and node block counters, queue depth, and PSI pressure |
+| `NodeNetworkPressureCollector` | `/proc/net/dev`, `/proc/net/snmp` | Per-interface and node byte/packet/error/drop counters |
+
+Each document contains `scope: node`, hostname/boot identity, a monotonic
+observation `window`, and `data_quality`/`quality`. Optional kernel PSI files
+are reported as `partial` or `unsupported` when unavailable; missing rates on
+the first cumulative-counter sample are marked `rate_quality: unobserved`
+instead of being emitted as zero. Add an instance to
+`collectors_config.collectors` with `auto_start: true` in its config section,
+for example:
+
+```yaml
+    - {name: node_cpu_pressure, type: NodeCPUPressureCollector, config: node_cpu_pressure_config}
+    - {name: node_memory_pressure, type: NodeMemoryPressureCollector, config: node_memory_pressure_config}
+    - {name: node_block_pressure, type: NodeBlockPressureCollector, config: node_block_pressure_config}
+    - {name: node_network_pressure, type: NodeNetworkPressureCollector, config: node_network_pressure_config}
+
+node_cpu_pressure_config: {freq: 1, auto_start: true}
+node_memory_pressure_config: {freq: 1, auto_start: true}
+node_block_pressure_config: {freq: 1, auto_start: true}
+node_network_pressure_config: {freq: 1, auto_start: true}
+```
+
 ### Collector‑Specific `init()` JSON Configuration Parameters
 
 The collector's `init(json_cfg)` method receives a JSON object converted from the YAML config node. Below are the keys recognized by each collector:
@@ -309,6 +339,9 @@ The collector's `init(json_cfg)` method receives a JSON object converted from th
 | **GPUUsageCollector** | `summary` | string | When `"true"`, aggregates GPU usage data across all processes | `gpu_usage_collector.cpp:162` |
 | | `freq` | double | Additionally read in `init()`: used to calculate GPU cache refresh interval (`1.0 / (freq * 1.5)`). This is in addition to the scheduler-level `freq`. | `gpu_usage_collector.cpp:156-197` |
 | **TaskstatsCollector** | *(none)* | — | No init config parameters. Uses Linux taskstats netlink interface. **Note**: partially implemented — the collector returns `Skipped` and produces no output until taskstats sampling is implemented. | `taskstats_collector.cpp:44-47` |
+| **JobSchedStateCollector** | `summary` | bool/string | Summary mode (the only supported mode; per-member detail is never emitted). | `job_sched_state_collector.cpp` |
+| | `proc_root` | string | Procfs root (default `/proc`; fixture-only override). Emits a JobScope scheduler summary from the bound member identities and reports `unsupported`/`unobserved` when no member can be bound. | `job_sched_state_collector.cpp` |
+| **JobCgroupResourceCollector** | *(none)* | — | Reads only the bound execution cgroup v2 `cpu.stat`, `memory.*` and `io.stat`; it never falls back to node-wide aggregation. Missing or stale scope evidence is reported as `unsupported`/`unobserved`. | `job_cgroup_resource_collector.cpp` |
 | **FSMetadataCollector** | `include_process_details` | string | When `"true"` (default), emits a Job aggregate plus per-process detail. When `"false"`, emits the Job aggregate only. | `fs_metadata_collector.cpp:64` |
 | | `freq` | double | Scheduler-level sampling frequency (Hz), parsed by `CollectorScheduler`, not by FSMetadataCollector `init()`. Recommended: 1 Hz for metadata workloads | `collector_scheduler.cpp` |
 | **NewIOUsageCollector** | `include_process_details` | string | When `"true"` (default), emits Job aggregate plus per-process and per-file detail. When `"false"`, emits the Job aggregate only (empty `processes`/`files`), significantly reducing output volume for jobs with many open file handles. | `new_io_usage_collector.cpp:116` |

@@ -18,6 +18,7 @@
 #include "core/output_record.h"
 #include "icollector.h"
 #include <spdlog/spdlog.h>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -61,11 +62,18 @@ struct Connection {
     uint32_t    rto        = 0;          // retrans timeout
     uint32_t    rtt        = 0;          // smoothed RTT (us)
     uint32_t    rtt_var    = 0;          // RTT variance
+    std::string identity_quality = "unknown";
+    std::string baseline_state = "unknown";
+    std::string state_transition = "unknown";
 };
 
 struct NetInfo{
     pid_t pid;
     std::vector<Connection>     connections;
+    std::string namespace_key;
+    uint64_t observed_begin_ns = 0;
+    uint64_t observed_end_ns = 0;
+    std::string data_quality = "unknown";
 };
 
 class NetUsageCollector : public IPeriodicJobCollector{
@@ -99,6 +107,8 @@ private:
         uint64_t  sent{};      // tcpi_bytes_sent
         uint64_t  recv{};      // tcpi_bytes_received
         uint64_t  delivery_rate{};  // tcpi_delivery_rate (byte/s)
+        TcpState state = TcpState::UNKNOWN;
+        bool observed = false;
     };
     std::unordered_map<size_t, connection_state> connection_state_dict;
     std::chrono::steady_clock::time_point last_prune_{};

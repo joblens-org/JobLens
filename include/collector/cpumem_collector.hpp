@@ -34,6 +34,9 @@ struct CPUMemInfo{
     unsigned long long cstime{};
     unsigned long long starttime{};
     long hz{};
+    unsigned long minflt{};
+    unsigned long majflt{};
+    char process_state{'?'};
 
     // 内存相关
     long mem_vm_kb{};     // 虚拟内存 (VmSize)
@@ -52,6 +55,11 @@ struct CPUMemInfo{
     unsigned long long sample_count{};
     double      memoryPercent{};
     int         numThreads{};
+    // Evidence state is explicit: an unavailable field is never rendered as
+    // a valid zero. These strings are intentionally small and stable for
+    // downstream Agent/tool consumers.
+    std::string pss_state{"unknown"};
+    std::string data_quality{"observed"};
 };
 
 class CPUMemCollector : public IPeriodicJobCollector {

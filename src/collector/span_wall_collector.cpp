@@ -357,6 +357,10 @@ CollectOutcome SpanWallCollector::collect(const Job& job, OutputContext& output)
         auto data = record(schema, kind, *view, get_name(), backend, w);
         data["target"] = targetFields(*options_, capture.get());
         data["pairing"] = options_->pairing == Pairing::Strict ? "strict" : "x86_lifo8";
+        // target_state is an observation state, not a root-cause judgment.
+        // Keep it explicit so an Agent can distinguish an unavailable target
+        // from a valid empty span window.
+        data["target_state"] = view->state;
         return data;
     };
     if (!capture) {
@@ -383,6 +387,10 @@ CollectOutcome SpanWallCollector::collect(const Job& job, OutputContext& output)
         if (!current()) return {CollectState::Skipped, {}};
         if (!capture->completeCoverage() || summary.partial() || capture->issues()) view->state = "partial";
         auto data = envelope("summary", *window);
+        if (view->state == "observed" && !summary.partial() && !capture->issues())
+            data["target_state"] = summary.stats.completed ? "observed" : "valid_zero";
+        else
+            data["target_state"] = "partial";
         data.update(spanSummaryFields(summary));
         data["quality"]["partial"] = data["coverage_state"] != "observed";
         data["members"] = json::array();

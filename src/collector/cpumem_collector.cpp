@@ -81,6 +81,9 @@ nlohmann::json ToJson(const CPUMemInfo& info) {
     j["cstime"] = info.cstime;
     j["starttime"] = info.starttime;
     j["hz"] = info.hz;
+    j["minflt"] = info.minflt;
+    j["majflt"] = info.majflt;
+    j["process_state"] = std::string(1, info.process_state);
     j["mem_vm_kb"] = info.mem_vm_kb;
     j["mem_rss_kb"] = info.mem_rss_kb;
     j["mem_swap_kb"] = info.mem_swap_kb;
@@ -93,6 +96,8 @@ nlohmann::json ToJson(const CPUMemInfo& info) {
     }
     j["memoryPercent"] = info.memoryPercent;
     j["numThreads"] = info.numThreads;
+    j["pss_state"] = info.pss_state;
+    j["data_quality"] = info.data_quality;
     return j;
 }
 
@@ -141,6 +146,9 @@ ProcessStatRead ReadProcessStat(int pid, CPUMemInfo& info, bool require_live = f
     info.cutime = cutime;
     info.cstime = cstime;
     info.starttime = starttime;
+    info.minflt = minflt;
+    info.majflt = majflt;
+    info.process_state = state;
     info.ppid = ppid;
     return ProcessStatRead::Ok;
 }
@@ -510,12 +518,23 @@ std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job, ProfileSnaps
         CPUMemInfo info;
         if (pid <= 0) continue;
         info.pid = pid;
+        info.pss_state = pss_mode == PssMode::Disabled
+                             ? (pss_enabled ? "unsupported" : "disabled")
+                             : "pending";
         const bool bound = profile && MatchesLiveProcess(member);
         const bool cpu_ok = CPUOf(pid, info, sample, now);
         if (!cpu_ok) info.name = get_process_name(pid);
         // 进程已消失/无法读取 status 时不再尝试 PSS，省掉一次必然失败的 open。
         const bool mem_ok = MemOf(pid, info);
-        if (mem_ok && !pss_over_cap) PssOf(pid, info);
+        if (!cpu_ok || !mem_ok) info.data_quality = "partial";
+        if (mem_ok && !pss_over_cap && pss_mode != PssMode::Disabled) {
+            if (PssOf(pid, info)) info.pss_state = "observed";
+            else info.pss_state = "read_failed";
+        } else if (pss_over_cap) {
+            info.pss_state = "skipped_process_cap";
+        } else if (!mem_ok && pss_mode != PssMode::Disabled) {
+            info.pss_state = "read_failed";
+        }
         if (bound && cpu_ok && mem_ok && info.starttime == member.start_ticks &&
             MatchesLiveProcess(member)) {
             profile->observed.end = std::chrono::steady_clock::now();
@@ -531,6 +550,8 @@ std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job, ProfileSnaps
         sum_info.name = "JOB-SUMMARY";
         long pss_sum = 0;
         bool pss_seen = false;
+        bool any_partial = false;
+        bool any_pss_observed = false;
         for(const auto& info: infos){
             sum_info.cpuPercent += info.cpuPercent;
             sum_info.memoryPercent += info.memoryPercent;
@@ -548,10 +569,16 @@ std::vector<CPUMemInfo> CPUMemCollector::sample_job(const Job& job, ProfileSnaps
                 pss_sum += info.mem_pss_kb;
                 pss_seen = true;
             }
+            any_partial = any_partial || info.data_quality != "observed";
+            any_pss_observed = any_pss_observed || info.pss_state == "observed";
             sum_info.numThreads += info.numThreads;
             sum_info.starttime = std::min(sum_info.starttime, info.starttime);
         }
         sum_info.mem_pss_kb = pss_seen ? pss_sum : -1;
+        sum_info.pss_state = any_pss_observed ? "observed" :
+            (pss_over_cap ? "skipped_process_cap" :
+             (pss_enabled ? "unsupported" : "disabled"));
+        sum_info.data_quality = any_partial ? "partial" : "observed";
         // 作业级峰值 = 对「采样聚合值」序列取 max；见 update_job_peak()
         update_job_peak(job, sum_info, now);
         infos.push_back(sum_info);

@@ -72,6 +72,12 @@ struct LatencyHist {
 struct JobIOStat {
     uint64_t job_id{0};
     double collect_period{0};
+    // Explicit telemetry state. These fields describe collection quality;
+    // they do not attempt to diagnose the I/O bottleneck.
+    std::string data_quality{"observed"};
+    std::string window_state{"unknown"};
+    std::string counter_state{"observed"};
+    std::string file_identity_state{"observed"};
     IoCounters job_total;
     LatencyHist job_latency;
     std::unordered_map<std::string, FileIOStat> files;
