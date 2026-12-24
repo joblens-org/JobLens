@@ -452,7 +452,9 @@ public:
             auto record = sampleRecord(io_, view_, "file-io", backend, item);
             if (record.is_null()) { out.faults |= invalid_observation; lost_ = true; continue; }
             if (record.at("coverage_state") != "observed") out.faults |= producer_loss;
-            out.records.push_back(std::move(record));
+            // Both presets must drain and validate the ring, but the summary
+            // receipt only accepts window aggregates, never individual samples.
+            if (!summary_only_) out.records.push_back(std::move(record));
         }
 
         if (final_pos_ && io_.ring.consumer() == *final_pos_) {

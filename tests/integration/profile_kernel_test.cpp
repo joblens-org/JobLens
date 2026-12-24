@@ -14,6 +14,8 @@
 #include "output_test_support.hpp"
 #include "core/collector_execution_context.hpp"
 #include "core/collector_registry.hpp"
+#include "collector/capture_preset.hpp"
+#include "collector/profile_runtime.hpp"
 #include "core/liveness.hpp"
 #include "core/writer_manager.hpp"
 #include "common/local_rpc.hpp"
@@ -262,6 +264,51 @@ void runPoint(const Job& job, const Worker& target, const Worker& other, const j
     check(probe_fds() == initial_fds, "removal alone leaked BPF/perf resources");
     handle.deinit();
 }
+void runIoPreset(const Job& job, const Worker& target, const Worker& other, bool summary)
+{
+    using namespace joblens::capture;
+    const std::string name = summary ? "file-io-summary" : "file-io";
+    const json options = {{"ops", {"pread64"}}, {"identity_mode", "object"},
+                          {"sample_every", 1}, {"tail_us", nullptr}};
+    const auto presets = configuredPresets({{"presets", {{name, {{"params", options}}}}}});
+    const auto& preset = presets.at(name);
+    auto probe = preset.create(job, 1);
+    check(probe->arm(5000000000ULL), "arm " + name);
+    target.run('I');
+    other.run('I');
+    auto live = probe->drain(false, false);
+    check(!live.faults, "unexpected live I/O faults");
+    check(live.records.size() == (summary ? 0u : 40u), name + ": unexpected live sample count");
+    for (auto& row : live.records)
+        check(preset.record.apply(row) && row.at("member").at("tgid") == target.pid, "unexpected I/O sample");
+    target.run('I');
+    probe->revoke();
+    const auto cutoff = profile::monotonicNs();
+    auto& banks = dynamic_cast<WindowRotation&>(*probe);
+    const auto until = Clock::now() + std::chrono::seconds(2);
+    size_t rows = 0;
+    bool complete = false;
+    do {
+        banks.rotate(true, cutoff);
+        auto batch = probe->drain(true, true);
+        check(!batch.faults, name + ": unexpected tail faults");
+        for (auto& row : batch.records) {
+            check(preset.record.apply(row), name + ": record would be rejected by capture RPC");
+            if (summary)
+                check(row.at("population").at("matched_events") == "80" &&
+                      row.at("selection").at("unique_enqueued") == "80", "wrong I/O denominator");
+            ++rows;
+        }
+        if (batch.finished) {
+            complete = batch.tail_complete;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (Clock::now() < until);
+    check(complete && rows == (summary ? 1u : 40u), name + ": incomplete or mixed final records");
+    check(probe->release(), "detach " + name);
+}
+
 void runIo(const Job& job, const Worker& target, const Worker& other, bool object)
 {
     const std::string type = "FileIOSampleCollector";
@@ -425,6 +472,9 @@ int main(int argc, char** argv)
         runIo(job, target, other, false);
         runIo(job, target, other, true);
         std::cout << "PASS profile kernel I/O: fd_only and object truth, ring budget continuation, timer denominator, detach\n";
+        runIoPreset(job, target, other, false);
+        runIoPreset(job, target, other, true);
+        std::cout << "PASS file-io / file-io-summary: 80 own, 0 neighbour, distinct shapes, complete tail\n";
         check(bpf_map_delete_elem(pidmap.value, &t) == 0, "remove member attribution");
         runPoint(job, target, other, syscall, 'P', 0, true);
         std::cout << "PASS profile kernel unattached is not zero\n";
