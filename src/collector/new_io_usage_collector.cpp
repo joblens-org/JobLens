@@ -143,10 +143,11 @@ bool NewIOUsageCollector::init_ebpf(){
     bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT);
     spdlog::info("NewIOUsageCollector: eBPF load completed loaded={} links={}",
                  bpf_obj_ != nullptr, bpf_links_.size());
-    return bpf_obj_ != nullptr;
+    return bpf_obj_ && selection_.bind(bpf_obj_);
 }
 
 void NewIOUsageCollector::deinit_ebpf(){
+    selection_ = {};
     EbpfCommon::unload_bpf_obj(bpf_obj_, bpf_links_);
 }
 

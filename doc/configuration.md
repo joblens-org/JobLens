@@ -365,6 +365,12 @@ The collector's `init(json_cfg)` method receives a JSON object converted from th
   carry the CPU of children that were already reaped, which is otherwise lost
   when a short-lived child exits between two samples. `cpuPercent` includes it.
 
+**I/O selection**: NewIOUsageCollector and FSMetadataCollector each track only
+jobs bound to that instance. PID/cgroup attribution alone does not enable
+accounting. Hooks remain node-wide while an instance is running. Calls spanning
+a detach/re-attach are excluded. Re-attaching to the same live instance resumes
+its cumulative counters without counting the detached interval.
+
 **FSMetadataCollector Notes**:
 - Generic filesystem metadata pressure collector capturing open/close/stat/readdir/rename/unlink/xattr/fsync operations
 - Always eBPF-backed: the collector initializes eBPF internally and has no `use_ebpf` switch
@@ -386,7 +392,8 @@ access. Per-fd `path`/`mount_point` are emitted only when
 - Generic I/O accounting collector at the VFS syscall layer (rchar/wchar semantics), always eBPF-backed with no `use_ebpf` switch
 - Output dimensions: Job-level totals (`job_total`), read/write latency histograms, per-process detail (including short-lived processes), and per-file detail with per-process breakdown — the latter two only when `include_process_details=true`
 - `include_process_details=false` also skips fd→path resolution (mountinfo/readlink/stat), the dominant user-space cost of the detail path
-- Short-lived process lifecycle tracking and `job_fd_stat` eBPF entry cleanup keep running regardless of this switch; disabling details does not cause eBPF map growth
+- With details disabled, the I/O probes skip per-process and per-FD updates in
+  the kernel. Job totals and latency buckets still include short-lived processes.
 
 ---
 

@@ -80,7 +80,7 @@ bool FSMetadataCollector::init_ebpf() {
     if (path.empty()) return false;
     // 复用共享 pinned pid2job / cgroup2job（对标 new_io）
     bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT);
-    if (!bpf_obj_) {
+    if (!bpf_obj_ || !selection_.bind(bpf_obj_)) {
         spdlog::error("FSMetadataCollector: failed to load eBPF object from {}", path);
         return false;
     }
@@ -89,6 +89,7 @@ bool FSMetadataCollector::init_ebpf() {
 }
 
 void FSMetadataCollector::deinit_ebpf() {
+    selection_ = {};
     EbpfCommon::unload_bpf_obj(bpf_obj_, bpf_links_);
     bpf_obj_ = nullptr;
 }

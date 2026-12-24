@@ -17,6 +17,7 @@
 #include "core/collector_type.h"
 #include "core/output_record.h"
 #include "icollector.h"
+#include "collector/io_selection.hpp"
 #include <spdlog/spdlog.h>
 #include "ebpf/fs_metadata.h"
 #include <chrono>
@@ -96,10 +97,13 @@ class FSMetadataCollector : public IPeriodicJobCollector {
 public:
     bool init(const nlohmann::json& cfg, CollectorInitContext& context) override;
     CollectOutcome collect(const Job& job, OutputContext& output) override;
+    void on_job_added(const Job& job) override { selection_.add(job.JobID, include_process_details); }
+    void on_job_removed(const Job& job) override { selection_.remove(job.JobID); }
     void deinit() noexcept override;
     std::vector<OutputChannel> output_channels() const override;
 
 private:
+    IoSelection selection_;
     JobFSMetaStat sample_job(const Job& job);
     nlohmann::json to_document(const JobFSMetaStat& s) const;
     std::string to_text(const JobFSMetaStat& s) const;

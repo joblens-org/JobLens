@@ -284,11 +284,11 @@ private:
     bool detachJobFromCollector(const std::string& collector_name, collector_state& state,
                                 const Job& job, bool job_ending);
     /// 分发 Job 作用域钩子；调用方需持有该采集器的 state.m_
-    void fireJobHook(const std::string& collector_name, JobEvent event, const Job& job);
+    bool fireJobHook(const std::string& collector_name, JobEvent event, const Job& job);
     /// 向所有运行中的 System 作用域采集器广播 Job 事件；调用方需持有 m_
     void notifySystemCollectors(const Job& job, JobEvent event);
     /// 实际调用钩子并吞掉异常（钩子抛异常不得污染 Job 生命周期流程）
-    void notifyJobHook(const collector_info& info, JobEvent event, const Job& job);
+    bool notifyJobHook(const collector_info& info, JobEvent event, const Job& job);
 
     Config& global_config = Config::instance();
     std::shared_ptr<CollectorRuntime> runtime_ = std::make_shared<CollectorRuntime>();

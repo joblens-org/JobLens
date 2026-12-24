@@ -31,6 +31,8 @@
 #include <sched.h>
 #include <set>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -70,7 +72,9 @@ struct Worker {
         (void)syscall(SYS_close, p.command[1]);
         (void)syscall(SYS_close, p.reply[0]);
         char c;
-        while (syscall(SYS_read, p.command[0], &c, 1) == 1) {
+        // Command traffic must stay out of the scalar I/O counters.
+        struct iovec command{&c, 1};
+        while (readv(p.command[0], &command, 1) == 1) {
             if (c == 'Q') _exit(0);
             if (c == 'P') {
                 struct rusage usage{};
@@ -92,6 +96,8 @@ struct Worker {
                 for (unsigned i = 0; i < 40; ++i) {
                     if (syscall(SYS_pread64, fd, buf, sizeof(buf), 2) != 2) _exit(8);
                 }
+                struct stat st{};
+                if (syscall(SYS_newfstatat, fd, "", &st, AT_EMPTY_PATH)) _exit(9);
                 close(fd);
             } else {
                 _exit(4);
@@ -377,6 +383,55 @@ void runIo(const Job& job, const Worker& target, const Worker& other, bool objec
     handle.deinit();
     check(registrar.active() == 0 && probe_fds() == initial_fds, "I/O source or probe leaked after detach");
 }
+// The two processes have valid, distinct kernel attribution throughout.
+// Late selection must not expose a neighbour's earlier I/O. Leave the first
+// job attached so that removing the second cannot tear down the BPF object.
+void runSelection(const Job& job, const Job& neighbour, const Worker& target,
+                  const Worker& other, bool metadata, bool details)
+{
+    const std::string type = metadata ? "FSMetadataCollector" : "NewIOUsageCollector";
+    const auto handle = CollectorRegistry::instance().createCollector(type, "profile_truth");
+    const auto route = OutputRouter::build("profile_truth", "profile_test", handle.channels);
+    auto* writer = dynamic_cast<ProfileSink*>(WriterManager::instance().find("capture"));
+    check(handle.valid() && route.ok() && writer, type + ": test setup");
+    NullSourceRegistrar sources;
+    CollectorInitContext init(CollectorScope::Job, sources);
+    check(handle.init({{"include_process_details", details ? "true" : "false"}}, init), type + ": init");
+    const auto count = [&](const Job& sample) -> uint64_t {
+        const auto cursor = writer->delivered_count();
+        OutputContext ctx(route.router, make_sample("profile_truth", type, sample.JobID,
+                                                   "selection:" + std::to_string(cursor)));
+        std::get<PeriodicJobBinding>(handle.binding).collect(sample, ctx);
+        check(!ctx.had_error() && ctx.submitted() == 2, type + ": output");
+        auto rows = writer->wait_delivered(cursor + 2);
+        const auto& doc = std::get<Document>(rows.at(cursor)->payload).value;
+        check(doc.at("job_id") == sample.JobID, type + ": identity");
+        check(doc.at("processes").empty() != details, type + ": detail selection");
+        if (!metadata) return doc.at("job_total").at("rchar");
+        for (const auto& op : doc.at("job_ops")) {
+            if (op.at("op_name") == "getattr") return op.at("success");
+        }
+        return 0;
+    };
+    const uint64_t unit = metadata ? 1 : 80;
+    handle.on_job_added(job);
+    target.run('I');
+    other.run('I');
+    handle.on_job_added(neighbour);
+    other.run('I');
+    check(count(neighbour) == unit, type + ": unselected neighbour was charged");
+    handle.on_job_removed(neighbour);
+    other.run('I');
+    target.run('I');
+    handle.on_job_added(neighbour);
+    other.run('I');
+    check(count(neighbour) == 2 * unit, type + ": detached interval or missed reattach");
+    check(count(job) == 2 * unit, type + ": lost enabled target I/O");
+    handle.on_job_removed(neighbour);
+    handle.on_job_removed(job);
+    handle.deinit();
+    std::cout << "PASS kernel per-job selection: " << type << '\n';
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -400,6 +455,14 @@ int main(int argc, char** argv)
         job.JobNativeID = "kernel-fixture";
         job.execution.manager = identity(target.pid);
         job.execution.pid_identities = {job.execution.manager};
+        Job neighbour;
+        neighbour.JobID = neighbour_id;
+        neighbour.execution.manager = identity(other.pid);
+        neighbour.execution.pid_identities = {neighbour.execution.manager};
+        for (bool details : {false, true}) {
+            runSelection(job, neighbour, target, other, false, details);
+            runSelection(job, neighbour, target, other, true, details);
+        }
         auto syscall = json{{"group_by", "member"}, {"target", {{"kind", "syscall"}, {"name", "getrusage"}}}};
         runPoint(job, target, other, syscall, 'P', 200);
         std::cout << "PASS profile kernel syscall: 200 own, 0 neighbour, valid zero, NDJSON parity, closed probes\n";

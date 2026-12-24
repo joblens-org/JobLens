@@ -48,7 +48,7 @@ public:
     //
     // 语义：
     //   - Job 作用域采集器：只针对 CollectorNames 中包含本采集器的 Job。
-    //       Added   = 首次挂载到该 Job（采集器运行中才会触发）
+    //       Added   = 首次挂载到该 Job。异常表示挂载失败；自行清理部分资源，调度器回滚成员并重试。
     //       Updated = 已挂载状态下 Job 属性 / PID 列表发生变化
     //       Removed = 从该 Job 摘除（Job 结束时，或 Job 的采集器配置变更时）
     //     Job 的采集器配置变更会同时产生 Removed（被移除的采集器）与 Added（新增的采集器），

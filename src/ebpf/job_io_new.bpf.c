@@ -18,13 +18,7 @@
 #include "ebpf/job_pid_track.h" // 共享 pid2job / cgroup2job 规格
 #include "ebpf/job_io_new.h" //一定要放在最后面
 
-#define TP_ARGS(dst, idx, ctx) \
-{void *__p = (void*)ctx + sizeof(struct trace_entry) + sizeof(long int) + idx * (sizeof(long unsigned int)); \
-bpf_probe_read_kernel(dst, sizeof(*dst), __p);}
-
-#define TP_RET(dst, ctx) \
-{void *__p = (void*)ctx + sizeof(struct trace_entry) + sizeof(long int); \
-bpf_probe_read_kernel(dst, sizeof(*dst), __p);}
+#include "ebpf/io_selection.bpf.h"
 
 #define MAX_ENTRIES 65536
 
@@ -138,23 +132,25 @@ static __always_inline void apply_rw(struct rw_stat *stat, ssize_t ret, bool is_
 }
 
 /* 明细 + Job 级双累加：短命进程无法被用户态按 pid 枚举，但在内核侧按 job_id 汇总 */
-static __always_inline void account_rw(u64 job_id, u32 pid, u32 fd, ssize_t ret, bool is_write)
+static __always_inline void account_rw(u64 selection, u64 job_id, u32 pid, u32 fd, ssize_t ret, bool is_write)
 {
     if (ret <= 0) return;
 
-    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-    struct job_pid_fd_key key = {
-        .job_id = job_id, .pid = pid, .fd = fd,
-        .start_boottime_ns = BPF_CORE_READ(task, group_leader, start_boottime),
-    };
-    struct rw_stat *stat = bpf_map_lookup_elem(&job_fd_stat, &key);
-    if (!stat) {
-        struct rw_stat init = {};
-        bpf_map_update_elem(&job_fd_stat, &key, &init, BPF_NOEXIST);
-        stat = bpf_map_lookup_elem(&job_fd_stat, &key);
-        if (!stat) return;
+    if (selection & JOBLENS_IO_DETAILS) {
+        struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+        struct job_pid_fd_key key = {
+            .job_id = job_id, .pid = pid, .fd = fd,
+            .start_boottime_ns = BPF_CORE_READ(task, group_leader, start_boottime),
+        };
+        struct rw_stat *stat = bpf_map_lookup_elem(&job_fd_stat, &key);
+        if (!stat) {
+            struct rw_stat init = {};
+            bpf_map_update_elem(&job_fd_stat, &key, &init, BPF_NOEXIST);
+            stat = bpf_map_lookup_elem(&job_fd_stat, &key);
+            if (!stat) return;
+        }
+        apply_rw(stat, ret, is_write);
     }
-    apply_rw(stat, ret, is_write);
 
     struct rw_stat *jstat = bpf_map_lookup_elem(&job_stat, &job_id);
     if (!jstat) {
@@ -199,33 +195,33 @@ DEFINE_ENTER_MAP(write64_enter_args)
 
 #define DEFINE_ENTER(name, map) \
 SEC("tracepoint/syscalls/sys_enter_" #name) \
-int trace_##name##_enter(struct trace_event_raw_sys_enter* ctx) { \
+int trace_##name##_enter(struct io_enter_args* ctx) { \
     u64 tid = bpf_get_current_pid_tgid(); \
     u32 pid = tid >> 32; \
     u64 *job_id = resolve_job(pid); \
     if (!job_id) return 0; \
-    struct enter_ctx e = {.ts = bpf_ktime_get_ns(), .job_id = *job_id}; \
-    TP_ARGS(&e.fd, 0, ctx); \
+    u64 id = *job_id; \
+    u64 epoch = io_selection(id); \
+    if (!epoch) return 0; \
+    struct enter_ctx e = {.ts = bpf_ktime_get_ns(), .job_id = id, .epoch = epoch, .fd = ctx->args[0]}; \
     bpf_map_update_elem(&map, &tid, &e, BPF_ANY); \
     return 0; \
 }
 
 #define DEFINE_EXIT(name, map, is_write) \
 SEC("tracepoint/syscalls/sys_exit_" #name) \
-int trace_##name##_exit(struct trace_event_raw_sys_exit* ctx) { \
+int trace_##name##_exit(struct io_exit_args* ctx) { \
     u64 tid = bpf_get_current_pid_tgid(); \
     u32 pid = tid >> 32; \
-    u64 *job_id = resolve_job(pid); \
     struct enter_ctx *e = bpf_map_lookup_elem(&map, &tid); \
     if (!e) return 0; \
-    if (!job_id || *job_id != e->job_id) { \
+    u64 *job_id = resolve_job(pid); \
+    if (!job_id || *job_id != e->job_id || io_selection(e->job_id) != e->epoch) { \
         bpf_map_delete_elem(&map, &tid); \
         return 0; \
     } \
-    ssize_t ret; \
-    TP_RET(&ret, ctx); \
-    account_rw(*job_id, pid, e->fd, ret, is_write); \
-    record_latency(*job_id, e->ts, is_write); \
+    account_rw(e->epoch, e->job_id, pid, e->fd, ctx->ret, is_write); \
+    record_latency(e->job_id, e->ts, is_write); \
     bpf_map_delete_elem(&map, &tid); \
     return 0; \
 }

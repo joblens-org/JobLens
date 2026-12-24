@@ -849,6 +849,12 @@ void run(const std::string& base) {
             return true;
         },
         [&] { ++throw_deinit_calls; });
+    unsigned selection_attempts = 0;
+    CollectorSchedulerTestAccess::add(scheduler, "selection", [](const Job&) {},
+        [](const nlohmann::json&) { return true; },
+        [&](const Job&) {
+            if (++selection_attempts == 1) throw std::runtime_error("failed to install job filter");
+        });
     scheduler.attach(&close_source, &close_sink);
 
     // Both findings are reported, not just the first: on the pre-fix tree the
@@ -1063,6 +1069,20 @@ void run(const std::string& base) {
         CollectorSchedulerTestAccess::reconcile(scheduler);
         check(CollectorSchedulerTestAccess::memberCount(scheduler, "throwing") == 0,
               "the periodic detach must release the retried membership");
+    });
+
+    run_regression("job-selection-retry", [&] {
+        close_source.set({record_of(9002, RecordState::Active, {"selection"})});
+        CollectorSchedulerTestAccess::reconcile(scheduler);
+        auto failed = scheduler.actual(9002);
+        check(!failed.tracked && failed.collectors.empty() && !failed.error.empty(),
+              "a failed kernel selection must not be reported as applied");
+        CollectorSchedulerTestAccess::reconcile(scheduler);
+        check(selection_attempts == 2 &&
+              scheduler.actual(9002).collectors == std::vector<std::string>{"selection"},
+              "the next reconcile must retry a failed kernel selection");
+        close_source.set({});
+        CollectorSchedulerTestAccess::reconcile(scheduler);
     });
 
     run_regression("late-closing-one-stopped", [&] {
