@@ -160,6 +160,8 @@ jobs:
             bash scripts/install-deps.sh
             dnf install -y git-core rpm-build rpmdevtools cpio python3 python3-devel python3-pip python3-setuptools python3-wheel python3-pyyaml systemd-rpm-macros
             bash scripts/build-unified-rpm.sh --preset rpm-system-deps
+            uname -r > /gate/candidate/build-kernel
+            sha256sum /sys/kernel/btf/vmlinux | cut -d " " -f1 > /gate/candidate/build-btf.sha256
             mapfile -t rpms < <(find "$HOME/rpmbuild/RPMS" -type f -name "joblens-[0-9]*.rpm")
             [[ ${#rpms[@]} -eq 1 ]]
             bash scripts/verify-unified-rpm.sh "${rpms[0]}"
@@ -180,7 +182,7 @@ jobs:
           if-no-files-found: error
 
   kernel:
-    needs: scope
+    needs: [scope, rpm_el9]
     if: needs.scope.outputs.kernel == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 150
@@ -194,17 +196,21 @@ jobs:
         with:
           name: gate-plan-${{ github.run_attempt }}
           path: ${{ runner.temp }}/plan
+      - uses: actions/download-artifact@v4
+        with:
+          name: joblens-el9-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
       - name: Prepare disposable KVM environment
         run: |
           sudo bash scripts/install-integration-deps.sh
           sudo apt-get update
-          sudo apt-get install -y python3-yaml
+          sudo apt-get install -y python3-yaml rpm rpm2cpio cpio
       - name: Run real kernel fixtures
         run: |
           set -euo pipefail
           export PYTHONDONTWRITEBYTECODE=1
           mkdir "$RUNNER_TEMP/kernel-evidence"
-          bash scripts/ci/run_kernel_vm.sh "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/kernel-evidence" 2>&1 | tee "$RUNNER_TEMP/kernel.log"
+          bash scripts/ci/run_kernel_vm.sh "$RUNNER_TEMP/plan/plan.json" "$RUNNER_TEMP/kernel-evidence" "$RUNNER_TEMP/candidate" 2>&1 | tee "$RUNNER_TEMP/kernel.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
