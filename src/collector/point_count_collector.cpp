@@ -20,6 +20,7 @@
 #include "ebpf/profile_point.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bpf/libbpf.h>
 #include <fstream>
 #include <limits>
@@ -186,7 +187,7 @@ json targetFields(const PointOptions& options) {
             {"provider", usdt.marker.provider}, {"name", usdt.marker.name}};
 }
 
-json readCount(BpfCapture& probe, const PointOptions& options, const Window& w) {
+json readCount(BpfCapture& probe, const PointOptions& options, const Window& w, bool valid) {
     std::array<uint64_t, PROFILE_MAX_MEMBERS> totals{};
     for (const auto& cpu : probe.readBank<profile_point_stats>(w.bank)) {
         for (size_t i = 0; i < probe.members().size(); ++i) {
@@ -206,8 +207,7 @@ json readCount(BpfCapture& probe, const PointOptions& options, const Window& w) 
         }
         return false;
     }();
-    const auto target_state = partial_members ? "partial" :
-                              (probe.valid() ? "observed" : "failed");
+    const auto target_state = !valid ? "failed" : partial_members ? "partial" : "observed";
     return {{"target", targetFields(options)},
             {"target_state", target_state},
             {"groups", std::move(groups)}, {"window_seq",std::to_string(w.seq)},
@@ -220,13 +220,21 @@ class PointProducer final : public BankProducer {
 public:
     PointProducer(std::shared_ptr<BpfCapture> probe, PointOptions options)
         : BankProducer(std::move(probe)), options_(std::move(options)) {}
+    void revoke() noexcept override {
+        // finalWindow() requires a closed bank. Its post-revoke live bit
+        // describes admission, not the validity of the just-sealed samples.
+        valid_before_revoke_ = probe_->valid();
+        BankProducer::revoke();
+    }
     Batch readWindow(const std::optional<Window>& window, bool final) override {
         Batch out;
-        if (window) out.records.push_back(readCount(*probe_, options_, *window));
+        if (window) out.records.push_back(readCount(*probe_, options_, *window,
+                                                   final ? valid_before_revoke_.load() : probe_->valid()));
         out.finished = out.tail_complete = final && probe_->tailRead();
         return out;
     }
 private:
+    std::atomic<bool> valid_before_revoke_{false};
     PointOptions options_;
 };
 

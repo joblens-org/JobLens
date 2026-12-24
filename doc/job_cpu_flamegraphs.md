@@ -47,6 +47,8 @@ Only give profiling data access to authorized operators.
 | `mode` | required | `oncpu` or `offcpu` |
 | `freq` | standard collector frequency | Userspace output schedule only; normally 1 Hz |
 | `sample_hz` | 49 | 1–99, ON only: software CPU-clock sampling per online CPU |
+| `user_depth` | 64 | 1–64, maximum user frames retained per sample |
+| `kernel_depth` | 32 | 1–32, maximum kernel frames retained per sample |
 | `min_block_us` | 1,000 | 1–1,000,000, OFF only: minimum completed interval |
 | `max_offcpu_per_cpu` | 100 | 1–200, OFF only: stack-walk budget per CPU/second |
 | `pending_limit` | 4,096 | 8–4,096, OFF only: node-mode pending sleep entries |
@@ -96,8 +98,8 @@ collector's initialization instead of falling back to unfiltered capture.
 
 Per instance the ring is 4 MiB; a drain handles at most 2,048 records and is
 spaced by at least 250 ms (not a latency guarantee). Up to 64 active job bindings,
-8,192 verified process keys in total and 512 per job are supported. At most 16
-user and 16 kernel frames and 64 folded stacks per job/window are retained;
+8,192 verified process keys in total and 512 per job are supported. The periodic collector retains up to 64
+user and 32 kernel frames and 64 folded stacks per job/window;
 additional stack weight goes to `[other-stacks]` and `clipped_weight`.
 
 For example, `pending_full: 8` means eight OFF switch-outs could not reserve a
@@ -110,6 +112,30 @@ no observed activity. `instance_pending_reclaimed_total` is mode-wide lifetime
 maintenance, not loss attributed to the current job. If `ring_full` grows,
 reduce the frequency of kernel stack walks or the number of selected jobs.
 Writer backpressure uses the standard writer diagnostics.
+
+The sampler requests one extra frame on each side. Only a returned extra
+frame proves depth truncation. A short unwind does not prove a full chain:
+frame pointers and kernel stack-walking support matter. Deploy Core and
+`job_flamegraph.bpf.o` together; the private map and ring layouts changed.
+The pending map now holds 2,400 bytes per value (formerly 696) and the 4 MiB
+ring has less burst capacity; check `ring_full` under concurrency.
+
+For timed on/off captures, configure both depths in the preset's `params`.
+Each reporting interval retains up to 256 distinct rows, split into records
+of at most 64 rows to fit the 64 KiB envelope. Parts share interval bounds;
+do not add durations. Each folded row appears once. Sum `total_weight` and
+`clipped_weight` across parts. When `frame_refs_truncated` is true the
+structured preview was shortened; use `folded` for all retained frames.
+The session still stops on overflow of the 64-record log.
+
+For each capture take the maximum of cumulative `ring_full`, `pending_full`,
+`locator_error`, `rate_limited`, and `stack_unavailable` counters. Sum the
+remaining snapshot diagnostics. `user_depth_exceeded` and `kernel_depth_exceeded`
+may overlap; `stack_at_limit_samples` counts their union. `unresolved_user_samples`
+counts samples with any retained IP fallback even if another frame resolved.
+This does not prove the ELF lacks a build ID. Missing newer fields on old
+nodes are unknown, not zero. Final receipts include aggregate faults even
+if an interval produced no stack record.
 
 ## Upstream provenance
 
