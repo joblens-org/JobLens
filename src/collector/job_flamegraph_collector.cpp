@@ -109,6 +109,13 @@ public:
             require_map_result(kernel_->publish_member({cookie, pid, 0}, {epoch, start}), "install capture member");
         windows_.bind(job_id_, cookie, epoch);
         require_map_result(kernel_->publish_job(job_id_, {cookie, epoch}), "install closed capture membership");
+        if (!oncpu_) {
+            const auto begin = ::profile::monotonicNs();
+            initial_ = f::scanInitialWaits(members_, "/proc");
+            initial_->begin_ns = begin;
+            initial_->end_ns = ::profile::monotonicNs();
+            if (!begin || initial_->end_ns < begin) initial_->complete = false;
+        }
         if (!live(manager_of(job)) || !std::all_of(ids.begin(), ids.end(), live) || !kernel_->verified(job))
             throw std::runtime_error("flamegraph membership changed during attach");
     }
@@ -120,6 +127,7 @@ public:
         if (!bounds_.latest || bounds_.latest >= bounds_.deadline) { revoke(); return false; }
         return true;
     }
+    std::optional<OffCpuStart> offCpuStart() const noexcept override { return initial_; }
     Bounds bounds() const noexcept override { return bounds_; }
     bool valid() const noexcept override { return kernel_->live(); }
     void revoke() noexcept override { kernel_->revoke(); }
@@ -188,6 +196,7 @@ private:
     const bool oncpu_;
     const std::shared_ptr<const f::KernelSymbols> symbols_;
     Members members_;
+    std::optional<OffCpuStart> initial_;
     Bounds bounds_;
     f::Windows windows_;
     size_t seen_ = 0;

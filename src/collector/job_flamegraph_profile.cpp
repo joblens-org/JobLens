@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "collector/job_flamegraph_profile.hpp"
+#include "common/procfs.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -13,6 +14,66 @@
 #include <stdexcept>
 
 namespace joblens::flamegraph {
+capture::OffCpuStart scanInitialWaits(const VerifiedMembers& members, const std::string& proc_root)
+{
+    namespace fs = std::filesystem;
+    capture::OffCpuStart result;
+    // Bound even disappearing task entries. This runs once per off-CPU
+    // session on the capture worker, outside the registry/receipt locks.
+    constexpr unsigned max_tasks = 512;
+    unsigned visited = 0;
+    for (const auto& [pid, ticks] : members) {
+        if (!ticks || read_proc_start_ticks(proc_root, pid) != ticks) {
+            result.complete = false;
+            continue;
+        }
+        const auto root = (fs::path(proc_root) / std::to_string(pid) / "task").string();
+        std::error_code ec;
+        fs::directory_iterator it(root, ec), end;
+        bool leader = false;
+        capture::OffCpuStart local;
+        for (; !ec && it != end; it.increment(ec)) {
+            if (visited == max_tasks) {
+                result.complete = false;
+                break;
+            }
+            ++visited;
+            const auto name = it->path().filename().string();
+            int tid = 0;
+            const auto last = name.data() + name.size();
+            const auto parsed = std::from_chars(name.data(), last, tid);
+            if (parsed.ec != std::errc{} || parsed.ptr != last || tid <= 0) {
+                result.complete = false;
+                continue;
+            }
+            const auto stat = procfs_detail::read_stat_fields(root, tid);
+            if (!stat || stat->size() <= 19 || stat->front().size() != 1) {
+                result.complete = false;
+                continue;
+            }
+            leader |= static_cast<uint32_t>(tid) == pid;
+            switch (stat->front()[0]) {
+                case 'R': ++local.runnable; break;
+                case 'S': ++local.sleeping; break;
+                case 'D': ++local.uninterruptible; break;
+                default: ++local.other; break;
+            }
+        }
+        if (ec || !leader) result.complete = false;
+        // Do not carry counts from a recycled process into the receipt.
+        if (read_proc_start_ticks(proc_root, pid) != ticks) {
+            result.complete = false;
+            continue;
+        }
+        result.runnable += local.runnable;
+        result.sleeping += local.sleeping;
+        result.uninterruptible += local.uninterruptible;
+        result.other += local.other;
+    }
+    if (!visited) result.complete = false;
+    return result;
+}
+
 namespace {
 constexpr size_t max_rows = 64;
 constexpr uint64_t locator_grace_ns = 250000000;

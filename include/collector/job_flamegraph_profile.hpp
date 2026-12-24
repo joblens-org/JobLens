@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ebpf/job_flamegraph.h"
+#include "collector/profile_session.hpp"
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -31,6 +32,7 @@ struct Options {
 };
 
 using VerifiedMembers = std::map<uint32_t, uint64_t>;
+capture::OffCpuStart scanInitialWaits(const VerifiedMembers& members, const std::string& proc_root);
 // The caller has disarmed this job. Publish the complete new set before
 // activating; errors release installed keys (except failed deletes, tracked
 // for retry). Bound the input to the job's verified-member limit.
