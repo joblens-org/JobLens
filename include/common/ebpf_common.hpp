@@ -113,7 +113,8 @@ namespace EbpfCommon{
     // 内部实现: open(可选 pin_root) -> load -> attach。
     inline bpf_object* load_bpf_obj_impl(const std::string& bpf_o_path,
                                          std::vector<struct bpf_link *>& links,
-                                         const std::string& pin_root) {
+                                         const std::string& pin_root,
+                                         bool (*validate)(const bpf_object*) = nullptr) {
         bpf_object* obj_ = nullptr;
         // 打开ELF。传入 pin_root_path 后, 标记了 LIBBPF_PIN_BY_NAME 的 map 会在
         // load 时按 <pin_root>/<map_name> 做 create-or-reuse, 实现跨 .bpf.o 共享。
@@ -130,6 +131,11 @@ namespace EbpfCommon{
         if (libbpf_get_error(obj_)) {
             spdlog::error("bpf_object__open_file {} failed, errno={} ({})",
                           bpf_o_path, errno, strerror(errno));
+            return nullptr;
+        }
+        // Validate the exact sections being loaded before libbpf creates pins.
+        if (validate && !validate(obj_)) {
+            bpf_object__close(obj_);
             return nullptr;
         }
         /* 4. 加载进内核 */
@@ -162,8 +168,9 @@ namespace EbpfCommon{
     // 处做 create-or-reuse。首个加载者创建并 pin, 后续加载者复用同一份 map fd。
     inline bpf_object* load_bpf_obj_pinned(const std::string& bpf_o_path,
                                            std::vector<struct bpf_link *>& links,
-                                           const std::string& pin_root) {
-        return load_bpf_obj_impl(bpf_o_path, links, pin_root);
+                                           const std::string& pin_root,
+                                           bool (*validate)(const bpf_object*) = nullptr) {
+        return load_bpf_obj_impl(bpf_o_path, links, pin_root, validate);
     }
 
     inline ring_buffer* new_rb(const bpf_object* obj, std::string name, ring_buffer_sample_fn callback, void* ctx){

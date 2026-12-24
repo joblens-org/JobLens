@@ -73,6 +73,7 @@ struct Worker {
         (void)syscall(SYS_close, p.command[1]);
         (void)syscall(SYS_close, p.reply[0]);
         char c;
+        int io_fd = -1;
         // Command traffic must stay out of the scalar I/O counters.
         struct iovec command{&c, 1};
         while (readv(p.command[0], &command, 1) == 1) {
@@ -92,8 +93,17 @@ struct Worker {
                 for (unsigned i = 0; i < p.count; ++i) profile_kernel_truth_point();
             } else if (c == 'B') {
                 if (read(p.command[0], &c, 1) != 1 || c != 'B') _exit(10);
+            } else if (c == 'A') {
+                // Empty names fail without touching the filesystem. Exercise both
+                // branches of each flag decoder and the signed return value.
+                for (int flags : {0, O_CREAT})
+                    if (syscall(SYS_openat, AT_FDCWD, "", flags, 0) != -1 || errno != ENOENT) _exit(11);
+                for (int flags : {0, AT_REMOVEDIR})
+                    if (syscall(SYS_unlinkat, AT_FDCWD, "", flags) != -1 || errno != ENOENT) _exit(12);
             } else if (c == 'I') {
-                const int fd = memfd_create("profile-kernel-truth", MFD_CLOEXEC);
+                // Keep the descriptor resolvable until collection.
+                if (io_fd >= 0) close(io_fd);
+                const int fd = io_fd = memfd_create("profile-kernel-truth", MFD_CLOEXEC);
                 if (fd < 0 || write(fd, "ABCD", 4) != 4) _exit(7);
                 char buf[8]{};
                 for (unsigned i = 0; i < 40; ++i) {
@@ -101,7 +111,6 @@ struct Worker {
                 }
                 struct stat st{};
                 if (syscall(SYS_newfstatat, fd, "", &st, AT_EMPTY_PATH)) _exit(9);
-                close(fd);
             } else {
                 _exit(4);
             }
@@ -446,7 +455,23 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
         const auto& doc = std::get<Document>(rows.at(cursor)->payload).value;
         check(doc.at("job_id") == sample.JobID, type + ": identity");
         check(doc.at("processes").empty() != details, type + ": detail selection");
-        if (!metadata) return doc.at("job_total").at("rchar");
+        if (!metadata) {
+            if (details && sample.JobID == job.JobID) {
+                bool found = false;
+                for (const auto& file : doc.at("files"))
+                    if (file.at("path").get<std::string>().find("/memfd:profile-kernel-truth") == 0 &&
+                        file.at("total").at("rchar").get<uint64_t>() >= 80) found = true;
+                check(found, type + ": wrong fd argument");
+            }
+            return doc.at("job_total").at("rchar");
+        }
+        if (sample.JobID == job.JobID) {
+            std::set<std::string> expected{"open", "create", "unlink", "rmdir"};
+            for (const auto& op : doc.at("job_ops"))
+                if (op.at("errors") == 1 && op.at("last_errno") == -ENOENT)
+                    expected.erase(op.at("op_name").get<std::string>());
+            check(expected.empty(), type + ": wrong flags or signed return value");
+        }
         for (const auto& op : doc.at("job_ops")) {
             if (op.at("op_name") == "getattr") return op.at("success");
         }
@@ -454,6 +479,7 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
     };
     const uint64_t unit = metadata ? 1 : 80;
     handle.on_job_added(job);
+    if (metadata) target.run('A');
     target.run('I');
     other.run('I');
     handle.on_job_added(neighbour);
@@ -503,8 +529,23 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
 
 int main(int argc, char** argv)
 {
-    if (argc != 2) return 2;
+    const bool reject_layout = argc == 3 && std::string_view(argv[2]) == "--reject-layout";
+    if (argc != 2 && !reject_layout) return 2;
     try {
+        if (reject_layout) {
+            Config::instance(argv[1]);
+            NullSourceRegistrar sources;
+            CollectorInitContext init(CollectorScope::Job, sources);
+            for (const std::string type : {"NewIOUsageCollector", "FSMetadataCollector"}) {
+                const auto handle = CollectorRegistry::instance().createCollector(type, "bad_layout");
+                const auto before = probe_fds();
+                check(handle.valid() && !handle.init(json::object(), init), type + ": accepted mismatched tracefs");
+                check(probe_fds() == before && std::filesystem::is_empty(JOBLENS_BPF_PIN_ROOT),
+                      type + ": layout rejected after loading probes or pinning maps");
+            }
+            std::cout << "PASS rejected inconsistent syscall formats before loading either collector\n";
+            return 0;
+        }
         runTracker();
         Worker target(200), other(300), shared_first(19, true), shared_second(23, true);
         Config::instance(argv[1]);

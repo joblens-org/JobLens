@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License. */
 #include "collector/fs_metadata_collector.hpp"
+#include "collector/monitor_io_trace.hpp"
 #include "core/output_context.hpp"
 #include "core/collector_registry.hpp"
 #include "common/utils.hpp"
@@ -79,7 +80,8 @@ bool FSMetadataCollector::init_ebpf() {
     auto path = EbpfCommon::resolve_bpf_obj("fs_metadata.bpf.o");
     if (path.empty()) return false;
     // 复用共享 pinned pid2job / cgroup2job（对标 new_io）
-    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT);
+    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT,
+                                               monitor_io::validateTracepoints);
     if (!bpf_obj_ || !selection_.bind(bpf_obj_)) {
         spdlog::error("FSMetadataCollector: failed to load eBPF object from {}", path);
         return false;

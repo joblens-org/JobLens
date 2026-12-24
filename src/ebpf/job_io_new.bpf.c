@@ -204,9 +204,9 @@ static __always_inline int end_rw(u32 op, bool is_write, long ret)
 
 #define DEFINE_RW(name, op, wr) \
 SEC("tracepoint/syscalls/sys_enter_" #name) \
-int trace_##name##_enter(struct io_enter_args *ctx) { return begin_rw(op, ctx->args[0]); } \
+int trace_##name##_enter(struct syscall_trace_enter *ctx) { return begin_rw(op, ctx->args[0]); } \
 SEC("tracepoint/syscalls/sys_exit_" #name) \
-int trace_##name##_exit(struct io_exit_args *ctx) { return end_rw(op, wr, ctx->ret); }
+int trace_##name##_exit(struct syscall_trace_exit *ctx) { return end_rw(op, wr, ctx->ret); }
 
 DEFINE_RW(read, 1, false)
 DEFINE_RW(write, 2, true)

@@ -16,13 +16,6 @@ static __always_inline u64 io_selection(u64 job_id)
     return epoch ? *epoch : 0;
 }
 
-// Named syscall tracepoints use a 32-bit __syscall_nr even on 64-bit kernels.
-// With a 12-byte trace_entry (EL9.8), a long would shift both payloads to 24.
-struct io_enter_args { struct trace_entry ent; int nr; unsigned long args[6]; };
-struct io_exit_args { struct trace_entry ent; int nr; long ret; };
-_Static_assert(__builtin_offsetof(struct io_enter_args, args) == 16, "unexpected syscall args offset");
-_Static_assert(__builtin_offsetof(struct io_exit_args, ret) == 16, "unexpected syscall ret offset");
-
 // One live syscall per task. Storage belongs to this object and follows the
 // thread across CPUs. A zero epoch means idle, never a valid attachment.
 struct io_pending {

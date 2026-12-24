@@ -208,9 +208,9 @@ static __always_inline int end_meta(long ret)
 
 #define DEFINE_META_SIMPLE(name, operation) \
 SEC("tracepoint/syscalls/sys_enter_" #name) \
-int trace_enter_##name(struct io_enter_args *ctx) { return begin_meta(operation); } \
+int trace_enter_##name(struct syscall_trace_enter *ctx) { return begin_meta(operation); } \
 SEC("tracepoint/syscalls/sys_exit_" #name) \
-int trace_exit_##name(struct io_exit_args *ctx) { return end_meta(ctx->ret); }
+int trace_exit_##name(struct syscall_trace_exit *ctx) { return end_meta(ctx->ret); }
 
 #define DEFINE_META_FLAG(name, idx, bit, set_op, unset_op) \
     DEFINE_META_SIMPLE(name, (ctx->args[idx] & (bit)) ? (set_op) : (unset_op))

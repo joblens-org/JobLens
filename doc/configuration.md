@@ -380,6 +380,13 @@ Child identity changes in the kernel immediately; the userspace notification
 reader waits 2 ms after readiness to batch bursts. This is not a delivery
 deadline. Check feature support on the running kernel before rollout.
 
+Both I/O monitors require kernel BTF and readable named syscall formats under
+`/sys/kernel/tracing/events/syscalls` or the debugfs tracing mount. At startup
+they compare the format of each probe with the target kernel's
+`syscall_trace_enter` and `syscall_trace_exit` types. A missing format or
+incompatible field prevents that collector from initializing; do not interpret
+the missing measurements as zero. See the [kernel compatibility audit](ebpf-kernel-compatibility.md).
+
 **FSMetadataCollector Notes**:
 - Generic filesystem metadata pressure collector capturing open/close/stat/readdir/rename/unlink/xattr/fsync operations
 - Always eBPF-backed: the collector initializes eBPF internally and has no `use_ebpf` switch
