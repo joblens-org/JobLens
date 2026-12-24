@@ -100,13 +100,14 @@ struct Row {
     const char* failure_reason = nullptr;
     uint64_t faults = 0;
     std::vector<json> records;
+    std::optional<OffCpuStart> off_cpu_start;
     std::unique_ptr<Producer> probe;
     // Worker-only fields.
     std::optional<Job> frozen;
     uint64_t next_report = 0, next_check = 0;
 };
 
-json receipt(const Row& r) {
+json baseReceipt(const Row& r) {
     const auto ns = [](uint64_t n) -> json { return n ? json(std::to_string(n)) : json(nullptr); };
     const std::string_view reason = r.reason;
     const char* quality = r.phase != Phase::Done ? "pending" : !r.started ? "unobserved" :
@@ -119,6 +120,22 @@ json receipt(const Row& r) {
             {"released",r.released}, {"kernel_quality_flags",std::to_string(r.faults)},
             {"last_seq",std::to_string(r.records.size())}};
     if (r.failure_reason) result["failure_reason"] = r.failure_reason;
+    return result;
+}
+
+json receipt(const Row& r) {
+    auto result = baseReceipt(r);
+    if (!r.off_cpu_start) return result;
+    const auto& s = *r.off_cpu_start;
+    result["off_cpu_start"] = {
+        {"begin_ns", std::to_string(s.begin_ns)}, {"end_ns", std::to_string(s.end_ns)},
+        {"complete", s.complete}, {"runnable", s.runnable}, {"sleeping", s.sleeping},
+        {"uninterruptible", s.uninterruptible}, {"other", s.other}
+    };
+    // A clean drain covers admitted intervals only. A sleep already in
+    // progress can have no matching switch-out in this session.
+    if (r.records.empty() && s.ambiguousEmpty() && result.at("coverage_state") == "observed")
+        result["coverage_state"] = "partial";
     return result;
 }
 
@@ -375,6 +392,7 @@ private:
                 return Error::Unavailable;
             }
             const auto bounds = probe->bounds();
+            r.off_cpu_start = probe->offCpuStart();
             r.first = bounds.earliest; r.started = bounds.latest; r.deadline = bounds.deadline;
             r.next_report = r.started + second; r.next_check = r.started + second / 4;
             r.probe = std::move(probe); r.phase = Phase::Running;

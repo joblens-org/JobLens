@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <set>
@@ -19,6 +21,40 @@ namespace {
 void check(bool ok, const char* why)
 {
     if (!ok) throw std::runtime_error(why);
+}
+
+void initial_waits()
+{
+    namespace fs = std::filesystem;
+    char path[] = "/tmp/jl-waits-XXXXXX";
+    check(mkdtemp(path), "create proc fixture");
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() { std::error_code ec; fs::remove_all(root, ec); }
+    } tmp{path};
+    const auto proc = tmp.root / "73", tasks = proc / "task";
+    const auto write = [](const fs::path& dir, char state) {
+        fs::create_directories(dir);
+        std::ofstream stat(dir / "stat");
+        stat << dir.filename().string() << " (a ) b) " << state;
+        for (int i = 4; i < 22; ++i) stat << " 0";
+        stat << " 33\n";
+    };
+    write(proc, 'R');
+    write(tasks / "73", 'R');
+    write(tmp.root / "74/task/74", 'S');
+    const f::VerifiedMembers members{{73,33}};
+    auto s = f::scanInitialWaits(members, path);
+    check(s.complete && s.runnable == 1 && !s.ambiguousEmpty(), "unrelated sleeper or false partial");
+    write(tasks / "75", 'D');
+    write(tasks / "76", 'S');
+    s = f::scanInitialWaits(members, path);
+    check(s.complete && s.sleeping == 1 && s.uninterruptible == 1 && s.ambiguousEmpty(),
+          "count non-leader waits without extrapolating durations");
+    s = f::scanInitialWaits({{73,44}}, path);
+    check(!s.complete && !s.sleeping && !s.uninterruptible && s.ambiguousEmpty(), "PID reuse");
+    fs::remove(tasks / "76/stat");
+    check(!f::scanInitialWaits(members, path).complete, "vanished thread is not a zero");
 }
 
 jf_ring_sample sample(uint64_t job = 10, uint64_t cookie = 20, uint64_t epoch = 1)
@@ -347,6 +383,7 @@ int main()
     struct { const char* name; void (*run)(); } cases[] = {
         {"folded", format_stack}, {"isolation", window_isolation}, {"caps", clips_and_sanitizes},
         {"folded-observation", folded_observation_window}, {"unproven-observation", unproven_observation_is_not_timed},
+        {"initial-waits", initial_waits},
         {"validity", rejects_bad_records}, {"config", config}, {"scope", verifies_scope_and_retirement},
         {"kernel-inputs", validates_kernel_stack_inputs}, {"admission-rollback", failed_admission_releases_capacity},
         {"pending-probe-layout", pending_probe_layout}, {"depth-and-chunks", depth_and_chunks},

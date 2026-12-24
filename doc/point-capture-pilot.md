@@ -243,6 +243,27 @@ A truncated, omitted, or unresolved sample can make coverage partial even if
 the remaining tail was drained. A censored interval is not synthesized as a
 completed span, call, or stack.
 
+### Off-CPU waits already in progress
+
+After a successful arm, `off-cpu` receipts also carry `off_cpu_start`. This
+is a single pre-arm scan of verified members' Linux thread states, **not**
+a synthetic sample. `begin_ns` and `end_ns` are decimal CLOCK_MONOTONIC
+timestamps for that scan, before the measurement window. `runnable` (R),
+`sleeping` (S), `uninterruptible` (D) and `other` are integer thread counts.
+The worker visits at most 512 task entries. Treat the counts as lower
+bounds on what was seen if `complete` is false (e.g. unreadable or
+disappearing tasks, a changed process identity or a truncated scan).
+Even a complete scan is not atomic: thread state may change before arm.
+
+A thread sleeping before the window has no recorded switch-out in that
+window. If the scan found non-runnable threads or was incomplete, an
+otherwise clean **empty** result is `partial`, even with flags 0 and a
+complete drain. Nonempty profiles retain the measured weights and normal
+coverage rules. A sleeping wrapper or idle thread need not be a bottleneck:
+the counts neither identify a cause nor prove continuous blocking. Check
+progress and CPU use before concluding the job is stuck. Older nodes may
+omit the field; absence is not evidence of zero sleepers.
+
 ## Read backlog, then follow
 
 `GET /captures/<id>/stream?after_seq=0` uses the same node token. It replies with

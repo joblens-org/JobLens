@@ -453,12 +453,19 @@ def _test_flame(case, controller, worker, api, spool, artifact, request):
         assert current == core and fds <= fds0, fds - fds0
         second = _arm(api, path, execution, preset, cleanup, duration=7000)
         assert second != first
+        started = _receipt(api, second)
         if old_receipt:
             assert a.waiting(old_receipt, 'old.fifo')
+            initial = started['off_cpu_start']
+            assert initial['sleeping'] + initial['uninterruptible'] >= 1, initial
+            assert 0 < int(initial['begin_ns']) <= int(initial['end_ns']) <= int(started['begin_earliest_ns'])
             a.run('release fifo 1')
+        else:
+            assert 'off_cpu_start' not in started
         fresh = work(4)
         utils.wait_phase('reattached profiler produces only new observations', lambda: match(_paged(api, second), fresh), 10)
         ended = utils.wait_phase('second flamegraph ended independently at its deadline', lambda: _find(api, second, 'ended'), 12)
+        assert ended.get('off_cpu_start') == started.get('off_cpu_start')
         assert ended['reason'] == 'deadline' and ended['stop_bound_ns'] == ended['deadline_ns'] and ended['released'], ended
         final = _paged(api, second)
         _validate_rows(final, second, a.job_id, case, ended)
