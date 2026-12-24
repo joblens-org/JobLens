@@ -214,6 +214,19 @@ before the request reaches Core.
 | `DELETE /captures/<id>` | Requests stop; poll the receipt until `phase: "ended"`. Does not delete results. |
 | `GET /captures/<id>/records?after_seq=0` | Returns one page from the same capture's append-only log. Advance after the final returned record and continue while `more` is true. `more: false` on a running capture does not mean collection is finished. |
 
+Core allows 20 seconds from enqueue to the final arm check, including queue
+time and probe preparation. Only an armed probe starts the requested
+`duration_ms` window. The budget prevents a late start; it does not interrupt
+a blocking kernel operation or cap cleanup time.
+
+An unobserved `reason: "attach_failed"` can include a fixed `failure_reason`:
+`start_timeout` (queue or setup exhausted the budget), `probe_setup_failed`
+(probe construction), `execution_unverified`, `execution_mismatch` (including
+changed membership), `registry_unavailable`, or `arm_failed` (probe refused
+activation). Older nodes omit this field. See the Core journal for stage,
+elapsed time and details. A stop or retirement during startup keeps its own
+reason. No startup failure is a measurement of zero activity.
+
 The kernel admission deadline is `CLOCK_MONOTONIC`. Registry retirement or a
 change to the bound member set revokes admission without waiting for a reader.
 A stopped or ended capture can be read by its own capture ID after the job exits. Reattach creates a separate
@@ -257,7 +270,7 @@ not start, stop, retain, or renew a capture.
 
 Follow is supported only by the packaged Trigger's verified Gunicorn 21.2.0
 single `gthread` worker with eight threads. It allows two concurrent follow
-readers (HTTP `429` on exhaustion), with a 75-second request budget, one-second
+readers (HTTP `429` on exhaustion), with an 88-second request budget, one-second
 internal RPC deadline, four-second idle heartbeat, and two-second socket write
 timeout. Those limits are separate from the capture's retention and deadline.
 This does not enable or require v1 streaming. No reverse-proxy integration is

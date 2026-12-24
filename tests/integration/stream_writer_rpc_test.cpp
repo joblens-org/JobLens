@@ -1,4 +1,6 @@
 #include "stream_reader_test_support.hpp"
+#include "collector/capture_preset.hpp"
+#include "collector/profile_runtime.hpp"
 #include "common/local_rpc.hpp"
 #include "core/collector_registry.hpp"
 #include "core/collector_execution_context.hpp"
@@ -196,13 +198,80 @@ void close_stream(Client& client, bool drain = true) {
     client.fifo.reset();
 }
 
+// Exercise the real worker and execution fence without kernel privileges.
+struct TestProbe final : joblens::capture::Producer {
+    bool reject = false;
+    joblens::capture::Bounds window;
+    bool arm(uint64_t duration) noexcept override {
+        const auto now = profile::monotonicNs();
+        window = {now, now, now + duration};
+        return !reject;
+    }
+    joblens::capture::Bounds bounds() const noexcept override { return window; }
+    bool valid() const noexcept override { return true; }
+    void revoke() noexcept override {}
+    joblens::capture::Batch drain(bool final, bool) override {
+        joblens::capture::Batch batch;
+        batch.finished = batch.tail_complete = final;
+        return batch;
+    }
+    bool release() noexcept override { return true; }
+    uint64_t issues() const noexcept override { return 0; }
+};
+
+joblens::capture::ProducerFactory testFactory(const json& params, const joblens::capture::RecordShape&) {
+    return [mode = params.at("mode").get<std::string>()](const Job&, uint64_t) {
+        if (mode == "slow") std::this_thread::sleep_for(5200ms);
+        if (mode == "timeout") std::this_thread::sleep_for(20100ms);
+        auto probe = std::make_unique<TestProbe>();
+        probe->reject = mode == "reject";
+        return probe;
+    };
+}
+
+void capture_start_cases(const std::string& execution) {
+    auto observe = [&](const char* name) {
+        const auto start = rpc("captures/start", {{"JobID","71"}, {"execution_id",execution},
+            {"preset",name}, {"duration_ms",100}, {"request_id",name}});
+        check(start.value("status","") == "ok", start.dump());
+        const json args{{"capture_id",start.at("capture").at("id")}};
+        const auto until = Clock::now() + 26s;
+        while (Clock::now() < until) {
+            std::this_thread::sleep_for(100ms);
+            auto receipt = rpc("captures/get", args).at("capture");
+            if (receipt.at("phase") == "ended") return receipt;
+        }
+        throw std::runtime_error("no terminal capture receipt");
+    };
+    const auto slow = observe("test-slow");
+    check(slow.at("reason") == "deadline" && slow.at("coverage_state") == "observed" &&
+          std::stoull(slow.at("deadline_ns").get<std::string>()) -
+          std::stoull(slow.at("begin_earliest_ns").get<std::string>()) == 100000000 &&
+          !slow.contains("failure_reason"), "slow startup consumed sampling window: " + slow.dump());
+    for (const auto& [name, reason] : {std::pair{"test-reject","arm_failed"},
+                                      std::pair{"test-timeout","start_timeout"}}) {
+        const auto failure = observe(name);
+        check(failure.at("reason") == "attach_failed" && failure.value("failure_reason","") == reason &&
+              failure.at("coverage_state") == "unobserved" && failure.at("released") == true &&
+              failure.at("begin_latest_ns").is_null(), "wrong start failure: " + failure.dump());
+    }
+}
+
 void run(const std::string& work) {
+    for (const auto* name : {"test-slow", "test-reject", "test-timeout"})
+        joblens::capture::PresetRegistration(name, {{"test/v1","sample"}}, testFactory);
     std::filesystem::create_directory(work);
     socket_path = work + "/rpc.sock";
     profile_dir = work + "/profile";
     const auto config = work + "/config.yaml";
     std::ofstream(config) << R"(
 lens_config: {max_collector_threads: 3}
+point_capture:
+  enabled: true
+  presets:
+    test-slow: {params: {mode: slow}}
+    test-reject: {params: {mode: reject}}
+    test-timeout: {params: {mode: timeout}}
 writers_config:
   enable_writer_perf: false
   writers: [{name: profile, type: TestStreamWriter, config: profile_cfg}]
@@ -300,6 +369,7 @@ pressure_cfg: {auto_start: false, outputs: {binary: [profile]}}
     check(registry.addJob(job), "register fixture with verified manager");
     const auto original = rpc("jobs/get", get_args);
     const std::string execution = original.at("execution_id");
+    capture_start_cases(execution);
     check(!execution.empty() && !rpc("jobs/get", {{"JobID", "71"}}).contains("execution_id"), "opt-in identity shape");
     json params{{"JobID", "71"}, {"execution_id", execution}, {"collector_name", "alpha"}, {"format", "ndjson"}};
     check(rpc("streams/open", {{"JobID", 71}}).at("code") == "invalid_request", "strict stream arguments");
