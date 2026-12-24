@@ -523,6 +523,26 @@ def test_follow_never_forwards_an_unverified_page_or_sequence(follower):
     _expect_error(reply, 503, "rpc_unavailable")
 
 
+def test_follow_covers_slow_start_and_full_minute_capture(follower, monkeypatch):
+    _, core, open_stream = follower
+    now = 0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def records(*args, **kwargs):
+        phase = "pending" if now < 19 else "running" if now < 79 else "ended"
+        return _page(0, phase=phase)
+
+    monkeypatch.setattr(point_capture, "monotonic", lambda: now)
+    monkeypatch.setattr(point_capture, "sleep", sleep)
+    core.side_effect = records
+    reply, _ = open_stream()
+    frames = list(_lines(reply))
+    assert frames[-1]["type"] == "end" and frames[-1]["capture"]["phase"] == "ended"
+
+
 def test_follow_idle_heartbeats_and_absolute_budget_without_renewing_capture(follower, monkeypatch):
     _, core, open_stream = follower
     core.return_value = _page(0, phase="pending")
