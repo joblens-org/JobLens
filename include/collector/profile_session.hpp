@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -26,9 +27,21 @@ constexpr uint64_t producer_loss = 1ULL << 16;
 constexpr uint64_t open_interval = 1ULL << 17;
 constexpr uint64_t invalid_observation = 1ULL << 18;
 
+// A pre-arm census is context for a capture, not a stack or a duration.
+struct OffCpuStart {
+    uint64_t begin_ns = 0, end_ns = 0;
+    unsigned runnable = 0, sleeping = 0, uninterruptible = 0, other = 0;
+    bool complete = true;
+
+    bool ambiguousEmpty() const noexcept {
+        return !complete || sleeping || uninterruptible || other;
+    }
+};
+
 class Producer {
 public:
     virtual ~Producer() = default;
+    virtual std::optional<OffCpuStart> offCpuStart() const noexcept { return std::nullopt; }
     virtual bool arm(uint64_t duration_ns) noexcept = 0;
     virtual Bounds bounds() const noexcept = 0;
     virtual bool valid() const noexcept = 0;

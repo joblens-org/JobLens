@@ -1,5 +1,29 @@
 # JobLens Changelog
 
+## v0.5.2 (2026-12-24)
+
+### Fixed
+
+- NewIO and FSMetadata now count only jobs selected for each collector. They validate syscall layouts against the running kernel to prevent incorrect accounting on kernels such as EL9.8. ([#37](https://github.com/joblens-org/JobLens/pull/37))
+- CPU profiles distinguish truncated stacks from exact fits, report unresolved frames and sample loss, and split large folded stacks across records. Point captures retain the correct target state after a normal stop. ([#38](https://github.com/joblens-org/JobLens/pull/38))
+- Slow probes have more time to start before timing out. Sampling still starts only after the probe is ready. Startup failures include a reason when available. ([#39](https://github.com/joblens-org/JobLens/pull/39))
+- File I/O summary captures drain samples without returning extra detail records that made valid summaries appear incomplete. ([#40](https://github.com/joblens-org/JobLens/pull/40))
+- Empty off-CPU captures report partial coverage when the pre-start scan found non-runnable threads or could not finish. The new `off_cpu_start` counts describe thread states, not a cause or duration of blocking. ([#41](https://github.com/joblens-org/JobLens/pull/41))
+
+### Changed
+
+- Reduce I/O and scheduler probe overhead. Disabling I/O process details also skips per-process and per-file counter updates in the kernel.
+- CPU profiles now retain up to 64 user and 32 kernel frames by default, configurable via `user_depth` and `kernel_depth`. Deeper stacks use more memory and reduce burst capacity; monitor `ring_full` under load.
+- The capture startup budget increases from 5 to 20 seconds. Trigger can follow a capture for up to 88 seconds.
+
+### Upgrade notes
+
+- Upgrade or roll back Core and its BPF objects together. Check kernel BTF, readable syscall tracefs formats, BPF task storage and typed fork tracepoint support before rollout. See [kernel compatibility](https://github.com/joblens-org/JobLens/blob/ver-0.5.2/doc/ebpf-kernel-compatibility.md).
+
+[Compare 0.5.1 with 0.5.2](https://github.com/joblens-org/JobLens/compare/ver-0.5.1...ver-0.5.2)
+
+---
+
 ## v0.5.1 (2026-12-21)
 
 ### Added
@@ -7,6 +31,15 @@
 - Add backward-compatible dynamic function and USDT count/span observations through the existing capture endpoint.
 - Add bounded dynamic target policy controls with configurable duration and function/module blacklists.
 - Add Condor and Slurm integration coverage for function count, USDT count, function wall spans, and USDT wall spans.
+- Add low-overhead evidence quality, coverage, release, identity and accounting fields across the active CPU/memory, flamegraph, point, span, file-I/O, filesystem metadata, NewIO, network and GPU collectors.
+- Add opt-in JobScope summaries for scheduler state, execution cgroup resources and block-I/O counters, with execution fencing and explicit unsupported/partial states.
+- Add NodeScope CPU, memory, block-device and network pressure summaries that expose node-only aggregates without job or process identity fields.
+- Add regression runners and develop-gate wiring for the new JobScope and NodeScope collectors.
+
+### Fixed
+
+- Keep new collector output compatible with FileWriter deployments by providing a text representation alongside document output.
+- Fail closed on stale or incomplete execution cgroup identity, malformed cgroup counters, malformed pressure input and non-authoritative process membership instead of fabricating zero-valued evidence.
 
 ## v0.5.0 (2026-12-15)
 

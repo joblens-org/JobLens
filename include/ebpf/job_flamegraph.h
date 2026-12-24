@@ -4,8 +4,9 @@
 #include <linux/bpf.h>
 #endif
 
-#define JF_USER_DEPTH 16
-#define JF_KERNEL_DEPTH 16
+/* Capture one additional frame to distinguish exact fits from truncation. */
+#define JF_USER_DEPTH 64
+#define JF_KERNEL_DEPTH 32
 #define JF_COMM_LEN 16
 #define JF_MAX_JOBS 64
 #define JF_MAX_MEMBERS 8192
@@ -27,8 +28,8 @@ struct jf_sample {
     __u16 user_frames;
     __u16 kernel_frames;
     char comm[JF_COMM_LEN];
-    struct bpf_stack_build_id user[JF_USER_DEPTH];
-    __u64 kernel[JF_KERNEL_DEPTH];
+    struct bpf_stack_build_id user[JF_USER_DEPTH + 1];
+    __u64 kernel[JF_KERNEL_DEPTH + 1];
 };
 
 /* Private ring ABI shared by the BPF object and its userspace collector.
@@ -66,6 +67,8 @@ struct jf_config {
     __u64 ns_per_tick;
     __u64 min_block_ns;
     __u64 block_gap_ns;
+    __u32 user_depth;
+    __u32 kernel_depth;
 };
 
 /* Zero mode leaves ordinary v1 collector admission unchanged. Timed captures

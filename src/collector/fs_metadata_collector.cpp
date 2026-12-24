@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License. */
 #include "collector/fs_metadata_collector.hpp"
+#include "collector/monitor_io_trace.hpp"
 #include "core/output_context.hpp"
 #include "core/collector_registry.hpp"
 #include "common/utils.hpp"
@@ -79,8 +80,9 @@ bool FSMetadataCollector::init_ebpf() {
     auto path = EbpfCommon::resolve_bpf_obj("fs_metadata.bpf.o");
     if (path.empty()) return false;
     // 复用共享 pinned pid2job / cgroup2job（对标 new_io）
-    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT);
-    if (!bpf_obj_) {
+    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT,
+                                               monitor_io::validateTracepoints);
+    if (!bpf_obj_ || !selection_.bind(bpf_obj_)) {
         spdlog::error("FSMetadataCollector: failed to load eBPF object from {}", path);
         return false;
     }
@@ -89,6 +91,7 @@ bool FSMetadataCollector::init_ebpf() {
 }
 
 void FSMetadataCollector::deinit_ebpf() {
+    selection_ = {};
     EbpfCommon::unload_bpf_obj(bpf_obj_, bpf_links_);
     bpf_obj_ = nullptr;
 }
@@ -115,12 +118,15 @@ void FSMetadataCollector::refresh_dump_cache_if_needed() {
         bpf_obj_, fs_meta_map_name, keys, values, 1024, &complete);
     dump_keys_ = std::move(keys);
     dump_vals_ = std::move(values);
+    dump_complete_ = complete;
     last_dump_time_ = complete ? now : steady_clock::time_point{};
 }
 
 JobFSMetaStat FSMetadataCollector::sample_job(const Job& job) {
     JobFSMetaStat result;
     result.job_id = job.JobID;
+    result.coverage_state = "observed";
+    result.data_quality = "observed";
 
     // pid2job / cgroup2job 由 JobRegistry + 内核 fork/exit hook 统一维护, 本处只读。
 
@@ -169,6 +175,10 @@ JobFSMetaStat FSMetadataCollector::sample_job(const Job& job) {
     // 2. 刷新周期缓存 + 按 Job 切片聚合进程（含短命进程）
     if (include_process_details) {
         refresh_dump_cache_if_needed();
+        if (!dump_complete_) {
+            result.coverage_state = "partial";
+            result.data_quality = "partial";
+        }
         for (size_t i = 0; i < dump_keys_.size(); ++i) {
             if (dump_keys_[i].job_id != job.JobID) continue;
             pid_t pid = static_cast<pid_t>(dump_keys_[i].pid);
@@ -191,6 +201,11 @@ JobFSMetaStat FSMetadataCollector::sample_job(const Job& job) {
             proc.ops[op] = oc;
             proc.metadata_ops_total += s.calls;
         }
+    }
+
+    if (result.job_metadata_ops_total == 0 && result.processes.empty() &&
+        result.coverage_state == "observed") {
+        result.coverage_state = "valid_zero";
     }
 
     // 3. 速率差分（Job 级 + 进程级各 op）
@@ -287,6 +302,8 @@ nlohmann::json FSMetadataCollector::to_document(const JobFSMetaStat& s) const {
     json j;
     j["job_id"] = s.job_id;
     j["collect_period"] = s.collect_period;
+    j["coverage_state"] = s.coverage_state;
+    j["data_quality"] = s.data_quality;
     j["job_metadata_ops_total"] = s.job_metadata_ops_total;
     j["job_metadata_ops_rate"] = s.job_metadata_ops_rate;
     j["job_ops"] = json::array();

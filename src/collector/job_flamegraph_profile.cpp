@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "collector/job_flamegraph_profile.hpp"
+#include "common/procfs.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -13,6 +14,66 @@
 #include <stdexcept>
 
 namespace joblens::flamegraph {
+capture::OffCpuStart scanInitialWaits(const VerifiedMembers& members, const std::string& proc_root)
+{
+    namespace fs = std::filesystem;
+    capture::OffCpuStart result;
+    // Bound even disappearing task entries. This runs once per off-CPU
+    // session on the capture worker, outside the registry/receipt locks.
+    constexpr unsigned max_tasks = 512;
+    unsigned visited = 0;
+    for (const auto& [pid, ticks] : members) {
+        if (!ticks || read_proc_start_ticks(proc_root, pid) != ticks) {
+            result.complete = false;
+            continue;
+        }
+        const auto root = (fs::path(proc_root) / std::to_string(pid) / "task").string();
+        std::error_code ec;
+        fs::directory_iterator it(root, ec), end;
+        bool leader = false;
+        capture::OffCpuStart local;
+        for (; !ec && it != end; it.increment(ec)) {
+            if (visited == max_tasks) {
+                result.complete = false;
+                break;
+            }
+            ++visited;
+            const auto name = it->path().filename().string();
+            int tid = 0;
+            const auto last = name.data() + name.size();
+            const auto parsed = std::from_chars(name.data(), last, tid);
+            if (parsed.ec != std::errc{} || parsed.ptr != last || tid <= 0) {
+                result.complete = false;
+                continue;
+            }
+            const auto stat = procfs_detail::read_stat_fields(root, tid);
+            if (!stat || stat->size() <= 19 || stat->front().size() != 1) {
+                result.complete = false;
+                continue;
+            }
+            leader |= static_cast<uint32_t>(tid) == pid;
+            switch (stat->front()[0]) {
+                case 'R': ++local.runnable; break;
+                case 'S': ++local.sleeping; break;
+                case 'D': ++local.uninterruptible; break;
+                default: ++local.other; break;
+            }
+        }
+        if (ec || !leader) result.complete = false;
+        // Do not carry counts from a recycled process into the receipt.
+        if (read_proc_start_ticks(proc_root, pid) != ticks) {
+            result.complete = false;
+            continue;
+        }
+        result.runnable += local.runnable;
+        result.sleeping += local.sleeping;
+        result.uninterruptible += local.uninterruptible;
+        result.other += local.other;
+    }
+    if (!visited) result.complete = false;
+    return result;
+}
+
 namespace {
 constexpr size_t max_rows = 64;
 constexpr uint64_t locator_grace_ns = 250000000;
@@ -84,6 +145,8 @@ Options Options::parse(const nlohmann::json& cfg)
     if (!cfg.is_object() || !cfg.contains("mode") || !cfg["mode"].is_string())
         throw std::invalid_argument("mode must be 'oncpu' or 'offcpu'");
     const auto& mode = cfg["mode"].get_ref<const std::string&>();
+    result.user_depth = bounded_option(cfg, "user_depth", result.user_depth, 1, JF_USER_DEPTH);
+    result.kernel_depth = bounded_option(cfg, "kernel_depth", result.kernel_depth, 1, JF_KERNEL_DEPTH);
     if (mode == "oncpu") {
         if (cfg.contains("min_block_us") || cfg.contains("max_offcpu_per_cpu") || cfg.contains("pending_limit"))
             throw std::invalid_argument("offcpu options are not valid in oncpu mode");
@@ -252,6 +315,28 @@ nlohmann::json Snapshot::frameRefs() const
     return refs;
 }
 
+std::vector<Snapshot> Snapshot::parts() const
+{
+    // Keep every folded row. Metadata is shared by the parts, loss counters
+    // belong to the reporting interval and must only be counted once.
+    std::vector<Snapshot> result(1);
+    result.front().observed = observed;
+    result.front().total_weight = result.front().clipped_weight = clipped_weight;
+    size_t bytes = 0;
+    for (const auto& [stack, weight] : stacks) {
+        const auto cost = nlohmann::json(stack).dump().size() + 24;
+        if (result.back().stacks.size() == max_rows || bytes + cost > 58 * 1024) {
+            result.emplace_back();
+            result.back().observed = observed;
+            bytes = 0;
+        }
+        result.back().stacks.emplace(stack, weight);
+        result.back().total_weight += weight;
+        bytes += cost;
+    }
+    return result;
+}
+
 void Windows::bind(uint64_t job, uint64_t cookie, uint64_t member_epoch)
 {
     if (!job || !cookie || !member_epoch) { erase(job); return; }
@@ -271,8 +356,9 @@ bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
     jf_ring_sample record;
     std::memcpy(&record, bytes, sizeof(record)); // allow a byte-aligned source
     const auto& event = record.sample;
-    if (!event.weight || !event.tgid || event.user_frames > JF_USER_DEPTH ||
-        event.kernel_frames > JF_KERNEL_DEPTH) return false;
+    if (!event.weight || !event.tgid || event.user_frames > options_.user_depth + 1 ||
+        event.kernel_frames > options_.kernel_depth + 1 || event.user_frames > JF_USER_DEPTH + 1 ||
+        event.kernel_frames > JF_KERNEL_DEPTH + 1) return false;
     auto selected = bindings_.find(event.job_id);
     if (selected == bindings_.end() || selected->second.cookie != event.cookie ||
         selected->second.epoch != event.member_epoch) return false;
@@ -282,8 +368,16 @@ bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
                                                     terminator - event.comm : sizeof(event.comm)));
     const auto bare_name = stack.size();
     bool resolved = false;
-    for (size_t i = event.user_frames; i; --i) append_user_frame(stack, event.user[i - 1], resolved);
-    for (size_t i = event.kernel_frames; i; --i) {
+    const bool user_cut = event.user_frames > options_.user_depth;
+    const bool kernel_cut = event.kernel_frames > options_.kernel_depth;
+    bool unresolved_user = false;
+    for (size_t i = event.user_frames - user_cut; i; --i) {
+        const auto& frame = event.user[i - 1];
+        unresolved_user |= frame.status == BPF_STACK_BUILD_ID_IP;
+        append_user_frame(stack, frame, resolved);
+    }
+    if (unresolved_user) ++window.unresolved_user_samples;
+    for (size_t i = event.kernel_frames - kernel_cut; i; --i) {
         if (!event.kernel[i - 1]) continue;
         const auto symbol = symbols.resolve(event.kernel[i - 1]);
         if (symbol.empty()) stack += ";[kernel-unresolved]";
@@ -295,11 +389,13 @@ bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
     }
     if (!resolved) ++window.unresolved_samples;
     if (stack.size() == bare_name) stack += ";[no-stack]";
-    if (event.user_frames == JF_USER_DEPTH || event.kernel_frames == JF_KERNEL_DEPTH)
+    if (user_cut) ++window.user_depth_exceeded;
+    if (kernel_cut) ++window.kernel_depth_exceeded;
+    if (user_cut || kernel_cut)
         ++window.stack_at_limit_samples;
     auto found = window.stacks.find(stack);
     if (found != window.stacks.end()) found->second = add_weight(found->second, event.weight);
-    else if (window.stacks.size() < max_rows) window.stacks.emplace(std::move(stack), event.weight);
+    else if (window.stacks.size() < rows_) window.stacks.emplace(std::move(stack), event.weight);
     else window.clipped_weight = add_weight(window.clipped_weight, event.weight);
 
     // Clipped stacks also contribute to the snapshot. Keep the legacy weight

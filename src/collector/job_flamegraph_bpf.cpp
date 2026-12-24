@@ -218,7 +218,10 @@ KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
         p.ctl = static_cast<jf_session_control*>(address);
     }
     const jf_config cfg{ns_per_tick, options.min_block_us * 1000ULL,
-                        1000000000ULL / options.max_offcpu_per_cpu};
+                        1000000000ULL / options.max_offcpu_per_cpu, options.user_depth, options.kernel_depth};
+    if (bpf_map__value_size(map_required(obj, "jf_cfg")) != sizeof(cfg) ||
+        bpf_map__value_size(map_required(obj, "jf_scratch")) != sizeof(jf_sample))
+        throw std::runtime_error("incompatible flamegraph object; upgrade Core and BPF together");
     check(bpf_map_update_elem(map_fd("jf_cfg"), &zero, &cfg, BPF_ANY), "set sampler config");
     p.ring.reset(ring_buffer__new(map_fd("jf_ring"), callback, context, nullptr));
     if (!p.ring) fail(errno, "map private profiling ring");

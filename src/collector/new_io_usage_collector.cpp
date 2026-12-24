@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License. */
 #include "collector/new_io_usage_collector.hpp"
+#include "collector/monitor_io_trace.hpp"
 #include "core/output_context.hpp"
 #include "common/mountinfo_utils.hpp"
 #include "common/procfs.hpp"
@@ -140,13 +141,15 @@ bool NewIOUsageCollector::init(const json& cfg, CollectorInitContext& /*context*
 bool NewIOUsageCollector::init_ebpf(){
     auto path = EbpfCommon::resolve_bpf_obj("job_io_new.bpf.o");
     if (path.empty()) return false;
-    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT);
+    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT,
+                                               monitor_io::validateTracepoints);
     spdlog::info("NewIOUsageCollector: eBPF load completed loaded={} links={}",
                  bpf_obj_ != nullptr, bpf_links_.size());
-    return bpf_obj_ != nullptr;
+    return bpf_obj_ && selection_.bind(bpf_obj_);
 }
 
 void NewIOUsageCollector::deinit_ebpf(){
+    selection_ = {};
     EbpfCommon::unload_bpf_obj(bpf_obj_, bpf_links_);
 }
 
@@ -270,6 +273,9 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
         result.job_total.write_mean = js->write_mean;
         result.job_total.read_variance = js->read_variance;
         result.job_total.write_variance = js->write_variance;
+    } else {
+        result.data_quality = "partial";
+        result.counter_state = "unavailable";
     }
 
     // 3. 时延直方图（64 桶 × 读/写 逐桶查询）
@@ -284,6 +290,8 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
 
     // 4. 刷新周期缓存 + 聚合进程/文件
     const bool fresh_dump = refresh_dump_cache_if_needed(force_dump);
+    result.window_state = fresh_dump ? "fresh" : (dump_cache_valid_ ? "cached" : "partial");
+    if (!dump_cache_valid_) result.data_quality = "partial";
     std::unordered_map<pid_t, bool> pid_liveness;
     // Only completed samples authorize deletion. Rebuild the cache before
     // aggregation if cleanup removed data returned by an earlier sample.
@@ -291,6 +299,7 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
     std::unordered_map<pid_t, std::optional<MountInfoUtils::MountTable>> mount_tables;
     std::unordered_map<pid_t, DeadFds> dead_snapshots;
     IoAggregationStatus io_status;
+    bool file_identity_partial = false;
     for (const auto i : dump_index_.entries(job.JobID)){
         pid_t pid = static_cast<pid_t>(dump_keys_[i].pid);
         auto [alive_it, inserted] = pid_liveness.try_emplace(pid, false);
@@ -329,8 +338,8 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
                         if (auto mount_entry = MountInfoUtils::resolve(*mount_table_it->second, path)) {
                             mount_point = mount_entry->mount_point;
                             fs_type = mount_entry->fs_type;
-                        }
-                    }
+                        } else file_identity_partial = true;
+                    } else file_identity_partial = true;
                     const auto file_key = make_file_identity_key(mount_point, fs_type, path);
                     auto& finfo = result.files[file_key];
                     finfo.path = path;
@@ -342,10 +351,14 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
                     pfinfo.alive = true;
                     merge_rw_stat_into_io(pfinfo.io, s, io_status);
                 }
+            } else {
+                file_identity_partial = true;
             }
         }
     }
     if (io_status.needs_warning()){
+        result.data_quality = "partial";
+        result.counter_state = "saturated_or_invalid";
         spdlog::warn(
             "NewIOUsageCollector: invalid or saturated fd aggregate while collecting job_id={} invalid_m2={} count_saturated={} mean_saturated={} m2_saturated={} byte_saturated={}",
             job.JobID,
@@ -368,10 +381,19 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
         result.collect_period = period;
         auto it_io = last_job_io_.find(job.JobID);
         if (it_io != last_job_io_.end() && period > 0){
+            bool reset = false;
+            reset = result.job_total.rchar < it_io->second.rchar ||
+                result.job_total.wchar < it_io->second.wchar ||
+                result.job_total.syscr < it_io->second.syscr ||
+                result.job_total.syscw < it_io->second.syscw;
             result.job_total.rchar_speed = (result.job_total.rchar >= it_io->second.rchar)
                 ? (result.job_total.rchar - it_io->second.rchar) / period : 0;
             result.job_total.wchar_speed = (result.job_total.wchar >= it_io->second.wchar)
                 ? (result.job_total.wchar - it_io->second.wchar) / period : 0;
+            if (reset) {
+                result.data_quality = "partial";
+                result.counter_state = "reset";
+            }
         }
 
         if (period > 0){
@@ -433,6 +455,10 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
     last_proc_io_[job.JobID] = std::move(process_snapshot);
     last_file_io_[job.JobID] = std::move(file_snapshot);
     last_file_proc_io_[job.JobID] = std::move(file_process_snapshot);
+    if (file_identity_partial) {
+        result.data_quality = "partial";
+        result.file_identity_state = "partial";
+    }
     if (!pid_liveness.empty()) {
         auto& job_known_pids = known_pids_[job.JobID];
         for (const auto& [pid, alive] : pid_liveness) {
@@ -459,6 +485,10 @@ nlohmann::json NewIOUsageCollector::to_document(const JobIOStat& s) const {
     nlohmann::json j;
     j["job_id"] = s.job_id;
     j["collect_period"] = s.collect_period;
+    j["data_quality"] = s.data_quality;
+    j["window_state"] = s.window_state;
+    j["counter_state"] = s.counter_state;
+    j["file_identity_state"] = s.file_identity_state;
     j["job_total"] = io_counters_to_json(s.job_total);
     j["job_latency"] = {
         {"read_hist", std::vector<u64>(std::begin(s.job_latency.read_hist), std::end(s.job_latency.read_hist))},

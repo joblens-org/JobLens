@@ -28,6 +28,9 @@ checks:
   - {id: core.new-io-cache, kind: core_runner, layer: [function, module], target: tests/integration/run_new_io_cache_test.sh, when: [always]}
   - {id: core.power-cache, kind: core_runner, layer: [function, module], target: tests/integration/run_power_cache_test.sh, when: [always]}
   - {id: core.job-flamegraph-profile, kind: core_runner, layer: [function], target: tests/integration/run_job_flamegraph_profile_test.sh, when: [always]}
+  - {id: core.job-summary-collectors, kind: core_runner, layer: [function, module], target: tests/integration/run_job_summary_collectors_test.sh, when: [always]}
+  - {id: core.job-block-io-collector, kind: core_runner, layer: [function, module], target: tests/integration/run_job_block_io_collector_test.sh, when: [always]}
+  - {id: core.node-pressure-collectors, kind: core_runner, layer: [function, module], target: tests/integration/run_node_pressure_collectors_test.sh, when: [always]}
   - {id: vm.manual, kind: vm_preset, layer: [vm], target: alm9-manual-trigger, when: [always]}
   - {id: vm.auto, kind: vm_preset, layer: [vm], target: alm9-default, when: [always]}
   - {id: vm.rules, kind: vm_preset, layer: [vm], target: alm9-rule-engine, when: [rules]}

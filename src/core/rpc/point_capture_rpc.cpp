@@ -25,6 +25,9 @@ using joblens::profile::Error;
 using ::profile::monotonicNs;
 
 constexpr uint64_t second = 1000000000ULL;
+// Large hosts can spend several seconds installing per-CPU probes. The
+// observation window starts only after admission, never at enqueue time.
+constexpr uint64_t start_budget_ns = 20 * second;
 constexpr uint64_t ttl_ns = 300 * second;
 constexpr uint64_t drain_ns = second / 2;
 constexpr size_t max_active = 4;
@@ -94,26 +97,46 @@ struct Row {
     uint64_t cutoff = 0, finalize_by = 0, finished = 0;
     bool released = false, tail = false, log_incomplete = false;
     const char* reason = "";  // only static strings; revocation must not allocate
+    const char* failure_reason = nullptr;
     uint64_t faults = 0;
     std::vector<json> records;
+    std::optional<OffCpuStart> off_cpu_start;
     std::unique_ptr<Producer> probe;
     // Worker-only fields.
     std::optional<Job> frozen;
     uint64_t next_report = 0, next_check = 0;
 };
 
-json receipt(const Row& r) {
+json baseReceipt(const Row& r) {
     const auto ns = [](uint64_t n) -> json { return n ? json(std::to_string(n)) : json(nullptr); };
     const std::string_view reason = r.reason;
     const char* quality = r.phase != Phase::Done ? "pending" : !r.started ? "unobserved" :
         r.tail && r.released && !r.faults && (reason == "deadline" || reason == "stopped") ? "observed" : "partial";
-    return {{"id",r.id}, {"JobID",std::to_string(r.job)}, {"execution_id",r.execution},
+    json result{{"id",r.id}, {"JobID",std::to_string(r.job)}, {"execution_id",r.execution},
             {"preset",r.preset}, {"dynamic",r.dynamic}, {"phase",stateName(r.phase)}, {"clock","CLOCK_MONOTONIC"},
             {"begin_earliest_ns",ns(r.first)}, {"begin_latest_ns",ns(r.started)},
             {"deadline_ns",ns(r.deadline)}, {"stop_bound_ns",ns(r.cutoff)},
             {"reason",r.reason}, {"coverage_state",quality}, {"tail_complete",r.tail},
             {"released",r.released}, {"kernel_quality_flags",std::to_string(r.faults)},
             {"last_seq",std::to_string(r.records.size())}};
+    if (r.failure_reason) result["failure_reason"] = r.failure_reason;
+    return result;
+}
+
+json receipt(const Row& r) {
+    auto result = baseReceipt(r);
+    if (!r.off_cpu_start) return result;
+    const auto& s = *r.off_cpu_start;
+    result["off_cpu_start"] = {
+        {"begin_ns", std::to_string(s.begin_ns)}, {"end_ns", std::to_string(s.end_ns)},
+        {"complete", s.complete}, {"runnable", s.runnable}, {"sleeping", s.sleeping},
+        {"uninterruptible", s.uninterruptible}, {"other", s.other}
+    };
+    // A clean drain covers admitted intervals only. A sleep already in
+    // progress can have no matching switch-out in this session.
+    if (r.records.empty() && s.ambiguousEmpty() && result.at("coverage_state") == "observed")
+        result["coverage_state"] = "partial";
+    return result;
 }
 
 } // namespace
@@ -329,25 +352,62 @@ private:
         return factory(job, ++generation_);
     }
 
+    // Log before tearing down the local probe: detaching links can itself
+    // take seconds. Only fixed codes, never exception text, cross the RPC.
+    void failStart(Row& r, const char* code, const char* stage, const char* detail) {
+        const auto now = monotonicNs();
+        {
+            std::lock_guard lock(mu_);
+            if (r.phase != Phase::Pending) return;  // stop or retirement won
+            r.failure_reason = code;
+            stopAdmission(r, "attach_failed");
+        }
+        spdlog::warn("Profile capture {} ({}): {} stage={} elapsed_ms={} budget_ms={} detail={}",
+                     r.id, r.preset, code, stage, now >= r.queued ? (now - r.queued) / 1000000 : 0,
+                     start_budget_ns / 1000000, detail);
+    }
+
     void prepare(Row& r) {
-        if (monotonicNs() >= r.queued + 5 * second) throw ::profile::CaptureError("timeout","start timed out");
+        const auto expires = r.queued + start_budget_ns;
+        if (monotonicNs() >= expires)
+            return failStart(r, "start_timeout", "queue", "start budget exhausted");
         const auto record = registry_.jobRecord(r.job);
         const auto expected = record ? registry_.verifiedProfileExecution(*record) : std::nullopt;
-        if (!expected || *expected != r.execution) throw ::profile::CaptureError("identity","execution changed");
+        if (!expected || *expected != r.execution)
+            return failStart(r, expected ? "execution_mismatch" : "execution_unverified",
+                             "verify", "execution changed or unavailable");
         auto probe = makeProducer(r, record->job);
-        if (!probe) throw ::profile::CaptureError("not_bound", "preset returned no producer");
+        if (!probe) return failStart(r, "probe_setup_failed", "prepare", "preset returned no producer");
         r.frozen = record->job;
+        const char* failure = nullptr;
         const auto armed = registry_.withProfileExecution({r.job,r.execution,r.preset}, [&] {
             std::lock_guard lock(mu_);
-            if (done_ || r.phase != Phase::Pending || monotonicNs() >= r.queued + 5 * second) return Error::Expired;
-            if (!probe->arm(r.duration)) return Error::Unavailable;
+            if (done_ || r.phase != Phase::Pending) return Error::Expired;
+            if (monotonicNs() >= expires) {
+                failure = "start_timeout";
+                return Error::Expired;
+            }
+            if (!probe->arm(r.duration)) {
+                failure = "arm_failed";
+                return Error::Unavailable;
+            }
             const auto bounds = probe->bounds();
+            r.off_cpu_start = probe->offCpuStart();
             r.first = bounds.earliest; r.started = bounds.latest; r.deadline = bounds.deadline;
             r.next_report = r.started + second; r.next_check = r.started + second / 4;
             r.probe = std::move(probe); r.phase = Phase::Running;
             return Error::None;
         }, &*r.frozen);
-        if (armed != Error::None) throw ::profile::CaptureError("not_bound","capture did not arm under the execution fence");
+        if (armed != Error::None) {
+            if (!failure) {
+                if (armed == Error::Unavailable) failure = "registry_unavailable";
+                else if (armed == Error::ExecutionMismatch) failure = "execution_mismatch";
+                else failure = "execution_unverified";
+            }
+            return failStart(r, failure, "arm", joblens::profile::to_string(armed));
+        }
+        spdlog::info("Profile capture {} ({}) armed: startup_ms={} duration_ms={}",
+                     r.id, r.preset, (r.started - r.queued) / 1000000, r.duration / 1000000);
     }
 
     bool append(Row& r, Batch& batch) {
@@ -408,7 +468,11 @@ private:
             phase = r.phase; probe = r.probe.get(); cutoff = r.cutoff; limit = r.finalize_by;
         }
         if (phase == Phase::Done) return;
-        if (phase == Phase::Pending) { prepare(r); return; }
+        if (phase == Phase::Pending) {
+            prepare(r);
+            if (!r.started) finish(r, false);
+            return;
+        }
         const auto now = monotonicNs();
         if (phase == Phase::Running) {
             const char* reason = nullptr;
@@ -454,11 +518,13 @@ private:
             for (auto& r : work) {
                 try { tick(*r); }
                 catch (const std::exception& error) {
-                    spdlog::warn("Profile capture {} ({}): {}", r->id, r->preset, error.what());
-                    {
+                    if (!r->started) {
+                        failStart(*r, "probe_setup_failed", "prepare", error.what());
+                    } else {
+                        spdlog::warn("Profile capture {} ({}): {}", r->id, r->preset, error.what());
                         std::lock_guard lock(mu_);
-                        if (r->phase != Phase::Stopping) stopAdmission(*r, r->started ? "counter_read_failed" : "attach_failed");
-                        else if (r->started) r->reason = "counter_read_failed";  // Never move a published stop bound.
+                        if (r->phase != Phase::Stopping) stopAdmission(*r, "counter_read_failed");
+                        else r->reason = "counter_read_failed";  // Never move a published stop bound.
                     }
                     finish(*r,false);
                 }

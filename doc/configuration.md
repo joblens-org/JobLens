@@ -291,6 +291,36 @@ net_sys_collector_config:
   auto_start: true     # System‑level collector automatically starts running at startup
 ```
 
+The built-in NodeScope pressure summaries are periodic system collectors and
+never emit process, job, cgroup, or socket identity data:
+
+| Collector Type | Sources | Output |
+|----------------|---------|--------|
+| `NodeCPUPressureCollector` | `/proc/stat`, `/proc/pressure/cpu` | Node CPU counters, utilization delta, and PSI pressure |
+| `NodeMemoryPressureCollector` | `/proc/meminfo`, `/proc/pressure/memory` | Node memory totals/availability and PSI pressure |
+| `NodeBlockPressureCollector` | `/proc/diskstats`, `/proc/pressure/io` | Per-device and node block counters, queue depth, and PSI pressure |
+| `NodeNetworkPressureCollector` | `/proc/net/dev`, `/proc/net/snmp` | Per-interface and node byte/packet/error/drop counters |
+
+Each document contains `scope: node`, hostname/boot identity, a monotonic
+observation `window`, and `data_quality`/`quality`. Optional kernel PSI files
+are reported as `partial` or `unsupported` when unavailable; missing rates on
+the first cumulative-counter sample are marked `rate_quality: unobserved`
+instead of being emitted as zero. Add an instance to
+`collectors_config.collectors` with `auto_start: true` in its config section,
+for example:
+
+```yaml
+    - {name: node_cpu_pressure, type: NodeCPUPressureCollector, config: node_cpu_pressure_config}
+    - {name: node_memory_pressure, type: NodeMemoryPressureCollector, config: node_memory_pressure_config}
+    - {name: node_block_pressure, type: NodeBlockPressureCollector, config: node_block_pressure_config}
+    - {name: node_network_pressure, type: NodeNetworkPressureCollector, config: node_network_pressure_config}
+
+node_cpu_pressure_config: {freq: 1, auto_start: true}
+node_memory_pressure_config: {freq: 1, auto_start: true}
+node_block_pressure_config: {freq: 1, auto_start: true}
+node_network_pressure_config: {freq: 1, auto_start: true}
+```
+
 ### Collector‑Specific `init()` JSON Configuration Parameters
 
 The collector's `init(json_cfg)` method receives a JSON object converted from the YAML config node. Below are the keys recognized by each collector:
@@ -309,6 +339,9 @@ The collector's `init(json_cfg)` method receives a JSON object converted from th
 | **GPUUsageCollector** | `summary` | string | When `"true"`, aggregates GPU usage data across all processes | `gpu_usage_collector.cpp:162` |
 | | `freq` | double | Additionally read in `init()`: used to calculate GPU cache refresh interval (`1.0 / (freq * 1.5)`). This is in addition to the scheduler-level `freq`. | `gpu_usage_collector.cpp:156-197` |
 | **TaskstatsCollector** | *(none)* | — | No init config parameters. Uses Linux taskstats netlink interface. **Note**: partially implemented — the collector returns `Skipped` and produces no output until taskstats sampling is implemented. | `taskstats_collector.cpp:44-47` |
+| **JobSchedStateCollector** | `summary` | bool/string | Summary mode (the only supported mode; per-member detail is never emitted). | `job_sched_state_collector.cpp` |
+| | `proc_root` | string | Procfs root (default `/proc`; fixture-only override). Emits a JobScope scheduler summary from the bound member identities and reports `unsupported`/`unobserved` when no member can be bound. | `job_sched_state_collector.cpp` |
+| **JobCgroupResourceCollector** | *(none)* | — | Reads only the bound execution cgroup v2 `cpu.stat`, `memory.*` and `io.stat`; it never falls back to node-wide aggregation. Missing or stale scope evidence is reported as `unsupported`/`unobserved`. | `job_cgroup_resource_collector.cpp` |
 | **FSMetadataCollector** | `include_process_details` | string | When `"true"` (default), emits a Job aggregate plus per-process detail. When `"false"`, emits the Job aggregate only. | `fs_metadata_collector.cpp:64` |
 | | `freq` | double | Scheduler-level sampling frequency (Hz), parsed by `CollectorScheduler`, not by FSMetadataCollector `init()`. Recommended: 1 Hz for metadata workloads | `collector_scheduler.cpp` |
 | **NewIOUsageCollector** | `include_process_details` | string | When `"true"` (default), emits Job aggregate plus per-process and per-file detail. When `"false"`, emits the Job aggregate only (empty `processes`/`files`), significantly reducing output volume for jobs with many open file handles. | `new_io_usage_collector.cpp:116` |
@@ -332,6 +365,28 @@ The collector's `init(json_cfg)` method receives a JSON object converted from th
   carry the CPU of children that were already reaped, which is otherwise lost
   when a short-lived child exits between two samples. `cpuPercent` includes it.
 
+**I/O selection**: NewIOUsageCollector and FSMetadataCollector each track only
+jobs bound to that instance. PID/cgroup attribution alone does not enable
+accounting. Hooks remain node-wide while an instance is running. Calls spanning
+a detach/re-attach are excluded. Re-attaching to the same live instance resumes
+its cumulative counters without counting the detached interval.
+
+The syscall probes use BPF task-local storage (including from tracepoints).
+They allocate a slot on a selected thread's first matching call and reuse it
+across CPU migrations. Unselected calls do not allocate a slot. A previously
+selected thread can retain an idle slot until thread exit or map destruction.
+The fork tracker requires the typed `sched_process_fork` BTF tracepoint.
+Child identity changes in the kernel immediately; the userspace notification
+reader waits 2 ms after readiness to batch bursts. This is not a delivery
+deadline. Check feature support on the running kernel before rollout.
+
+Both I/O monitors require kernel BTF and readable named syscall formats under
+`/sys/kernel/tracing/events/syscalls` or the debugfs tracing mount. At startup
+they compare the format of each probe with the target kernel's
+`syscall_trace_enter` and `syscall_trace_exit` types. A missing format or
+incompatible field prevents that collector from initializing; do not interpret
+the missing measurements as zero. See the [kernel compatibility audit](ebpf-kernel-compatibility.md).
+
 **FSMetadataCollector Notes**:
 - Generic filesystem metadata pressure collector capturing open/close/stat/readdir/rename/unlink/xattr/fsync operations
 - Always eBPF-backed: the collector initializes eBPF internally and has no `use_ebpf` switch
@@ -353,7 +408,8 @@ access. Per-fd `path`/`mount_point` are emitted only when
 - Generic I/O accounting collector at the VFS syscall layer (rchar/wchar semantics), always eBPF-backed with no `use_ebpf` switch
 - Output dimensions: Job-level totals (`job_total`), read/write latency histograms, per-process detail (including short-lived processes), and per-file detail with per-process breakdown — the latter two only when `include_process_details=true`
 - `include_process_details=false` also skips fd→path resolution (mountinfo/readlink/stat), the dominant user-space cost of the detail path
-- Short-lived process lifecycle tracking and `job_fd_stat` eBPF entry cleanup keep running regardless of this switch; disabling details does not cause eBPF map growth
+- With details disabled, the I/O probes skip per-process and per-FD updates in
+  the kernel. Job totals and latency buckets still include short-lived processes.
 
 ---
 

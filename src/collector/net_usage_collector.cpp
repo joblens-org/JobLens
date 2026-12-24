@@ -365,6 +365,7 @@ struct NamespaceSockets {
     std::unordered_set<uint64_t> inodes;
     std::vector<Connection> connections;
     std::unordered_map<uint64_t, std::vector<size_t>> inode_to_connections;
+    bool complete = true;
 };
 
 namespace {
@@ -497,11 +498,16 @@ int NetUsageCollector::query_single_tcp(Connection& conn) {
             auto& state = connection_state_dict[conn.hash];
             auto now = std::chrono::steady_clock::now();
             double seconds = std::chrono::duration_cast<std::chrono::duration<double>>(now - state.last_time).count();
+            conn.baseline_state = state.observed ? "observed" : "initial";
+            conn.state_transition = !state.observed ? "initial" :
+                (state.state == conn.state ? "unchanged" : "changed");
             conn.send_rate = SafeRate(conn.sent, state.sent, seconds);
             conn.recv_rate = SafeRate(conn.recv, state.recv, seconds);
             state.last_time = now;
             state.sent = conn.sent;
             state.recv = conn.recv;
+            state.state = conn.state;
+            state.observed = true;
         }
     }
     return 0;
@@ -536,6 +542,9 @@ bool NetUsageCollector::init(const nlohmann::json& cfg, CollectorInitContext& /*
 
 
 std::vector<NetInfo> NetUsageCollector::sample_job(const Job& job) {
+    const auto observed_begin_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
     if (netlink_requested && !netlink_inited) init_netlink();
     std::vector<NetInfo> all;
     Connection summary_conn;
@@ -580,11 +589,15 @@ std::vector<NetInfo> NetUsageCollector::sample_job(const Job& job) {
             for (pid_t pid : snapshot.readers) {
                 const auto begin = snapshot.connections.size();
                 if (!ReadProcNetFile(pid, table.name, table.proto, table.v6,
-                                     snapshot.inodes, snapshot.connections)) continue;
+                                     snapshot.inodes, snapshot.connections)) {
+                    snapshot.complete = false;
+                    continue;
+                }
                 if (!verify_namespace || NetworkNamespaceKey(pid) == snapshot.key) break;
                 // A reader can move namespaces after grouping. Discard that
                 // table and let a stable reader supply the original namespace.
                 snapshot.connections.resize(begin);
+                snapshot.complete = false;
             }
         }
         for (size_t i = 0; i < snapshot.connections.size(); ++i) {
@@ -595,9 +608,11 @@ std::vector<NetInfo> NetUsageCollector::sample_job(const Job& job) {
     }
 
     for (const auto& process : processes) {
-        NetInfo info{process.pid, {}};
+        NetInfo info{process.pid, {}, {}, observed_begin_ns, 0, "unknown"};
         if (!process.inode_to_fd.empty()) {
             const auto& snapshot = namespaces[process.namespace_index];
+            info.namespace_key = snapshot.key;
+            info.data_quality = snapshot.complete ? "observed" : "partial";
             std::vector<size_t> entries;
             for (const auto& [inode, fd] : process.inode_to_fd) {
                 const auto found = snapshot.inode_to_connections.find(inode);
@@ -610,8 +625,18 @@ std::vector<NetInfo> NetUsageCollector::sample_job(const Job& job) {
             for (const auto index : entries) {
                 auto c = snapshot.connections[index];
                 c.fd = process.inode_to_fd.at(c.inode);
+                c.identity_quality = snapshot.key.rfind("pid:", 0) == 0 ?
+                    "pid_scoped" : "netns_inode";
+                if (!netlink_inited && c.proto == L4Proto::TCP) {
+                    c.baseline_state = "not_collected";
+                    c.state_transition = "not_collected";
+                } else if (c.proto == L4Proto::UDP) {
+                    c.baseline_state = "not_applicable";
+                    c.state_transition = "not_applicable";
+                }
                 info.connections.push_back(std::move(c));
             }
+            if (snapshot.complete && info.connections.empty()) info.data_quality = "valid_zero";
         }
         for (const auto& c : info.connections) {
             // Preserve the existing sum of process views, including shared
@@ -628,9 +653,19 @@ std::vector<NetInfo> NetUsageCollector::sample_job(const Job& job) {
 
         all.emplace_back(std::move(info));
     }
+    const auto observed_end_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    for (auto& info : all) info.observed_end_ns = observed_end_ns;
     if (summary) {
         NetInfo summary_info;
         summary_info.pid = 0;  // 表示汇总
+        summary_info.namespace_key = "summary";
+        summary_info.observed_begin_ns = observed_begin_ns;
+        summary_info.observed_end_ns = observed_end_ns;
+        summary_info.data_quality = std::any_of(all.begin(), all.end(),
+            [](const NetInfo& item) { return item.data_quality == "partial"; })
+            ? "partial" : "observed";
         summary_info.connections.push_back(std::move(summary_conn));
         all.push_back(std::move(summary_info));
     }
@@ -663,6 +698,12 @@ nlohmann::json NetUsageCollector::to_document(const std::vector<NetInfo>& infos)
     for (const auto& info : infos) {
         nlohmann::json j;
         j["pid"] = info.pid;
+        if (!info.namespace_key.empty()) j["namespace_key"] = info.namespace_key;
+        if (info.observed_begin_ns || info.observed_end_ns) {
+            j["observed_begin_ns"] = info.observed_begin_ns;
+            j["observed_end_ns"] = info.observed_end_ns;
+        }
+        if (info.data_quality != "unknown") j["data_quality"] = info.data_quality;
         j["connections"] = nlohmann::json::array();
         for (const auto& c : info.connections) {
             nlohmann::json cj;
@@ -686,6 +727,9 @@ nlohmann::json NetUsageCollector::to_document(const std::vector<NetInfo>& infos)
             cj["rto"]       = c.rto;
             cj["rtt"]       = c.rtt;
             cj["rtt_var"]   = c.rtt_var;
+            if (c.identity_quality != "unknown") cj["identity_quality"] = c.identity_quality;
+            if (c.baseline_state != "unknown") cj["baseline_state"] = c.baseline_state;
+            if (c.state_transition != "unknown") cj["state_transition"] = c.state_transition;
             cj["fd_path"]   = fd_to_path(info.pid, c.fd);
             j["connections"].push_back(std::move(cj));
         }

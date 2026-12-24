@@ -20,6 +20,7 @@
 #include "ebpf/profile_point.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bpf/libbpf.h>
 #include <fstream>
 #include <limits>
@@ -186,7 +187,7 @@ json targetFields(const PointOptions& options) {
             {"provider", usdt.marker.provider}, {"name", usdt.marker.name}};
 }
 
-json readCount(BpfCapture& probe, const PointOptions& options, const Window& w) {
+json readCount(BpfCapture& probe, const PointOptions& options, const Window& w, bool valid) {
     std::array<uint64_t, PROFILE_MAX_MEMBERS> totals{};
     for (const auto& cpu : probe.readBank<profile_point_stats>(w.bank)) {
         for (size_t i = 0; i < probe.members().size(); ++i) {
@@ -200,7 +201,15 @@ json readCount(BpfCapture& probe, const PointOptions& options, const Window& w) 
         groups.push_back({{"member", {{"tgid",p.pid}, {"start_ticks",std::to_string(p.start_ticks)}}},
                           {"hits",std::to_string(totals[i])}});
     }
+    const bool partial_members = [&probe] {
+        if (const auto* point = dynamic_cast<const PointProbe*>(&probe)) {
+            return std::find(point->covered.begin(), point->covered.end(), false) != point->covered.end();
+        }
+        return false;
+    }();
+    const auto target_state = !valid ? "failed" : partial_members ? "partial" : "observed";
     return {{"target", targetFields(options)},
+            {"target_state", target_state},
             {"groups", std::move(groups)}, {"window_seq",std::to_string(w.seq)},
             {"coverage_scope","verified_members_only"},
             {"kernel_quality_flags",std::to_string(probe.issues())},
@@ -211,13 +220,21 @@ class PointProducer final : public BankProducer {
 public:
     PointProducer(std::shared_ptr<BpfCapture> probe, PointOptions options)
         : BankProducer(std::move(probe)), options_(std::move(options)) {}
+    void revoke() noexcept override {
+        // finalWindow() requires a closed bank. Its post-revoke live bit
+        // describes admission, not the validity of the just-sealed samples.
+        valid_before_revoke_ = probe_->valid();
+        BankProducer::revoke();
+    }
     Batch readWindow(const std::optional<Window>& window, bool final) override {
         Batch out;
-        if (window) out.records.push_back(readCount(*probe_, options_, *window));
+        if (window) out.records.push_back(readCount(*probe_, options_, *window,
+                                                   final ? valid_before_revoke_.load() : probe_->valid()));
         out.finished = out.tail_complete = final && probe_->tailRead();
         return out;
     }
 private:
+    std::atomic<bool> valid_before_revoke_{false};
     PointOptions options_;
 };
 
@@ -280,6 +297,16 @@ CollectOutcome PointCountCollector::collect(const Job& job, OutputContext& outpu
         auto data = profile::record(schema, window.seq ? "summary" : "status", *view,
                                     get_name(), backend(*options_), window);
         data["target"] = target(*options_);
+        const auto targetState = [&] {
+            if (data.value("coverage_state", "") == "observed") return std::string("observed");
+            if (data.value("coverage_state", "") == "partial") return std::string("partial");
+            if (view->state == "observed") return std::string("observed");
+            if (view->state == "not_bound") return std::string("not_bound");
+            if (view->state == "unsupported") return std::string("unsupported");
+            if (view->state == "partial") return std::string("partial");
+            return std::string("failed");
+        }();
+        data["target_state"] = targetState;
         data["group_by"] = options_->group_by == GroupBy::Target ? "target" : "member";
         data["delivery"] = "unsampled";
         if (resolved) {
@@ -298,6 +325,7 @@ CollectOutcome PointCountCollector::collect(const Job& job, OutputContext& outpu
             data["groups"] = std::move(groups);
             if (resolved && std::find(resolved->covered.begin(), resolved->covered.end(), false) != resolved->covered.end()) {
                 data["coverage_state"] = "partial";
+                data["target_state"] = "partial";
                 data["coverage_scope"] = "attached_members_only";
                 data["reason"] = "target absent from one or more verified members";
                 // Do not emit an apparently whole-job aggregate for a subset.

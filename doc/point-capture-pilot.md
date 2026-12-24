@@ -214,6 +214,19 @@ before the request reaches Core.
 | `DELETE /captures/<id>` | Requests stop; poll the receipt until `phase: "ended"`. Does not delete results. |
 | `GET /captures/<id>/records?after_seq=0` | Returns one page from the same capture's append-only log. Advance after the final returned record and continue while `more` is true. `more: false` on a running capture does not mean collection is finished. |
 
+Core allows 20 seconds from enqueue to the final arm check, including queue
+time and probe preparation. Only an armed probe starts the requested
+`duration_ms` window. The budget prevents a late start; it does not interrupt
+a blocking kernel operation or cap cleanup time.
+
+An unobserved `reason: "attach_failed"` can include a fixed `failure_reason`:
+`start_timeout` (queue or setup exhausted the budget), `probe_setup_failed`
+(probe construction), `execution_unverified`, `execution_mismatch` (including
+changed membership), `registry_unavailable`, or `arm_failed` (probe refused
+activation). Older nodes omit this field. See the Core journal for stage,
+elapsed time and details. A stop or retirement during startup keeps its own
+reason. No startup failure is a measurement of zero activity.
+
 The kernel admission deadline is `CLOCK_MONOTONIC`. Registry retirement or a
 change to the bound member set revokes admission without waiting for a reader.
 A stopped or ended capture can be read by its own capture ID after the job exits. Reattach creates a separate
@@ -229,6 +242,27 @@ unfinished interval, and bit 18 an observation that could not be verified.
 A truncated, omitted, or unresolved sample can make coverage partial even if
 the remaining tail was drained. A censored interval is not synthesized as a
 completed span, call, or stack.
+
+### Off-CPU waits already in progress
+
+After a successful arm, `off-cpu` receipts also carry `off_cpu_start`. This
+is a single pre-arm scan of verified members' Linux thread states, **not**
+a synthetic sample. `begin_ns` and `end_ns` are decimal CLOCK_MONOTONIC
+timestamps for that scan, before the measurement window. `runnable` (R),
+`sleeping` (S), `uninterruptible` (D) and `other` are integer thread counts.
+The worker visits at most 512 task entries. Treat the counts as lower
+bounds on what was seen if `complete` is false (e.g. unreadable or
+disappearing tasks, a changed process identity or a truncated scan).
+Even a complete scan is not atomic: thread state may change before arm.
+
+A thread sleeping before the window has no recorded switch-out in that
+window. If the scan found non-runnable threads or was incomplete, an
+otherwise clean **empty** result is `partial`, even with flags 0 and a
+complete drain. Nonempty profiles retain the measured weights and normal
+coverage rules. A sleeping wrapper or idle thread need not be a bottleneck:
+the counts neither identify a cause nor prove continuous blocking. Check
+progress and CPU use before concluding the job is stuck. Older nodes may
+omit the field; absence is not evidence of zero sleepers.
 
 ## Read backlog, then follow
 
@@ -257,7 +291,7 @@ not start, stop, retain, or renew a capture.
 
 Follow is supported only by the packaged Trigger's verified Gunicorn 21.2.0
 single `gthread` worker with eight threads. It allows two concurrent follow
-readers (HTTP `429` on exhaustion), with a 75-second request budget, one-second
+readers (HTTP `429` on exhaustion), with an 88-second request budget, one-second
 internal RPC deadline, four-second idle heartbeat, and two-second socket write
 timeout. Those limits are separate from the capture's retention and deadline.
 This does not enable or require v1 streaming. No reverse-proxy integration is

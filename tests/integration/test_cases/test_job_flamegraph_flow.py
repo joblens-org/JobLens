@@ -255,11 +255,15 @@ class GraphLog:
         assert record['cluster_name'] == job['clusterName'] and record['cluster_tag'] == job['clusterTag']
         mode = record['collector']
         assert (record['mode'], record['unit']) == MODES[mode], record
+        assert record['coverage_state'] in {'observed', 'valid_zero', 'partial'}, record
         sample_id = record['sample_id']
         assert isinstance(sample_id, str) and sample_id and sample_id not in self.sample_ids, record
         self.sample_ids.add(sample_id)
         timestamp = record['timestamp_unix_ms']
         assert type(timestamp) is int and timestamp > 0, record
+        if 'observed_begin_ns' in record or 'observed_end_ns' in record:
+            assert {'observed_begin_ns', 'observed_end_ns'} <= record.keys(), record
+            assert int(record['observed_begin_ns']) <= int(record['observed_end_ns']), record
         for name in ('pending_full', 'ring_full', 'rate_limited'):
             counter = record['diagnostics'][name]
             assert type(counter) is int and counter >= 0, record

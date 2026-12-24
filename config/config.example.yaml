@@ -81,9 +81,33 @@ collectors_config:
     # - name: new_io_usage
     #   type: NewIOUsageCollector
     #   config: new_io_usage_config
+    # Controlled JobScope block I/O summary. It reads only the target execution
+    # cgroup's io.stat; block request issue/complete tracing is capability-gated
+    # and is reported as unsupported until a producer is installed.
+    # - {name: job_block_io, type: JobBlockIOCollector, config: job_block_io_config}
     # Optional job flamegraphs (select by instance name for specific jobs):
     # - {name: oncpu_flamegraph, type: JobFlamegraphCollector, config: oncpu_flamegraph_config}
     # - {name: offcpu_flamegraph, type: JobFlamegraphCollector, config: offcpu_flamegraph_config}
+    # Optional node-scoped low-cost pressure summaries. These never expose
+    # PID/UID/JobID/cgroup/socket identity; set auto_start in each config.
+    # - {name: node_cpu_pressure, type: NodeCPUPressureCollector, config: node_cpu_pressure_config}
+    # - {name: node_memory_pressure, type: NodeMemoryPressureCollector, config: node_memory_pressure_config}
+    # - {name: node_block_pressure, type: NodeBlockPressureCollector, config: node_block_pressure_config}
+    # - {name: node_network_pressure, type: NodeNetworkPressureCollector, config: node_network_pressure_config}
+
+# Example NodeScope configurations (uncomment collector instances above to use).
+# node_cpu_pressure_config: {freq: 1, auto_start: true}
+# node_memory_pressure_config: {freq: 1, auto_start: true}
+# node_block_pressure_config: {freq: 1, auto_start: true}
+# node_network_pressure_config: {freq: 1, auto_start: true}
+    # JobScope steady-state summaries (opt in per job):
+    # - {name: job_sched_state, type: JobSchedStateCollector, config: job_sched_state_config}
+    # - {name: job_cgroup_resource, type: JobCgroupResourceCollector, config: job_cgroup_resource_config}
+
+# job_block_io_config:
+#   freq: 1
+#   event_source: block_rq_issue_complete
+#   outputs: {document: [file_writer]}
 
 # oncpu_flamegraph_config:
 #   mode: oncpu
@@ -113,6 +137,11 @@ cpumem_collector_config:
   # Legacy form (mutually exclusive with 'outputs'); still accepted during migration:
   # use_writers:
   #   - file_writer
+
+# JobSchedStateCollector accepts proc_root only for fixture-backed tests; production uses /proc.
+# job_sched_state_config:
+#   proc_root: /proc
+# JobCgroupResourceCollector has no collector-specific parameters.
 
 # Only the taskstats document channel supplies a stream observation window.
 # The stream is closed by default; configuring it doesn't set job collection intent.
@@ -202,8 +231,8 @@ point_capture:
     on-cpu:
       enabled: false
       record: {schema: job_cpu_flamegraph/v1, kind: sample}
-      params: {mode: oncpu, sample_hz: 49}
+      params: {mode: oncpu, sample_hz: 49, user_depth: 64, kernel_depth: 32}
     off-cpu:
       enabled: false
       record: {schema: job_cpu_flamegraph/v1, kind: sample}
-      params: {mode: offcpu, min_block_us: 1000, max_offcpu_per_cpu: 200}
+      params: {mode: offcpu, min_block_us: 1000, max_offcpu_per_cpu: 200, user_depth: 64, kernel_depth: 32}

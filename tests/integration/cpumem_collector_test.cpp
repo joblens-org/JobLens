@@ -248,6 +248,8 @@ static void check_profile() {
     auto first = observe(1);
     require(first.at("process_data").at(0).at("pid") == child.pid &&
             !first.at("process_data").at(0).contains("cpuPercent") &&
+            first.at("process_data").at(0).at("pss_state") == "disabled" &&
+            first.at("process_data").at(0).at("data_quality") == "observed" &&
             !first.at("summary").contains("cpuPercent") &&
             persistent.at("summary").at("cpuPercent") == 0.0 &&
             window.begin >= begin && window.end >= window.begin && window.end <= Clock::now(),
@@ -303,7 +305,8 @@ int main() {
     spdlog::set_level(spdlog::level::warn);
     try {
         const double cores = static_cast<double>(__real_sysconf(_SC_NPROCESSORS_ONLN));
-        const bool pss_supported = access("/proc/self/smaps_rollup", F_OK) == 0;
+        const bool pss_supported = access("/proc/self/smaps_rollup", F_OK) == 0 ||
+                                   access("/proc/self/smaps", F_OK) == 0;
         Child child;
         CPUMemCollector collector;
         require(init_collector(collector, {}), "collector init failed");
@@ -324,6 +327,10 @@ int main() {
             for (const auto& info : infos) {
                 require(!info.name.empty() && info.hz > 0 && info.mem_rss_kb > 0 &&
                         std::isfinite(info.cpuPercent), "real proc sample invalid");
+                require(info.process_state != '?' && info.data_quality == "observed",
+                        "real proc evidence state missing");
+                require(info.pss_state == (pss_supported ? "observed" : "unsupported"),
+                        "PSS state does not describe runtime capability");
                 require(info.cpuPercent >= 0.0 && info.cpuPercent <= 100.0 * cores,
                         "cpuPercent outside physical machine range");
                 if (pss_supported) {

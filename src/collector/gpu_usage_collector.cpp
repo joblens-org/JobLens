@@ -216,6 +216,10 @@ void GPUUsageCollector::deinit() noexcept {
     }
     shutdown_nvml();
     gpu_global_cache_.clear();
+    last_data_quality_ = "unsupported";
+    last_gpu_state_ = "unavailable";
+    last_observed_begin_ns_ = 0;
+    last_observed_end_ns_ = 0;
     inited = false;
     spdlog::info("GPUUsageCollector deinit");
 }
@@ -410,13 +414,21 @@ GPUProcessUsage GPUUsageCollector::aggregate_job(const std::vector<GPUProcessUsa
 }
 
 std::vector<GPUProcessUsage> GPUUsageCollector::sample_job(const Job& job) {
+    const auto observed_begin = std::chrono::steady_clock::now();
+    last_observed_begin_ns_ = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            observed_begin.time_since_epoch()).count());
     if (!inited || gpu_handles_.empty()) {
+        last_data_quality_ = inited ? "unsupported" : "unavailable";
+        last_gpu_state_ = inited ? "no_device" : "nvml_unavailable";
+        last_observed_end_ns_ = last_observed_begin_ns_;
         spdlog::debug("GPUUsageCollector not initialized or no GPUs available");
         return std::vector<GPUProcessUsage>{};
     }
 
     // ---- 阶段0: 按需刷新全局 GPU 缓存 ----
     auto now = std::chrono::steady_clock::now();
+    bool refresh_partial = false;
     if (gpu_global_cache_.empty() || (now - last_refresh_) > refresh_interval_) {
         std::vector<GPUCachedInfo> refreshed_cache;
         refreshed_cache.reserve(gpu_handles_.size());
@@ -430,6 +442,7 @@ std::vector<GPUProcessUsage> GPUUsageCollector::sample_job(const Job& job) {
                 cache.gpu_util = utilization.gpu;
                 cache.gpu_mem_bw_util = utilization.memory;
             } else {
+                refresh_partial = true;
                 const char* err = nvml_.nvmlErrorString ? nvml_.nvmlErrorString(ret) : "unknown";
                 spdlog::debug("GPUUsageCollector: nvmlDeviceGetUtilizationRates failed for GPU {}: {}",
                               gi, err);
@@ -439,6 +452,8 @@ std::vector<GPUProcessUsage> GPUUsageCollector::sample_job(const Job& job) {
             ret = nvml_.nvmlDeviceGetMemoryInfo(device, &meminfo);
             if (ret == NVML_SUCCESS) {
                 cache.gpu_mem_total_bytes = meminfo.total;
+            } else {
+                refresh_partial = true;
             }
 
             refreshed_cache.push_back(cache);
@@ -477,6 +492,13 @@ std::vector<GPUProcessUsage> GPUUsageCollector::sample_job(const Job& job) {
     spdlog::debug("GPUUsageCollector: collected {} process(es) for job {} (summary={})",
                   proc_count, job.JobID, summary);
 
+    last_gpu_state_ = results.empty() ? "valid_zero" : "observed";
+    last_data_quality_ = refresh_partial ? "partial" : "observed";
+    const auto observed_end = std::chrono::steady_clock::now();
+    last_observed_end_ns_ = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            observed_end.time_since_epoch()).count());
+
     return results;
 }
 
@@ -486,6 +508,10 @@ std::vector<OutputChannel> GPUUsageCollector::output_channels() const {
 
 nlohmann::json GPUUsageCollector::to_document(const std::vector<GPUProcessUsage>& infos) const {
     nlohmann::json ret;
+    ret["data_quality"] = last_data_quality_;
+    ret["gpu_state"] = last_gpu_state_;
+    ret["observed_begin_ns"] = std::to_string(last_observed_begin_ns_);
+    ret["observed_end_ns"] = std::to_string(last_observed_end_ns_);
     ret["process_data"] = nlohmann::json::array();
     for (const auto& pu : infos) {
         nlohmann::json j;
@@ -521,6 +547,11 @@ nlohmann::json GPUUsageCollector::to_document(const std::vector<GPUProcessUsage>
 
 std::string GPUUsageCollector::to_text(const std::vector<GPUProcessUsage>& infos) const {
     std::ostringstream out;
+    out << "GPUUsageCollector"
+        << " data_quality=" << last_data_quality_
+        << " gpu_state=" << last_gpu_state_
+        << " observed_begin_ns=" << last_observed_begin_ns_
+        << " observed_end_ns=" << last_observed_end_ns_ << '\n';
     for (const auto& pu : infos) {
         out << "GPUUsageCollector"
             << " type=" << (pu.pid == 0 ? "summary" : "process")

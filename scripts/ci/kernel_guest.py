@@ -90,6 +90,7 @@ def main(root, selected, output):
                 command.append(str(build))
             if row["capability"] == "bpf":
                 command = ["sudo", "-n", "env", "SKIP_BUILD=1", "JOBLENS_SYSCALL_TRACE=0",
+                           "JOBLENS_PACKAGED_BPF_DIR=" + str(root.parent / "packaged/usr/lib64/joblens/bpf_obj"),
                            "JOBLENS_GATE_TEST_RESULTS=" + str(handshake), "TMPDIR=" + str(scratch),
                            "JOBLENS_GATE_TEST_SCOPE=" + env["JOBLENS_GATE_TEST_SCOPE"], *command]
             elif row["capability"] == "user_netns":

@@ -14,7 +14,10 @@
 #include "output_test_support.hpp"
 #include "core/collector_execution_context.hpp"
 #include "core/collector_registry.hpp"
+#include "collector/capture_preset.hpp"
+#include "collector/profile_runtime.hpp"
 #include "core/liveness.hpp"
+#include "core/job_pid_tracker.hpp"
 #include "core/writer_manager.hpp"
 #include "common/local_rpc.hpp"
 #include "common/event_poller.hpp"
@@ -31,6 +34,8 @@
 #include <sched.h>
 #include <set>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -70,7 +75,10 @@ struct Worker {
         (void)syscall(SYS_close, p.command[1]);
         (void)syscall(SYS_close, p.reply[0]);
         char c;
-        while (syscall(SYS_read, p.command[0], &c, 1) == 1) {
+        int io_fd = -1;
+        // Command traffic must stay out of the scalar I/O counters.
+        struct iovec command{&c, 1};
+        while (readv(p.command[0], &command, 1) == 1) {
             if (c == 'Q') _exit(0);
             if (c == 'P') {
                 struct rusage usage{};
@@ -85,14 +93,26 @@ struct Worker {
                 next.join();
             } else if (c == 'M') {
                 for (unsigned i = 0; i < p.count; ++i) profile_kernel_truth_point();
+            } else if (c == 'B') {
+                if (read(p.command[0], &c, 1) != 1 || c != 'B') _exit(10);
+            } else if (c == 'A') {
+                // Empty names fail without touching the filesystem. Exercise both
+                // branches of each flag decoder and the signed return value.
+                for (int flags : {0, O_CREAT})
+                    if (syscall(SYS_openat, AT_FDCWD, "", flags, 0) != -1 || errno != ENOENT) _exit(11);
+                for (int flags : {0, AT_REMOVEDIR})
+                    if (syscall(SYS_unlinkat, AT_FDCWD, "", flags) != -1 || errno != ENOENT) _exit(12);
             } else if (c == 'I') {
-                const int fd = memfd_create("profile-kernel-truth", MFD_CLOEXEC);
+                // Keep the descriptor resolvable until collection.
+                if (io_fd >= 0) close(io_fd);
+                const int fd = io_fd = memfd_create("profile-kernel-truth", MFD_CLOEXEC);
                 if (fd < 0 || write(fd, "ABCD", 4) != 4) _exit(7);
                 char buf[8]{};
                 for (unsigned i = 0; i < 40; ++i) {
                     if (syscall(SYS_pread64, fd, buf, sizeof(buf), 2) != 2) _exit(8);
                 }
-                close(fd);
+                struct stat st{};
+                if (syscall(SYS_newfstatat, fd, "", &st, AT_EMPTY_PATH)) _exit(9);
             } else {
                 _exit(4);
             }
@@ -123,6 +143,17 @@ struct Worker {
     ~Worker() {
         if (pid > 0) { kill(pid, SIGKILL); while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {} }
         if (stack != MAP_FAILED) munmap(stack, stack_bytes);
+    }
+    void blockRead() const {
+        check(write(cmd.value, "B", 1) == 1, "request blocking read");
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        for (;;) {
+            std::ifstream syscall("/proc/" + std::to_string(pid) + "/syscall");
+            long nr;
+            if ((syscall >> nr) && nr == SYS_read) break;
+            check(Clock::now() < deadline, "worker never entered blocking read");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
     void run(char c) const {
         check(write(cmd.value, &c, 1) == 1, "release worker");
@@ -213,8 +244,14 @@ void runPoint(const Job& job, const Worker& target, const Worker& other, const j
                 throw std::runtime_error("point attach failed: " + row->dump());
             }
             if (row->value("coverage_state", "") == "observed" && row->value("kind", "") == "summary") {
-                if (span) check(row->at("completed") == "0" && row->at("min_ns").is_null(), "not an empty span window");
+                if (span) {
+                    check(row->at("completed") == "0" && row->at("min_ns").is_null(), "not an empty span window");
+                    check(row->value("target_state", "") == "valid_zero",
+                          "empty span window must expose valid_zero target_state");
+                }
                 else {
+                    check(row->value("target_state", "") == "observed",
+                          "observed point window must expose observed target_state");
                     check(row->at("groups").size() == (second_member_hits ? 2 : 1), "empty window lost members");
                     for (const auto& group : row->at("groups")) check(group.at("hits") == "0", "not a valid empty window");
                 }
@@ -234,6 +271,8 @@ void runPoint(const Job& job, const Worker& target, const Worker& other, const j
     check(window && window->at("kind") == "summary" && window->at("coverage_state") == "observed" &&
           window->at("capture_id") == capture, "expected a summary of the same attached generation");
     if (span) {
+        check(window->value("target_state", "") == "observed",
+              "completed span window must expose observed target_state");
         check(window->at("begins") == std::to_string(expected) && window->at("ends") == std::to_string(expected) &&
               window->at("completed") == std::to_string(expected), "span pairs or attribution disagree: " + window->dump());
         unsigned counts = 0;
@@ -254,6 +293,51 @@ void runPoint(const Job& job, const Worker& target, const Worker& other, const j
     check(probe_fds() == initial_fds, "removal alone leaked BPF/perf resources");
     handle.deinit();
 }
+void runIoPreset(const Job& job, const Worker& target, const Worker& other, bool summary)
+{
+    using namespace joblens::capture;
+    const std::string name = summary ? "file-io-summary" : "file-io";
+    const json options = {{"ops", {"pread64"}}, {"identity_mode", "object"},
+                          {"sample_every", 1}, {"tail_us", nullptr}};
+    const auto presets = configuredPresets({{"presets", {{name, {{"params", options}}}}}});
+    const auto& preset = presets.at(name);
+    auto probe = preset.create(job, 1);
+    check(probe->arm(5000000000ULL), "arm " + name);
+    target.run('I');
+    other.run('I');
+    auto live = probe->drain(false, false);
+    check(!live.faults, "unexpected live I/O faults");
+    check(live.records.size() == (summary ? 0u : 40u), name + ": unexpected live sample count");
+    for (auto& row : live.records)
+        check(preset.record.apply(row) && row.at("member").at("tgid") == target.pid, "unexpected I/O sample");
+    target.run('I');
+    probe->revoke();
+    const auto cutoff = profile::monotonicNs();
+    auto& banks = dynamic_cast<WindowRotation&>(*probe);
+    const auto until = Clock::now() + std::chrono::seconds(2);
+    size_t rows = 0;
+    bool complete = false;
+    do {
+        banks.rotate(true, cutoff);
+        auto batch = probe->drain(true, true);
+        check(!batch.faults, name + ": unexpected tail faults");
+        for (auto& row : batch.records) {
+            check(preset.record.apply(row), name + ": record would be rejected by capture RPC");
+            if (summary)
+                check(row.at("population").at("matched_events") == "80" &&
+                      row.at("selection").at("unique_enqueued") == "80", "wrong I/O denominator");
+            ++rows;
+        }
+        if (batch.finished) {
+            complete = batch.tail_complete;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (Clock::now() < until);
+    check(complete && rows == (summary ? 1u : 40u), name + ": incomplete or mixed final records");
+    check(probe->release(), "detach " + name);
+}
+
 void runIo(const Job& job, const Worker& target, const Worker& other, bool object)
 {
     const std::string type = "FileIOSampleCollector";
@@ -330,6 +414,10 @@ void runIo(const Job& job, const Worker& target, const Worker& other, bool objec
             if (row.at("kind") == "summary") {
                 check(row.at("coverage_state") == "observed" && row.at("ops").at(0).at("matched") == "0",
                       "I/O timer did not emit an empty qualified denominator");
+                check(row.at("population").at("matched_events") == "0" &&
+                      row.at("selection").at("unique_enqueued") == "0" &&
+                      row.at("retention").at("unique_ring_dropped") == "0",
+                      "empty I/O summary accounting is inconsistent");
                 empty = true;
             }
         }
@@ -352,6 +440,10 @@ void runIo(const Job& job, const Worker& target, const Worker& other, bool objec
             } else if (row.at("kind") == "summary") {
                 check(row.at("coverage_state") == "observed", "I/O summary not fully observed: " + row.dump());
                 matched += std::stoul(row.at("ops").at(0).at("matched").get<std::string>());
+                check(std::stoul(row.at("population").at("matched_events").get<std::string>()) ==
+                          std::stoul(row.at("ops").at(0).at("matched").get<std::string>()) &&
+                      row.at("retention").contains("unique_ring_dropped"),
+                      "I/O summary population/retention accounting missing");
             }
         }
     }
@@ -361,12 +453,147 @@ void runIo(const Job& job, const Worker& target, const Worker& other, bool objec
     handle.deinit();
     check(registrar.active() == 0 && probe_fds() == initial_fds, "I/O source or probe leaked after detach");
 }
+void runTracker()
+{
+    std::atomic<uint32_t> added{0}, removed{0};
+    JobPidTracker tracker;
+    tracker.set_fork_cb([&](uint32_t pid, uint64_t job) { if (job == 88) added = pid; });
+    tracker.set_exit_cb([&](uint32_t pid, uint64_t job) { if (job == 88) removed = pid; });
+    check(tracker.start() && tracker.set_pid_job(getpid(), 88), "seed process tracker");
+    Fd map(bpf_obj_get(JOBLENS_BPF_PIN_ROOT "/" JOBLENS_PID2JOB_MAP_NAME));
+    uint32_t child;
+    uint64_t owner = 0;
+    {
+        Worker w(1);
+        child = w.pid;
+        check(!bpf_map_lookup_elem(map.value, &child, &owner) && owner == 88, "immediate child ownership");
+        w.run('F'); // Includes two threads: neither should get a separate PID owner.
+    }
+    check(bpf_map_lookup_elem(map.value, &child, &owner) && errno == ENOENT, "synchronous exit removal");
+    const auto end = Clock::now() + std::chrono::seconds(2);
+    while (!removed && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(added == child && removed == child && tracker.pushed_events() == 2 && !tracker.dropped_events(),
+          "process notifications missing, duplicated or charged to threads");
+    tracker.stop();
+    std::cout << "PASS immediate child ownership and fork/exit notification delivery\n";
+}
+
+// The two processes have valid, distinct kernel attribution throughout.
+// Late selection must not expose a neighbour's earlier I/O. Leave the first
+// job attached so that removing the second cannot tear down the BPF object.
+void runSelection(const Job& job, const Job& neighbour, const Worker& target,
+                  const Worker& other, bool metadata, bool details)
+{
+    const std::string type = metadata ? "FSMetadataCollector" : "NewIOUsageCollector";
+    const auto handle = CollectorRegistry::instance().createCollector(type, "profile_truth");
+    const auto route = OutputRouter::build("profile_truth", "profile_test", handle.channels);
+    auto* writer = dynamic_cast<ProfileSink*>(WriterManager::instance().find("capture"));
+    check(handle.valid() && route.ok() && writer, type + ": test setup");
+    NullSourceRegistrar sources;
+    CollectorInitContext init(CollectorScope::Job, sources);
+    check(handle.init({{"include_process_details", details ? "true" : "false"}}, init), type + ": init");
+    const auto count = [&](const Job& sample) -> uint64_t {
+        const auto cursor = writer->delivered_count();
+        OutputContext ctx(route.router, make_sample("profile_truth", type, sample.JobID,
+                                                   "selection:" + std::to_string(cursor)));
+        std::get<PeriodicJobBinding>(handle.binding).collect(sample, ctx);
+        check(!ctx.had_error() && ctx.submitted() == 2, type + ": output");
+        auto rows = writer->wait_delivered(cursor + 2);
+        const auto& doc = std::get<Document>(rows.at(cursor)->payload).value;
+        check(doc.at("job_id") == sample.JobID, type + ": identity");
+        check(doc.at("processes").empty() != details, type + ": detail selection");
+        if (!metadata) {
+            if (details && sample.JobID == job.JobID) {
+                bool found = false;
+                for (const auto& file : doc.at("files"))
+                    if (file.at("path").get<std::string>().find("/memfd:profile-kernel-truth") == 0 &&
+                        file.at("total").at("rchar").get<uint64_t>() >= 80) found = true;
+                check(found, type + ": wrong fd argument");
+            }
+            return doc.at("job_total").at("rchar");
+        }
+        if (sample.JobID == job.JobID) {
+            std::set<std::string> expected{"open", "create", "unlink", "rmdir"};
+            for (const auto& op : doc.at("job_ops"))
+                if (op.at("errors") == 1 && op.at("last_errno") == -ENOENT)
+                    expected.erase(op.at("op_name").get<std::string>());
+            check(expected.empty(), type + ": wrong flags or signed return value");
+        }
+        for (const auto& op : doc.at("job_ops")) {
+            if (op.at("op_name") == "getattr") return op.at("success");
+        }
+        return 0;
+    };
+    const uint64_t unit = metadata ? 1 : 80;
+    handle.on_job_added(job);
+    if (metadata) target.run('A');
+    target.run('I');
+    other.run('I');
+    handle.on_job_added(neighbour);
+    other.run('I');
+    check(count(neighbour) == unit, type + ": unselected neighbour was charged");
+    if (!metadata) {
+        // Keep a scalar read in flight across two binding epochs.
+        other.blockRead();
+        handle.on_job_removed(neighbour);
+        handle.on_job_added(neighbour);
+        other.run('B');
+        check(count(neighbour) == unit, type + ": charged a cross-epoch read");
+    }
+    handle.on_job_removed(neighbour);
+    other.run('I');
+    target.run('I');
+    handle.on_job_added(neighbour);
+    other.run('I');
+    check(count(neighbour) == 2 * unit, type + ": detached interval or missed reattach");
+    check(count(job) == 2 * unit, type + ": lost enabled target I/O");
+    if (!metadata) {
+        cpu_set_t allowed;
+        check(!sched_getaffinity(other.pid, sizeof(allowed), &allowed), "read worker affinity");
+        if (CPU_COUNT(&allowed) >= 2) {
+            int cpus[2], n = 0;
+            for (int i = 0; i < CPU_SETSIZE && n < 2; ++i)
+                if (CPU_ISSET(i, &allowed)) cpus[n++] = i;
+            for (int i = 0; i < 2; ++i) {
+                cpu_set_t one;
+                CPU_ZERO(&one);
+                CPU_SET(cpus[i], &one);
+                check(!sched_setaffinity(other.pid, sizeof(one), &one), "pin blocked worker");
+                if (!i) other.blockRead();
+            }
+            other.run('B');
+            check(!sched_setaffinity(other.pid, sizeof(allowed), &allowed), "restore worker affinity");
+            check(count(neighbour) == 2 * unit + 1, "missed cross-CPU read completion");
+            std::cout << "PASS cross-CPU read pairing\n";
+        }
+    }
+    handle.on_job_removed(neighbour);
+    handle.on_job_removed(job);
+    handle.deinit();
+    std::cout << "PASS kernel per-job selection: " << type << '\n';
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
-    if (argc != 2) return 2;
+    const bool reject_layout = argc == 3 && std::string_view(argv[2]) == "--reject-layout";
+    if (argc != 2 && !reject_layout) return 2;
     try {
+        if (reject_layout) {
+            Config::instance(argv[1]);
+            NullSourceRegistrar sources;
+            CollectorInitContext init(CollectorScope::Job, sources);
+            for (const std::string type : {"NewIOUsageCollector", "FSMetadataCollector"}) {
+                const auto handle = CollectorRegistry::instance().createCollector(type, "bad_layout");
+                const auto before = probe_fds();
+                check(handle.valid() && !handle.init(json::object(), init), type + ": accepted mismatched tracefs");
+                check(probe_fds() == before && std::filesystem::is_empty(JOBLENS_BPF_PIN_ROOT),
+                      type + ": layout rejected after loading probes or pinning maps");
+            }
+            std::cout << "PASS rejected inconsistent syscall formats before loading either collector\n";
+            return 0;
+        }
+        runTracker();
         Worker target(200), other(300), shared_first(19, true), shared_second(23, true);
         Config::instance(argv[1]);
         RPCServer::instance(std::string(argv[1]) + ".sock").start();
@@ -384,6 +611,14 @@ int main(int argc, char** argv)
         job.JobNativeID = "kernel-fixture";
         job.execution.manager = identity(target.pid);
         job.execution.pid_identities = {job.execution.manager};
+        Job neighbour;
+        neighbour.JobID = neighbour_id;
+        neighbour.execution.manager = identity(other.pid);
+        neighbour.execution.pid_identities = {neighbour.execution.manager};
+        for (bool details : {false, true}) {
+            runSelection(job, neighbour, target, other, false, details);
+            runSelection(job, neighbour, target, other, true, details);
+        }
         auto syscall = json{{"group_by", "member"}, {"target", {{"kind", "syscall"}, {"name", "getrusage"}}}};
         runPoint(job, target, other, syscall, 'P', 200);
         std::cout << "PASS profile kernel syscall: 200 own, 0 neighbour, valid zero, NDJSON parity, closed probes\n";
@@ -409,6 +644,9 @@ int main(int argc, char** argv)
         runIo(job, target, other, false);
         runIo(job, target, other, true);
         std::cout << "PASS profile kernel I/O: fd_only and object truth, ring budget continuation, timer denominator, detach\n";
+        runIoPreset(job, target, other, false);
+        runIoPreset(job, target, other, true);
+        std::cout << "PASS file-io / file-io-summary: 80 own, 0 neighbour, distinct shapes, complete tail\n";
         check(bpf_map_delete_elem(pidmap.value, &t) == 0, "remove member attribution");
         runPoint(job, target, other, syscall, 'P', 0, true);
         std::cout << "PASS profile kernel unattached is not zero\n";
