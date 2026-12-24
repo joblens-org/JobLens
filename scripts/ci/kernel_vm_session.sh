@@ -27,6 +27,13 @@ sudo -n dnf install -y strace util-linux python3-pyyaml
 test -r /sys/kernel/btf/vmlinux
 test "$(id -u)" -ne 0
 uname -rs
+builder_btf=$(cat /vagrant/packaged/build-btf.sha256)
+guest_btf=$(sha256sum /sys/kernel/btf/vmlinux | cut -d ' ' -f1)
+echo "KERNEL_CROSS_BUILD=$(cat /vagrant/packaged/build-kernel) BTF=$builder_btf GUEST_BTF=$guest_btf"
+[[ $builder_btf =~ ^[0-9a-f]{64}$ && $builder_btf != "$guest_btf" ]] || {
+    echo "Expected distinct build and runtime kernel BTF" >&2
+    exit 1
+}
 python3 scripts/ci/kernel_guest.py /vagrant/source /vagrant/selected.json /tmp/joblens-gate-kernel-results.json
 GUEST
     # libvirt's default rsync is host-to-guest only: retrieve while VM exists.

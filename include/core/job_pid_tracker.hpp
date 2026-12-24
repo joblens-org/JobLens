@@ -17,6 +17,8 @@
 #include <bpf/libbpf.h>
 #include <spdlog/spdlog.h>
 #include <atomic>
+#include <chrono>
+#include <poll.h>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -90,9 +92,20 @@ public:
         running_ = true;
         poll_thread_ = std::make_unique<std::thread>([this]() {
             spdlog::debug("JobPidTracker: ringbuf poll thread started");
+            // Keep the first record queued briefly: adaptive ringbuf submit
+            // then coalesces the rest of a fork/exit burst without extra wakes.
+            // Kernel attribution is synchronous and does not wait for this poll.
+            pollfd ready{ring_buffer__epoll_fd(rb_), POLLIN, 0};
             while (running_) {
-                int err = ring_buffer__poll(rb_, 100 /* ms */);
-                if (err == -EINTR) break;
+                int err = ::poll(&ready, 1, 100);
+                if (err == 0 || (err < 0 && errno == EINTR)) continue;
+                if (err > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    err = ring_buffer__poll(rb_, 0);
+                    if (err == -EINTR) continue;
+                } else {
+                    err = -errno;
+                }
                 if (err < 0) {
                     spdlog::error("JobPidTracker: ring_buffer__poll error {}", err);
                     break;

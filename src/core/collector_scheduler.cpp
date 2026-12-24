@@ -428,9 +428,11 @@ bool CollectorScheduler::addJob2Collector(const Job& job, const std::string& col
         state.job_snapshots[job.JobID] = job;
     }
     runtime_->jobs(collector, state.jobid_list.size());
-    if (!state.running && !startCollector(collector)) {
-        // The collector never entered the running state. Roll the attachment
-        // back: membership, snapshot and token must not outlive a failed init,
+    // A job-scope collector may need to install a kernel selection even when
+    // its lane is already running. A failed hook must not become an actual holder.
+    const bool started = state.running || startCollector(collector);
+    if (!started || !fireJobHook(collector, JobEvent::Added, job)) {
+        // Membership, snapshot and token must not outlive a failed attachment,
         // and the dedup marker must not block the next reconcile retry.
         {
             std::lock_guard snapshot_lock(state.snapshot_m_);
@@ -456,7 +458,7 @@ bool CollectorScheduler::addJob2Collector(const Job& job, const std::string& col
             attach_tokens_.erase(job.JobID);
             attach_revisions_.erase(job.JobID);
         }
-        const std::string attach_error = "collector '" + collector + "' failed to start";
+        const std::string attach_error = "collector '" + collector + (started ? "' failed to attach" : "' failed to start");
         const auto previous_error = attach_errors_.find(job.JobID);
         const bool log_failure = previous_error == attach_errors_.end() ||
                                  previous_error->second.find(collector) == std::string::npos;
@@ -466,12 +468,6 @@ bool CollectorScheduler::addJob2Collector(const Job& job, const std::string& col
             spdlog::error("CollectorScheduler: {} could not attach JobID {}; retrying on the "
                           "next reconcile", collector, job.JobID);
         }
-        return false;
-    }
-    // init 失败时采集器没有进入运行态，不投递 Job 钩子，避免采集器在未初始化状态被回调
-    if (state.running) {
-        fireJobHook(collector, JobEvent::Added, job);
-    } else {
         return false;
     }
     return true;
@@ -525,13 +521,13 @@ bool CollectorScheduler::detachJobFromCollector(const std::string& collector_nam
     return false;
 }
 
-void CollectorScheduler::fireJobHook(const std::string& collector_name, JobEvent event, const Job& job){
+bool CollectorScheduler::fireJobHook(const std::string& collector_name, JobEvent event, const Job& job){
     // 调用方已持有该采集器的 collector_state::m_，保证钩子与 collect 互斥
     auto it_info = collector_info_dict.find(collector_name);
-    if (it_info == collector_info_dict.end()) return;
+    if (it_info == collector_info_dict.end()) return true;
     // Job 作用域钩子只投递给 Job 级采集器；System 级由 notifySystemCollectors 统一广播
-    if (it_info->second.scope != CollectorScope::Job) return;
-    notifyJobHook(it_info->second, event, job);
+    if (it_info->second.scope != CollectorScope::Job) return true;
+    return notifyJobHook(it_info->second, event, job);
 }
 
 void CollectorScheduler::notifySystemCollectors(const Job& job, JobEvent event){
@@ -547,7 +543,7 @@ void CollectorScheduler::notifySystemCollectors(const Job& job, JobEvent event){
     }
 }
 
-void CollectorScheduler::notifyJobHook(const collector_info& info, JobEvent event, const Job& job){
+bool CollectorScheduler::notifyJobHook(const collector_info& info, JobEvent event, const Job& job){
     const JobLifecycleFunc* hook = nullptr;
     const char* event_name = "unknown";
     switch (event) {
@@ -555,9 +551,10 @@ void CollectorScheduler::notifyJobHook(const collector_info& info, JobEvent even
         case JobEvent::Updated: hook = &info.on_job_updated; event_name = "updated"; break;
         case JobEvent::Removed: hook = &info.on_job_removed; event_name = "removed"; break;
     }
-    if (!hook || !(*hook)) return;
+    if (!hook || !(*hook)) return true;
     try {
         (*hook)(job);
+        return true;
     }
     catch (const std::exception& e) {
         // 钩子异常不能冒泡到 JobRegistry 的增删流程
@@ -568,6 +565,7 @@ void CollectorScheduler::notifyJobHook(const collector_info& info, JobEvent even
         spdlog::error("CollectorScheduler: collector {} on_job_{} hook failed: unknown exception",
                       info.name, event_name);
     }
+    return false;
 }
 
 void CollectorScheduler::addJobCollect(const Job& job){

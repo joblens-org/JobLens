@@ -365,6 +365,28 @@ The collector's `init(json_cfg)` method receives a JSON object converted from th
   carry the CPU of children that were already reaped, which is otherwise lost
   when a short-lived child exits between two samples. `cpuPercent` includes it.
 
+**I/O selection**: NewIOUsageCollector and FSMetadataCollector each track only
+jobs bound to that instance. PID/cgroup attribution alone does not enable
+accounting. Hooks remain node-wide while an instance is running. Calls spanning
+a detach/re-attach are excluded. Re-attaching to the same live instance resumes
+its cumulative counters without counting the detached interval.
+
+The syscall probes use BPF task-local storage (including from tracepoints).
+They allocate a slot on a selected thread's first matching call and reuse it
+across CPU migrations. Unselected calls do not allocate a slot. A previously
+selected thread can retain an idle slot until thread exit or map destruction.
+The fork tracker requires the typed `sched_process_fork` BTF tracepoint.
+Child identity changes in the kernel immediately; the userspace notification
+reader waits 2 ms after readiness to batch bursts. This is not a delivery
+deadline. Check feature support on the running kernel before rollout.
+
+Both I/O monitors require kernel BTF and readable named syscall formats under
+`/sys/kernel/tracing/events/syscalls` or the debugfs tracing mount. At startup
+they compare the format of each probe with the target kernel's
+`syscall_trace_enter` and `syscall_trace_exit` types. A missing format or
+incompatible field prevents that collector from initializing; do not interpret
+the missing measurements as zero. See the [kernel compatibility audit](ebpf-kernel-compatibility.md).
+
 **FSMetadataCollector Notes**:
 - Generic filesystem metadata pressure collector capturing open/close/stat/readdir/rename/unlink/xattr/fsync operations
 - Always eBPF-backed: the collector initializes eBPF internally and has no `use_ebpf` switch
@@ -386,7 +408,8 @@ access. Per-fd `path`/`mount_point` are emitted only when
 - Generic I/O accounting collector at the VFS syscall layer (rchar/wchar semantics), always eBPF-backed with no `use_ebpf` switch
 - Output dimensions: Job-level totals (`job_total`), read/write latency histograms, per-process detail (including short-lived processes), and per-file detail with per-process breakdown — the latter two only when `include_process_details=true`
 - `include_process_details=false` also skips fd→path resolution (mountinfo/readlink/stat), the dominant user-space cost of the detail path
-- Short-lived process lifecycle tracking and `job_fd_stat` eBPF entry cleanup keep running regardless of this switch; disabling details does not cause eBPF map growth
+- With details disabled, the I/O probes skip per-process and per-FD updates in
+  the kernel. Job totals and latency buckets still include short-lived processes.
 
 ---
 

@@ -12,6 +12,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License. */
 #include "collector/new_io_usage_collector.hpp"
+#include "collector/monitor_io_trace.hpp"
 #include "core/output_context.hpp"
 #include "common/mountinfo_utils.hpp"
 #include "common/procfs.hpp"
@@ -140,13 +141,15 @@ bool NewIOUsageCollector::init(const json& cfg, CollectorInitContext& /*context*
 bool NewIOUsageCollector::init_ebpf(){
     auto path = EbpfCommon::resolve_bpf_obj("job_io_new.bpf.o");
     if (path.empty()) return false;
-    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT);
+    bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT,
+                                               monitor_io::validateTracepoints);
     spdlog::info("NewIOUsageCollector: eBPF load completed loaded={} links={}",
                  bpf_obj_ != nullptr, bpf_links_.size());
-    return bpf_obj_ != nullptr;
+    return bpf_obj_ && selection_.bind(bpf_obj_);
 }
 
 void NewIOUsageCollector::deinit_ebpf(){
+    selection_ = {};
     EbpfCommon::unload_bpf_obj(bpf_obj_, bpf_links_);
 }
 

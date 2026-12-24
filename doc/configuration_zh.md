@@ -316,6 +316,11 @@ PSI，`NodeMemoryPressureCollector` 读取 `/proc/meminfo` 和内存 PSI，
 - 作业 CPU 总量为 `utime + stime + cutime + cstime`：`cutime`/`cstime` 保留已被回收子进程的 CPU，
   否则两次采样之间起停的短命令 CPU 会丢失；`cpuPercent` 同样计入这部分时间。
 
+**I/O 采集的内核要求**：NewIO 和 FSMetadata 需要内核 BTF、可从 tracepoint 使用的 BPF 任务存储，
+以及可读取的 `/sys/kernel/tracing/events/syscalls`（或 debugfs 对应目录）。加载时逐个校验探针所需字段，
+缺少格式或与目标内核 BTF 不一致时，该采集器初始化失败，不应把缺失样本解释为零。
+按实例绑定 JobID；仅有 PID/cgroup 归属不会开启记账。参见[内核兼容性审计](ebpf-kernel-compatibility.md)。
+
 **FSMetadataCollector 说明**：
 - 通用文件系统元数据压力采集器，捕获 open/close/stat/readdir/rename/unlink/xattr/fsync 等操作
 - 始终基于 eBPF：收集器内部初始化 eBPF，没有 `use_ebpf` 开关

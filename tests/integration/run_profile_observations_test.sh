@@ -52,16 +52,62 @@ profile_test:
   outputs: {document: [capture], text: [capture]}
 YAML
 [[ -z ${PROFILE_KERNEL_BUILD_ONLY:-} ]] || exit 0
-export JOBLENS_BPF_OBJ_DIR="$build/bpf_obj"
-# Enter the namespace before recording the test process. Gate mode only
-# accepts the real test ELF in the runner's private scope, not `unshare`.
+# Never let resolve_bpf_obj fall back to the build tree if the RPM is incomplete.
+run_probes() {
+    local objects=$1
+    export JOBLENS_BPF_OBJ_DIR="$objects"
+    sha256sum "$objects"/{job_io_new,fs_metadata,job_pid_track,profile_point,profile_span,profile_file_io}.bpf.o
+    unshare --mount --propagation private bash -euc '
+        mount -t bpf bpf /sys/fs/bpf
+        mkdir /sys/fs/bpf/joblens
+        root=$1
+        source "$root/tests/integration/gate_core_test.sh"
+        gate_run_test 120 "$2" "$3"
+    ' bash "$root" "$out/profile_kernel_test" "$out/profile.yaml"
+}
+
+run_probes "$build/bpf_obj"
+
+# Different real kernels can still share the same payload offset. Force a
+# different build layout and let libbpf relocate it back to the running kernel.
+mkdir -p "$out/shifted/ebpf"
+awk '
+    { print }
+    /^struct syscall_trace_(enter|exit) \{$/ { print "unsigned long test_padding;"; n++ }
+    END { if (n != 2) exit 1 }
+' "$build/include/ebpf/vmlinux.h" > "$out/shifted/ebpf/vmlinux.h"
+cp "$build"/bpf_obj/*.bpf.o "$out/shifted/"
+for name in job_io_new fs_metadata; do
+    clang -g -O2 -target bpf -I"$out/shifted" -I"$root/include" \
+        -c "$root/src/ebpf/$name.bpf.c" -o "$out/shifted/$name.bpf.o"
+    # A hand-written context can accidentally pass both runs. Require the
+    # object to actually depend on the kernel's args and ret fields.
+    bpftool gen min_core_btf /sys/kernel/btf/vmlinux "$out/$name.btf" "$out/shifted/$name.bpf.o"
+    bpftool btf dump file "$out/$name.btf" format raw > "$out/$name.fields"
+    grep -q "'args' type_id=" "$out/$name.fields"
+    grep -q "'ret' type_id=" "$out/$name.fields"
+done
+echo "Testing CO-RE with displaced syscall arguments and return values"
+run_probes "$out/shifted"
+
+# Only the fixture sees these substituted tracefs records. The kernel still
+# accepts both programs, so a successful init means the preflight was bypassed.
 unshare --mount --propagation private bash -euc '
     mount -t bpf bpf /sys/fs/bpf
     mkdir /sys/fs/bpf/joblens
+    events=/sys/kernel/tracing/events/syscalls
+    [[ -d $events ]] || events=/sys/kernel/debug/tracing/events/syscalls
+    mount --bind "$events/sys_exit_read/format" "$events/sys_enter_read/format"
+    mount --bind "$events/sys_enter_close/format" "$events/sys_enter_unlinkat/format"
     root=$1
     source "$root/tests/integration/gate_core_test.sh"
-    gate_run_test 120 "$2" "$3"
+    gate_run_test 30 "$2" "$3" --reject-layout
 ' bash "$root" "$out/profile_kernel_test" "$out/profile.yaml"
+
+if [[ -n ${JOBLENS_GATE_TEST_RESULTS:-} || -n ${JOBLENS_PACKAGED_BPF_DIR:-} ]]; then
+    echo "Testing the candidate RPM probes on $(uname -r)"
+    run_probes "${JOBLENS_PACKAGED_BPF_DIR:?candidate RPM objects required in kernel gate}"
+fi
 
 gate_run_test 60 "$out/profile_io_kernel_test" --kernel "$build/bpf_obj/profile_file_io.bpf.o"
 gate_run_test 60 "$out/profile_io_kernel_test" --kernel "$build/bpf_obj/profile_file_io.bpf.o" --object

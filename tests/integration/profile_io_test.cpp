@@ -14,6 +14,7 @@
 #include "ebpf/profile_file_io.h"
 #include "collector/profile_io_ring.hpp"
 #include "collector/profile_io_trace.hpp"
+#include "collector/monitor_io_trace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,6 +133,28 @@ void testTraceFormat()
     check(!ioTraceLayout(nr12 + fields, true, true) && !ioTraceLayout(nr12 + fields + ret, false, false) &&
           !ioTraceLayout(nr12 + fields + "field:loff_t pos; offset:48; size:8; signed:1;\n", true, true),
           "do not decode missing, duplicated/overlapping, or displaced fields");
+
+    using monitor_io::matchesFormat;
+    const std::string shifted = "field:long ret; offset:24; size:8; signed:1;\n";
+    check(matchesFormat(nr12 + shifted, "read", false, {12, 24}) &&
+          !matchesFormat(nr12 + shifted, "read", false, {12, 16}) &&
+          !matchesFormat(nr12 + ret, "read", false, {8, 16}) &&
+          !matchesFormat(nr12 + "field:long ret; offset:16; size:8; signed:0;\n", "read", false, {12, 16}),
+          "monitor follows target BTF offsets but rejects inconsistent or unsigned return slots");
+    const auto entry = nr8 + "field:int dfd; offset:16; size:8; signed:0;\n"
+                             "field:const char * pathname; offset:24; size:8; signed:0;\n";
+    const auto flag = "field:int flag; offset:32; size:8; signed:0;\n";
+    check(matchesFormat(entry + flag, "unlinkat", true, {8, 16}) &&
+          !matchesFormat(entry + flag, "openat", true, {8, 16}) &&
+          !matchesFormat(entry, "unlinkat", true, {8, 16}) &&
+          !matchesFormat(entry + flag + flag, "unlinkat", true, {8, 16}) &&
+          !matchesFormat(entry + "field:int flag; offset:32; size:4; signed:0;\n", "unlinkat", true, {8, 16}),
+          "monitor checks the exact flag slot, width and syscall-specific name");
+    check(matchesFormat(nr12 + fields, "read", true, {12, 16}) &&
+          matchesFormat(nr8, "sync", true, {8, 16}) &&
+          !matchesFormat(nr8 + fields, "read", true, {8, 24}) &&
+          !matchesFormat(nr8 + fields + fields, "read", true, {8, 16}),
+          "require the fd slot only where read by the probe");
 }
 
 void testRingPrefix()

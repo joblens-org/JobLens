@@ -18,6 +18,7 @@
 #include "core/output_record.h"
 #include "icollector.h"
 #include "collector/job_fd_index.hpp"
+#include "collector/io_selection.hpp"
 #include <spdlog/spdlog.h>
 #include <bpf/libbpf.h>
 #include "ebpf/job_io_new.h"
@@ -91,12 +92,17 @@ public:
     void deinit() noexcept override;
     std::vector<OutputChannel> output_channels() const override;
     JobIOStat sample_job(const Job& job, bool force_dump = false);
-    void on_job_removed(const Job& job) override { streams_.erase(job.JobID); }
+    void on_job_added(const Job& job) override { selection_.add(job.JobID, include_process_details); }
+    void on_job_removed(const Job& job) override {
+        streams_.erase(job.JobID);
+        selection_.remove(job.JobID);
+    }
     void on_job_updated(const Job& job) override;
     nlohmann::json to_document(const JobIOStat& s) const;
     std::string to_text(const JobIOStat& s) const;
 private:
     friend struct NewIOUsageCollectorTestAccess;
+    IoSelection selection_;
     bool init_ebpf();
     void deinit_ebpf();
     // 周期缓存：DUMP_TTL 内共享一次全表遍历
@@ -122,7 +128,7 @@ private:
                           bool fresh_dump);
 
     // false 时输出仅含 Job 级聚合（processes/files 明细为空）。
-    // 短命进程状态机与 job_fd_stat 条目清理仍持续运行，不受此开关影响。
+    // 关闭明细时内核不再写 job_fd_stat；作业级累计仍包含短命进程。
     bool include_process_details{true};
     // 短命进程生命周期状态
     using DeadFds = std::map<std::pair<uint64_t, uint32_t>, rw_stat>; // birth, FD
