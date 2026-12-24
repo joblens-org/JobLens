@@ -82,21 +82,6 @@ struct {
     __uint(max_entries, FS_META_MAX_JOBS * FS_META_OP_KINDS * FS_META_USED_BUCKETS);
 } fs_meta_latency_hist SEC(".maps");
 
-// Keep the operation and timestamp together, including flag-dependent calls.
-struct meta_enter {
-    u64 job_id;
-    u64 epoch;
-    u64 ts;
-    u32 op;
-};
-
-struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __type(key, u64);
-    __type(value, struct meta_enter);
-    __uint(max_entries, 4096);
-} meta_pending SEC(".maps");
-
 /* 逐级解析归属 JobID：先查 pid2job；miss 则查 cgroup2job。
  * 注意: pid2job 的繁衍(回写)统一由 job_pid_track 的 fork hook 负责, 本处只读, 不回写。 */
 static __always_inline u64* resolve_job(u32 pid)
@@ -201,27 +186,23 @@ static __always_inline void account_meta(u64 selection, u64 job_id, u32 pid, u32
 
 static __always_inline int begin_meta(u32 op)
 {
-    u64 tid = bpf_get_current_pid_tgid();
-    const u64 *job_id = resolve_job(tid >> 32);
+    const u64 *job_id = resolve_job(bpf_get_current_task_btf()->tgid);
     if (!job_id) return 0;
     u64 id = *job_id;
     u64 epoch = io_selection(id);
-    if (!epoch) return 0;
-    struct meta_enter e = {.job_id = id, .epoch = epoch, .ts = bpf_ktime_get_ns(), .op = op};
-    bpf_map_update_elem(&meta_pending, &tid, &e, BPF_ANY);
+    if (epoch) io_begin(id, epoch, op, 0);
     return 0;
 }
 
 static __always_inline int end_meta(long ret)
 {
-    u64 tid = bpf_get_current_pid_tgid();
-    struct meta_enter *e = bpf_map_lookup_elem(&meta_pending, &tid);
-    if (!e) return 0;
-    u32 pid = tid >> 32;
+    u64 selection;
+    struct io_pending *p = io_take(&selection);
+    if (!p) return 0;
+    u32 pid = bpf_get_current_task_btf()->tgid;
     const u64 *job_id = resolve_job(pid);
-    if (job_id && *job_id == e->job_id && io_selection(e->job_id) == e->epoch)
-        account_meta(e->epoch, e->job_id, pid, e->op, ret, e->ts);
-    bpf_map_delete_elem(&meta_pending, &tid);
+    if (job_id && *job_id == p->job_id && io_selection(p->job_id) == selection)
+        account_meta(selection, p->job_id, pid, p->op, ret, p->ts);
     return 0;
 }
 

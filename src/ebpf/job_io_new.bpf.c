@@ -179,60 +179,38 @@ static __always_inline void record_latency(u64 job_id, u64 enter_ns, bool is_wri
     }
 }
 
-/* 4 个 enter map：tid → {fd, ts} */
-#define DEFINE_ENTER_MAP(name) \
-struct { \
-    __uint(type, BPF_MAP_TYPE_LRU_HASH); \
-    __type(key, u64); \
-    __type(value, struct enter_ctx); \
-    __uint(max_entries, 4096); \
-} name SEC(".maps");
+static __always_inline int begin_rw(u32 op, u32 fd)
+{
+    const u64 *job = resolve_job(bpf_get_current_task_btf()->tgid);
+    if (!job) return 0;
+    u64 id = *job;
+    u64 selection = io_selection(id);
+    if (selection) io_begin(id, selection, op, fd);
+    return 0;
+}
 
-DEFINE_ENTER_MAP(read_enter_args)
-DEFINE_ENTER_MAP(write_enter_args)
-DEFINE_ENTER_MAP(read64_enter_args)
-DEFINE_ENTER_MAP(write64_enter_args)
+static __always_inline int end_rw(u32 op, bool is_write, long ret)
+{
+    u64 selection;
+    struct io_pending *p = io_take(&selection);
+    if (!p || p->op != op) return 0;
+    u32 pid = bpf_get_current_task_btf()->tgid;
+    const u64 *job = resolve_job(pid);
+    if (!job || *job != p->job_id || io_selection(p->job_id) != selection) return 0;
+    account_rw(selection, p->job_id, pid, p->fd, ret, is_write);
+    record_latency(p->job_id, p->ts, is_write);
+    return 0;
+}
 
-#define DEFINE_ENTER(name, map) \
+#define DEFINE_RW(name, op, wr) \
 SEC("tracepoint/syscalls/sys_enter_" #name) \
-int trace_##name##_enter(struct io_enter_args* ctx) { \
-    u64 tid = bpf_get_current_pid_tgid(); \
-    u32 pid = tid >> 32; \
-    u64 *job_id = resolve_job(pid); \
-    if (!job_id) return 0; \
-    u64 id = *job_id; \
-    u64 epoch = io_selection(id); \
-    if (!epoch) return 0; \
-    struct enter_ctx e = {.ts = bpf_ktime_get_ns(), .job_id = id, .epoch = epoch, .fd = ctx->args[0]}; \
-    bpf_map_update_elem(&map, &tid, &e, BPF_ANY); \
-    return 0; \
-}
-
-#define DEFINE_EXIT(name, map, is_write) \
+int trace_##name##_enter(struct io_enter_args *ctx) { return begin_rw(op, ctx->args[0]); } \
 SEC("tracepoint/syscalls/sys_exit_" #name) \
-int trace_##name##_exit(struct io_exit_args* ctx) { \
-    u64 tid = bpf_get_current_pid_tgid(); \
-    u32 pid = tid >> 32; \
-    struct enter_ctx *e = bpf_map_lookup_elem(&map, &tid); \
-    if (!e) return 0; \
-    u64 *job_id = resolve_job(pid); \
-    if (!job_id || *job_id != e->job_id || io_selection(e->job_id) != e->epoch) { \
-        bpf_map_delete_elem(&map, &tid); \
-        return 0; \
-    } \
-    account_rw(e->epoch, e->job_id, pid, e->fd, ctx->ret, is_write); \
-    record_latency(e->job_id, e->ts, is_write); \
-    bpf_map_delete_elem(&map, &tid); \
-    return 0; \
-}
+int trace_##name##_exit(struct io_exit_args *ctx) { return end_rw(op, wr, ctx->ret); }
 
-DEFINE_ENTER(read, read_enter_args)
-DEFINE_EXIT(read, read_enter_args, false)
-DEFINE_ENTER(write, write_enter_args)
-DEFINE_EXIT(write, write_enter_args, true)
-DEFINE_ENTER(pread64, read64_enter_args)
-DEFINE_EXIT(pread64, read64_enter_args, false)
-DEFINE_ENTER(pwrite64, write64_enter_args)
-DEFINE_EXIT(pwrite64, write64_enter_args, true)
+DEFINE_RW(read, 1, false)
+DEFINE_RW(write, 2, true)
+DEFINE_RW(pread64, 3, false)
+DEFINE_RW(pwrite64, 4, true)
 
 char LICENSE[] SEC("license") = "GPL";

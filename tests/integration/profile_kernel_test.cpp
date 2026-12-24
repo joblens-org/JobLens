@@ -15,6 +15,7 @@
 #include "core/collector_execution_context.hpp"
 #include "core/collector_registry.hpp"
 #include "core/liveness.hpp"
+#include "core/job_pid_tracker.hpp"
 #include "core/writer_manager.hpp"
 #include "common/local_rpc.hpp"
 #include "common/event_poller.hpp"
@@ -89,6 +90,8 @@ struct Worker {
                 next.join();
             } else if (c == 'M') {
                 for (unsigned i = 0; i < p.count; ++i) profile_kernel_truth_point();
+            } else if (c == 'B') {
+                if (read(p.command[0], &c, 1) != 1 || c != 'B') _exit(10);
             } else if (c == 'I') {
                 const int fd = memfd_create("profile-kernel-truth", MFD_CLOEXEC);
                 if (fd < 0 || write(fd, "ABCD", 4) != 4) _exit(7);
@@ -129,6 +132,17 @@ struct Worker {
     ~Worker() {
         if (pid > 0) { kill(pid, SIGKILL); while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {} }
         if (stack != MAP_FAILED) munmap(stack, stack_bytes);
+    }
+    void blockRead() const {
+        check(write(cmd.value, "B", 1) == 1, "request blocking read");
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        for (;;) {
+            std::ifstream syscall("/proc/" + std::to_string(pid) + "/syscall");
+            long nr;
+            if ((syscall >> nr) && nr == SYS_read) break;
+            check(Clock::now() < deadline, "worker never entered blocking read");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
     void run(char c) const {
         check(write(cmd.value, &c, 1) == 1, "release worker");
@@ -383,6 +397,31 @@ void runIo(const Job& job, const Worker& target, const Worker& other, bool objec
     handle.deinit();
     check(registrar.active() == 0 && probe_fds() == initial_fds, "I/O source or probe leaked after detach");
 }
+void runTracker()
+{
+    std::atomic<uint32_t> added{0}, removed{0};
+    JobPidTracker tracker;
+    tracker.set_fork_cb([&](uint32_t pid, uint64_t job) { if (job == 88) added = pid; });
+    tracker.set_exit_cb([&](uint32_t pid, uint64_t job) { if (job == 88) removed = pid; });
+    check(tracker.start() && tracker.set_pid_job(getpid(), 88), "seed process tracker");
+    Fd map(bpf_obj_get(JOBLENS_BPF_PIN_ROOT "/" JOBLENS_PID2JOB_MAP_NAME));
+    uint32_t child;
+    uint64_t owner = 0;
+    {
+        Worker w(1);
+        child = w.pid;
+        check(!bpf_map_lookup_elem(map.value, &child, &owner) && owner == 88, "immediate child ownership");
+        w.run('F'); // Includes two threads: neither should get a separate PID owner.
+    }
+    check(bpf_map_lookup_elem(map.value, &child, &owner) && errno == ENOENT, "synchronous exit removal");
+    const auto end = Clock::now() + std::chrono::seconds(2);
+    while (!removed && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(added == child && removed == child && tracker.pushed_events() == 2 && !tracker.dropped_events(),
+          "process notifications missing, duplicated or charged to threads");
+    tracker.stop();
+    std::cout << "PASS immediate child ownership and fork/exit notification delivery\n";
+}
+
 // The two processes have valid, distinct kernel attribution throughout.
 // Late selection must not expose a neighbour's earlier I/O. Leave the first
 // job attached so that removing the second cannot tear down the BPF object.
@@ -420,6 +459,14 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
     handle.on_job_added(neighbour);
     other.run('I');
     check(count(neighbour) == unit, type + ": unselected neighbour was charged");
+    if (!metadata) {
+        // Keep a scalar read in flight across two binding epochs.
+        other.blockRead();
+        handle.on_job_removed(neighbour);
+        handle.on_job_added(neighbour);
+        other.run('B');
+        check(count(neighbour) == unit, type + ": charged a cross-epoch read");
+    }
     handle.on_job_removed(neighbour);
     other.run('I');
     target.run('I');
@@ -427,6 +474,26 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
     other.run('I');
     check(count(neighbour) == 2 * unit, type + ": detached interval or missed reattach");
     check(count(job) == 2 * unit, type + ": lost enabled target I/O");
+    if (!metadata) {
+        cpu_set_t allowed;
+        check(!sched_getaffinity(other.pid, sizeof(allowed), &allowed), "read worker affinity");
+        if (CPU_COUNT(&allowed) >= 2) {
+            int cpus[2], n = 0;
+            for (int i = 0; i < CPU_SETSIZE && n < 2; ++i)
+                if (CPU_ISSET(i, &allowed)) cpus[n++] = i;
+            for (int i = 0; i < 2; ++i) {
+                cpu_set_t one;
+                CPU_ZERO(&one);
+                CPU_SET(cpus[i], &one);
+                check(!sched_setaffinity(other.pid, sizeof(one), &one), "pin blocked worker");
+                if (!i) other.blockRead();
+            }
+            other.run('B');
+            check(!sched_setaffinity(other.pid, sizeof(allowed), &allowed), "restore worker affinity");
+            check(count(neighbour) == 2 * unit + 1, "missed cross-CPU read completion");
+            std::cout << "PASS cross-CPU read pairing\n";
+        }
+    }
     handle.on_job_removed(neighbour);
     handle.on_job_removed(job);
     handle.deinit();
@@ -438,6 +505,7 @@ int main(int argc, char** argv)
 {
     if (argc != 2) return 2;
     try {
+        runTracker();
         Worker target(200), other(300), shared_first(19, true), shared_second(23, true);
         Config::instance(argv[1]);
         RPCServer::instance(std::string(argv[1]) + ".sock").start();

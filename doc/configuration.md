@@ -371,6 +371,15 @@ accounting. Hooks remain node-wide while an instance is running. Calls spanning
 a detach/re-attach are excluded. Re-attaching to the same live instance resumes
 its cumulative counters without counting the detached interval.
 
+The syscall probes use BPF task-local storage (including from tracepoints).
+They allocate a slot on a selected thread's first matching call and reuse it
+across CPU migrations. Unselected calls do not allocate a slot. A previously
+selected thread can retain an idle slot until thread exit or map destruction.
+The fork tracker requires the typed `sched_process_fork` BTF tracepoint.
+Child identity changes in the kernel immediately; the userspace notification
+reader waits 2 ms after readiness to batch bursts. This is not a delivery
+deadline. Check feature support on the running kernel before rollout.
+
 **FSMetadataCollector Notes**:
 - Generic filesystem metadata pressure collector capturing open/close/stat/readdir/rename/unlink/xattr/fsync operations
 - Always eBPF-backed: the collector initializes eBPF internally and has no `use_ebpf` switch

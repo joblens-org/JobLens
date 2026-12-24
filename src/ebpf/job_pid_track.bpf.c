@@ -29,11 +29,6 @@
 #include <bpf/bpf_core_read.h>
 #include "ebpf/job_pid_track.h" // 一定要放在最后面
 
-/* kfunc: 按 pid 取 task 引用, 用于在 fork 上下文读 child 的 tgid。
- * 需要内核 5.15+(本项目 CO-RE 目标内核均满足)。 */
-extern struct task_struct *bpf_task_from_pid(int pid) __ksym;
-extern void bpf_task_release(struct task_struct *p) __ksym;
-
 /* pid(tgid) -> job_id。LRU_HASH: pid 回卷或漏删时内核自动淘汰脏项。 */
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -93,32 +88,18 @@ static __always_inline void push_event(u32 type, u32 pid, u64 job_id)
     bpf_ringbuf_submit(e, 0);
 }
 
-/* sched_process_fork: 上下文为 parent, ctx 携带 parent/child 的 pid(线程级 tid)。
- * 本追踪统一为进程(tgid)语义: pid2job 只存 tgid。
- *   - child 是新线程(child_tgid == parent 所属进程 tgid): 其 tgid 已作为进程种子
- *     在 pid2job 中, 无需处理;
- *   - child 是新进程(child_tgid == child_pid): 继承 parent 进程的 Job 归属,
- *     以 child_tgid 为 key 写入 pid2job 并通知用户态。
- * 用 bpf_task_from_pid 读 child 的 tgid 以区分二者。 */
-SEC("tp/sched/sched_process_fork")
-int on_sched_process_fork(struct trace_event_raw_sched_process_fork *ctx)
+/* Typed fork supplies both live tasks. Reject unrelated parents before
+ * looking at the child; a CLONE_THREAD child inherits its leader's entry. */
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(on_sched_process_fork, struct task_struct *parent, struct task_struct *child)
 {
-    u32 child_pid = (u32)ctx->child_pid;
-
-    struct task_struct *child = bpf_task_from_pid(child_pid);
-    if (!child)
-        return 0;
-    u32 child_tgid = (u32)BPF_CORE_READ(child, tgid);
-    bpf_task_release(child);
-
-    if (child_tgid != child_pid)
-        return 0; // child 是新线程, 其进程 tgid 已被追踪, 忽略
-
-    // child 是新进程: 用 parent 的 tgid 查归属(parent 上下文 tgid = current tgid)
-    u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
-    u64 *job_id = bpf_map_lookup_elem(&pid2job, &parent_tgid);
+    u32 parent_tgid = parent->tgid;
+    const u64 *job_id = bpf_map_lookup_elem(&pid2job, &parent_tgid);
     if (!job_id)
-        return 0; // parent 进程不属于任何 Job
+        return 0;
+    u32 child_tgid = child->tgid;
+    if (child_tgid != (u32)child->pid)
+        return 0;
 
     u64 jid = *job_id;
     bpf_map_update_elem(&pid2job, &child_tgid, &jid, BPF_ANY);

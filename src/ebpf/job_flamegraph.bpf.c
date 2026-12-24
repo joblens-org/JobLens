@@ -95,11 +95,8 @@ static __always_inline __u64 admission(__u32 tgid, __u64 ns_per_tick,
     __u64 *pid_job = bpf_map_lookup_elem(&pid2job, &tgid);
     if (!pid_job || !*pid_job)
         return 0;
-    __u64 cgid = bpf_get_current_cgroup_id();
-    __u64 *cgroup_job = bpf_map_lookup_elem(&cgroup2job, &cgid);
-    __u64 job = jf_job_candidate(*pid_job, cgroup_job ? *cgroup_job : 0);
-    if (!job)
-        return 0;
+    // Reject other jobs before resolving the (veto-only) cgroup identity.
+    __u64 job = *pid_job;
     struct jf_active *active = bpf_map_lookup_elem(&jf_jobs, &job);
     if (!active || !active->member_epoch)
         return 0;
@@ -107,6 +104,10 @@ static __always_inline __u64 admission(__u32 tgid, __u64 ns_per_tick,
     struct jf_member_key key = { .cookie = binding->cookie, .tgid = tgid };
     struct jf_member *verified = bpf_map_lookup_elem(&jf_verified, &key);
     if (!verified)
+        return 0;
+    __u64 cgid = bpf_get_current_cgroup_id();
+    const __u64 *cgroup_job = bpf_map_lookup_elem(&cgroup2job, &cgid);
+    if (!jf_job_candidate(job, cgroup_job ? *cgroup_job : 0))
         return 0;
     struct task_struct *task = (void *)bpf_get_current_task();
     const unsigned int pf_kthread = 0x00200000;
@@ -215,14 +216,9 @@ int jf_oncpu(void *ctx)
 
 /* sched_switch executes on the outgoing task's stack. We finish incoming
  * observations before looking at the outgoing task's state or membership. */
-static __always_inline void complete_wait(__u32 tid, __u64 now, __u64 min_ns, int exiting, unsigned claim)
+static __always_inline void complete_wait(__u32 tid, struct jf_pending_key key,
+                                          __u64 now, __u64 min_ns, int exiting, unsigned claim)
 {
-    if (!tid)
-        return;
-    struct jf_pending_key *stored = bpf_map_lookup_elem(&jf_locator, &tid);
-    if (!stored)
-        return;
-    struct jf_pending_key key = *stored;
     if (exiting && claim == 2) JF_LOSS(key.cookie, censored);
     if (!exiting && key.since_ns && now > key.since_ns && now - key.since_ns >= min_ns) {
         struct jf_sample *s = bpf_map_lookup_elem(&jf_pending, &key);
@@ -237,20 +233,13 @@ static __always_inline void complete_wait(__u32 tid, __u64 now, __u64 min_ns, in
     bpf_map_delete_elem(&jf_locator, &tid);
 }
 
-static __always_inline int begin_wait(struct trace_event_raw_sched_switch *ctx, struct jf_config *cfg, __u64 now)
+static __always_inline int begin_wait(struct trace_event_raw_sched_switch *ctx,
+                                      struct jf_config *cfg, __u64 now, __u64 job,
+                                      struct jf_active binding, __u64 id)
 {
     __u32 zero = 0;
-    if (!jf_sleep_state(ctx->prev_state))
-        return 0;
-    __u64 id = bpf_get_current_pid_tgid();
     __u32 tid = (__u32)id;
     __u32 tgid = id >> 32;
-    if (!tid || tid != (__u32)ctx->prev_pid)
-        return 0;
-    struct jf_active binding;
-    __u64 job = admission(tgid, cfg->ns_per_tick, &binding);
-    if (!job)
-        return 0;
     __u64 *last = bpf_map_lookup_elem(&jf_last_start, &zero);
     if (last && *last && now - *last < cfg->block_gap_ns) {
         JF_LOSS(binding.cookie, rate_limited);
@@ -280,39 +269,35 @@ static __always_inline int begin_wait(struct trace_event_raw_sched_switch *ctx, 
 SEC("tp/sched/sched_switch")
 int jf_switch(struct trace_event_raw_sched_switch *ctx)
 {
+    __u32 next = ctx->next_pid;
+    int sleeping = jf_sleep_state(ctx->prev_state);
+    // The incoming task can be ours even if the outgoing task is unrelated
+    // or preempted. Never filter by prev before checking the incoming wait.
+    struct jf_pending_key *stored = next ? bpf_map_lookup_elem(&jf_locator, &next) : 0;
+    if (!stored && !sleeping) return 0;
+    __u64 now = bpf_ktime_get_ns();
     __u32 zero = 0;
     struct jf_config *cfg = bpf_map_lookup_elem(&jf_cfg, &zero);
     if (!cfg) return 0;
-    const __u64 now = bpf_ktime_get_ns();
-    struct jf_session_control *ctl = session_control();
-    // Captures run an additional hook, not an additional contended atomic
-    // update on every switch on the machine. Only verified candidates or a
-    // private pending completion take a timed write reference.
-    if (ctl && ctl->mode) {
-        const __u32 next = ctx->next_pid;
-        if (next && bpf_map_lookup_elem(&jf_locator, &next)) {
-            const unsigned ticket = session_claim(ctl, now);
-            if (ticket) {
-                complete_wait(next, now, cfg->min_block_ns, 0, ticket);
-                session_release(ctl, ticket);
-            }
+    if (stored) {
+        struct jf_pending_key key = *stored;
+        struct jf_session_control *ctl = session_control();
+        unsigned claim = session_claim(ctl, now);
+        if (claim) {
+            complete_wait(next, key, now, cfg->min_block_ns, 0, claim);
+            session_release(ctl, claim);
         }
-        const __u64 ids = bpf_get_current_pid_tgid();
-        struct jf_active ours;
-        if (jf_sleep_state(ctx->prev_state) && (__u32)ids == (__u32)ctx->prev_pid &&
-            admission(ids >> 32, cfg->ns_per_tick, &ours)) {
-            const unsigned ticket = session_claim(ctl, now);
-            if (ticket) {
-                begin_wait(ctx, cfg, now);
-                session_release(ctl, ticket);
-            }
-        }
-        return 0;
     }
-    const unsigned claim = session_claim(ctl, now);
+    if (!sleeping) return 0;
+    __u64 id = bpf_get_current_pid_tgid();
+    if (!(__u32)id || (__u32)id != (__u32)ctx->prev_pid) return 0;
+    struct jf_active binding;
+    __u64 job = admission(id >> 32, cfg->ns_per_tick, &binding);
+    if (!job) return 0;
+    struct jf_session_control *ctl = session_control();
+    unsigned claim = session_claim(ctl, now);
     if (claim) {
-        complete_wait((__u32)ctx->next_pid, now, cfg->min_block_ns, 0, claim);
-        begin_wait(ctx, cfg, now);
+        begin_wait(ctx, cfg, now, job, binding, id);
         session_release(ctl, claim);
     }
     return 0;
@@ -322,10 +307,14 @@ SEC("tp/sched/sched_process_exit")
 int jf_exit(void *ctx)
 {
     (void)ctx;
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    struct jf_pending_key *stored = bpf_map_lookup_elem(&jf_locator, &tid);
+    if (!stored) return 0;
+    struct jf_pending_key key = *stored;
     struct jf_session_control *ctl = session_control();
-    const unsigned claim = session_claim(ctl, bpf_ktime_get_ns());
+    unsigned claim = session_claim(ctl, bpf_ktime_get_ns());
     if (claim) {
-        complete_wait((__u32)bpf_get_current_pid_tgid(), 0, 0, 1, claim);
+        complete_wait(tid, key, 0, 0, 1, claim);
         session_release(ctl, claim);
     }
     return 0;
