@@ -60,7 +60,7 @@ Name:           joblens
 %{!?_version: %define _version 0.0.0 }
 Version:        %{_version}
 
-Release:        4.1%{?dist}
+Release:        1%{?dist}
 Summary:        JobLens — high-performance job monitoring agent with RESTful trigger gateway
 
 License:        Apache-2.0
@@ -535,10 +535,14 @@ exit 0
 # %%changelog
 # ============================================================
 %changelog
+* Thu Dec 24 2026 JobLens Team <joblens@example.com> - 0.5.2-1
+- Isolate I/O counters by job and validate syscall layouts on the running kernel.
+- Fix capture startup, stack quality, summary output and off-CPU coverage.
+
 * Thu Dec 24 2026 JobLens Team <joblens@example.com> - 0.5.1-4.1
 - Allow 20 seconds for capture startup, report startup failures and extend Trigger follow.
 
-* Mon Dec 22 2026 JobLens Team <joblens@example.com> - 0.5.1-4
+* Tue Dec 22 2026 JobLens Team <joblens@example.com> - 0.5.1-4
 - Add scoped JobScope and NodeScope telemetry collectors with fail-closed quality states
 - Keep text output compatibility for FileWriter deployments
 
