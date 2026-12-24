@@ -183,7 +183,7 @@ void rejects_bad_records()
     auto event = sample();
     check(!windows.add(&event, sizeof(event) - 1, {}), "truncated record accepted");
     check(!windows.add(&event.sample, sizeof(event.sample), {}), "old untimed ring layout accepted");
-    event.sample.user_frames = 17;
+    event.sample.user_frames = JF_USER_DEPTH + 2;
     check(!windows.add(&event, sizeof(event), {}), "out-of-bounds depth accepted");
     event.sample.user_frames = 1;
     event.sample.weight = 0;
@@ -227,7 +227,8 @@ void config()
     check(on.mode == f::Mode::OnCpu && on.sample_hz == 31 &&
           off.mode == f::Mode::OffCpu && off.min_block_us == 1000 && off.pending_limit == 12,
           "valid YAML-scalar options did not select their intended modes");
-    for (const json& bad : {json{{"mode", "other"}}, json{{"mode", "oncpu"}, {"sample_hz", 100}},
+    for (const json& bad : {json{{"mode","oncpu"},{"user_depth",65}},
+             json{{"mode","offcpu"},{"kernel_depth",0}},json{{"mode", "other"}}, json{{"mode", "oncpu"}, {"sample_hz", 100}},
              json{{"mode", "oncpu"}, {"sample_hz", true}}, json{{"mode", "oncpu"}, {"sample_hz", "33hz"}},
              json{{"mode", "offcpu"}, {"sample_hz", 5}}, json{{"mode", "oncpu"}, {"pending_limit", 12}}}) {
         bool rejected = false;
@@ -291,10 +292,52 @@ void verifies_scope_and_retirement()
           "pending start publication grace was not respected");
 }
 
+void depth_and_chunks()
+{
+    auto options = f::Options::parse({{"mode","oncpu"},{"user_depth",16},{"kernel_depth","4"}});
+    f::Windows small(options);
+    small.bind(10,20,1);
+    auto a = timed_sample(1,1);
+    a.sample.user_frames = 16;
+    a.sample.kernel_frames = 4;
+    for (auto& u : a.sample.user) u = a.sample.user[0];
+    check(small.add(&a,sizeof(a),symbols()), "exact fit rejected");
+    check(!small.take(10).stack_at_limit_samples, "exact fit called a truncation");
+    a.sample.user_frames++;
+    a.sample.kernel_frames++;
+    a.sample.user[16].offset = 0xdeadbeef;
+    a.sample.user[2].status = BPF_STACK_BUILD_ID_IP;
+    check(small.add(&a,sizeof(a),symbols()), "long stack rejected");
+    auto cut = small.take(10);
+    check(cut.stack_at_limit_samples == 1 && cut.user_depth_exceeded == 1 &&
+          cut.kernel_depth_exceeded == 1 && cut.unresolved_user_samples == 1 &&
+          cut.unresolved_samples == 0 && cut.frameRefs().size() == 15 &&
+          cut.folded().find("deadbeef") == std::string::npos, "lookahead/partial frame diagnostic");
+
+    f::Windows deep({},256);
+    deep.bind(10,20,1);
+    for (unsigned i=0; i<170; ++i) {
+        auto event = timed_sample(1+i,1+i);
+        auto& row = event.sample;
+        row.user_frames = 64;
+        row.user[0].offset = i;
+        for (auto& u : row.user) u = row.user[0];
+        check(deep.add(&event,sizeof(event),symbols()), "deep sample rejected");
+    }
+    auto snapshot = deep.take(10);
+    uint64_t total = 0;
+    for (auto& chunk : snapshot.parts()) {
+        check(chunk.stacks.size() <= 64 && chunk.folded().size() <= 60*1024 &&
+              chunk.stacks.size() == chunk.total_weight && !chunk.clipped_weight, "chunk capacity");
+        total += chunk.total_weight;
+    }
+    check(total == 170 && !snapshot.stack_at_limit_samples, "deep stack totals changed");
+}
+
 void pending_probe_layout()
 {
     // The existing OFF-CPU acceptance probe reads the pending map by layout.
-    check(sizeof(jf_sample) == 696 && offsetof(jf_sample, tgid) == 32 &&
+    check(sizeof(jf_sample) == 2400 && offsetof(jf_sample, tgid) == 32 &&
           offsetof(jf_sample, comm) == 40, "timing changed the pending-map value read by the OFF-CPU probe");
 }
 } // namespace
@@ -306,7 +349,7 @@ int main()
         {"folded-observation", folded_observation_window}, {"unproven-observation", unproven_observation_is_not_timed},
         {"validity", rejects_bad_records}, {"config", config}, {"scope", verifies_scope_and_retirement},
         {"kernel-inputs", validates_kernel_stack_inputs}, {"admission-rollback", failed_admission_releases_capacity},
-        {"pending-probe-layout", pending_probe_layout},
+        {"pending-probe-layout", pending_probe_layout}, {"depth-and-chunks", depth_and_chunks},
     };
     bool failed = false;
     for (const auto& test : cases) {

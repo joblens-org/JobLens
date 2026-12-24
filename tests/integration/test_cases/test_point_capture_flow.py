@@ -177,6 +177,8 @@ def test_dynamic_function_and_usdt_observations(scheduler, controller, worker, j
             end = utils.wait_phase(f'dynamic capture {cid} ended', lambda: _find(api, cid, 'ended'), 15)
             rows = _records(api, cid, expected_target)
             assert end['released'] and end['execution_id'] == base['execution_id'], end
+            if expected_target['kind'] in ('function', 'usdt') and end['preset'] == 'point-getrusage':
+                assert rows and all(r['target_state'] != 'failed' for r in rows), rows
             return end, rows
 
         function_target = {

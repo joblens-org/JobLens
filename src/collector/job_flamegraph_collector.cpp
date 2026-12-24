@@ -33,6 +33,8 @@ AUTO_REGISTER_JOB_COLLECTOR(
     "Collect Job-level CPU-clock samples or completed blocking time as folded stacks",
     ConfigParams{
         {"mode", "Required: oncpu (samples) or offcpu (nanoseconds)"},
+        {"user_depth", "Maximum retained user frames, 1–64, default 64"},
+        {"kernel_depth", "Maximum retained kernel frames, 1–32, default 32"},
         {"sample_hz", "oncpu-only software CPU-clock frequency, 1–99, default 49"},
         {"min_block_us", "offcpu-only minimum completed wait, default 1000 µs"},
         {"max_offcpu_per_cpu", "offcpu-only maximum stack walks per CPU/s, default 100"},
@@ -90,7 +92,7 @@ namespace {
 class FlameProducer final : public Producer {
 public:
     FlameProducer(const Job& job, const f::Options& options)
-        : job_id_(job.JobID), oncpu_(options.mode == f::Mode::OnCpu), symbols_(core_symbols()) {
+        : job_id_(job.JobID), oncpu_(options.mode == f::Mode::OnCpu), symbols_(core_symbols()), windows_(options, 256) {
         const auto boot = read_boot_id();
         const auto liveness = make_proc_liveness_probe("/proc", boot);
         const auto live = [&](const ProcessIdentity& p) {
@@ -142,22 +144,46 @@ public:
             faults_ |= producer_loss;
         if (stats.censored || (sealed && kernel_->pending())) faults_ |= open_interval;
         auto snapshot = windows_.take(job_id_);
-        if (snapshot.unresolved_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight)
+        if (snapshot.unresolved_samples || snapshot.unresolved_user_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight)
             faults_ |= producer_loss;
         if (snapshot.total_weight && snapshot.observed) {
-            out.records.push_back({{"mode", oncpu_ ? "oncpu" : "offcpu"}, {"unit", oncpu_ ? "samples" : "nanoseconds"},
-                {"folded", snapshot.folded()}, {"total_weight", snapshot.total_weight},
-                {"stack_provenance", {{"arch", "x86_64"}, {"user_frame_format", "build_id+offset"},
-                                      {"offset_kind", "elf_file_offset"}, {"kernel_frames", "symbolized_or_unresolved"}}},
-                {"frame_refs", snapshot.frameRefs()},
-                {"observed_begin_ns", std::to_string(snapshot.observed->begin_ns)},
-                {"observed_end_ns", std::to_string(snapshot.observed->end_ns)},
-                {"diagnostics", {{"ring_full", stats.ring_full}, {"pending_full", stats.pending_full},
-                                 {"locator_error", stats.locator_error}, {"rate_limited", stats.rate_limited},
-                                 {"stack_unavailable", stats.stack_unavailable},
-                                 {"unresolved_samples", snapshot.unresolved_samples},
-                                 {"stack_at_limit_samples", snapshot.stack_at_limit_samples},
-                                 {"clipped_weight", snapshot.clipped_weight}}}});
+            bool first = true;
+            for (const auto& part : snapshot.parts()) {
+                auto folded = part.folded();
+                auto refs = part.frameRefs();
+                // The folded representation is authoritative. Only shorten its
+                // redundant structured preview to fit the 64 KiB log envelope.
+                size_t used = json(folded).dump().size();
+                size_t keep = 0;
+                for (const auto& ref : refs) {
+                    used += ref.dump().size() + 1;
+                    if (used > 60 * 1024) break;
+                    ++keep;
+                }
+                bool truncated = keep < refs.size();
+                if (truncated) refs.erase(refs.begin() + keep, refs.end());
+                json diagnostics{{"clipped_weight", part.clipped_weight}};
+                if (first) {
+                    // BPF counters are cumulative; snapshot counters are deltas.
+                    diagnostics.update({{"ring_full", stats.ring_full}, {"pending_full", stats.pending_full},
+                        {"locator_error", stats.locator_error}, {"rate_limited", stats.rate_limited},
+                        {"stack_unavailable", stats.stack_unavailable},
+                        {"unresolved_samples", snapshot.unresolved_samples},
+                        {"unresolved_user_samples", snapshot.unresolved_user_samples},
+                        {"user_depth_exceeded", snapshot.user_depth_exceeded},
+                        {"kernel_depth_exceeded", snapshot.kernel_depth_exceeded},
+                        {"stack_at_limit_samples", snapshot.stack_at_limit_samples}});
+                    first = false;
+                }
+                out.records.push_back({{"mode", oncpu_ ? "oncpu" : "offcpu"}, {"unit", oncpu_ ? "samples" : "nanoseconds"},
+                    {"folded", std::move(folded)}, {"total_weight", part.total_weight},
+                    {"stack_provenance", {{"arch", "x86_64"}, {"user_frame_format", "build_id+offset"},
+                                          {"offset_kind", "elf_file_offset"}, {"kernel_frames", "symbolized_or_unresolved"}}},
+                    {"frame_refs", std::move(refs)}, {"frame_refs_truncated", truncated},
+                    {"observed_begin_ns", std::to_string(snapshot.observed->begin_ns)},
+                    {"observed_end_ns", std::to_string(snapshot.observed->end_ns)},
+                    {"diagnostics", std::move(diagnostics)}});
+            }
         } else if (snapshot.total_weight) faults_ |= invalid_observation;
         out.faults = faults_;
         out.finished = sealed;
@@ -233,7 +259,7 @@ struct JobFlamegraphCollector::State {
     bool callback_failed = false;
     std::unique_ptr<f::KernelCapture> kernel; // destroyed before callback state
 
-    explicit State(const f::Options& opts) : options(opts), boot_id(read_boot_id())
+    explicit State(const f::Options& opts) : options(opts), boot_id(read_boot_id()), windows(opts)
     {
         if (boot_id.empty()) throw std::runtime_error("host boot ID is unavailable");
         kernel = std::make_unique<f::KernelCapture>(options, tick_ns(), consume_record, this);
@@ -430,7 +456,7 @@ CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& ou
     const bool oncpu = state.options.mode == f::Mode::OnCpu;
     const bool producer_loss = delta.ring_full || delta.pending_full || delta.locator_error ||
         delta.rate_limited || delta.stack_unavailable ||
-        snapshot.unresolved_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight;
+        snapshot.unresolved_samples || snapshot.unresolved_user_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight;
     const bool member_coverage_partial = omitted != 0;
     const char* coverage_state = producer_loss || member_coverage_partial ? "partial" :
         snapshot.total_weight ? "observed" : "valid_zero";
@@ -449,6 +475,9 @@ CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& ou
                          {"locator_error", delta.locator_error}, {"rate_limited", delta.rate_limited},
                          {"stack_unavailable", delta.stack_unavailable}, {"omitted_members", omitted},
                          {"unresolved_samples", snapshot.unresolved_samples},
+                         {"unresolved_user_samples", snapshot.unresolved_user_samples},
+                         {"user_depth_exceeded", snapshot.user_depth_exceeded},
+                         {"kernel_depth_exceeded", snapshot.kernel_depth_exceeded},
                          {"stack_at_limit_samples", snapshot.stack_at_limit_samples},
                          {"clipped_weight", snapshot.clipped_weight},
                          {"instance_pending_reclaimed_total", state.pending_reclaimed},

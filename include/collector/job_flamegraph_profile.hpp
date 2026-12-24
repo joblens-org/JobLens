@@ -26,6 +26,8 @@ struct Options {
     uint32_t min_block_us = 1000;
     uint32_t max_offcpu_per_cpu = 100;
     uint32_t pending_limit = JF_MAX_PENDING;
+    uint32_t user_depth = 64;
+    uint32_t kernel_depth = 32;
 
     static Options parse(const nlohmann::json& cfg);
 };
@@ -69,6 +71,11 @@ struct Snapshot {
     uint64_t clipped_weight = 0;
     uint64_t unresolved_samples = 0;
     uint64_t stack_at_limit_samples = 0;
+    uint64_t user_depth_exceeded = 0;
+    uint64_t kernel_depth_exceeded = 0;
+    uint64_t unresolved_user_samples = 0;
+    // Bounded records for the timed capture log, including structured refs.
+    std::vector<Snapshot> parts() const;
     // Absent when empty or any folded contribution has unproven bounds.
     std::optional<ObservationBounds> observed;
 
@@ -82,12 +89,16 @@ struct Snapshot {
 // JobID. A different attachment or membership epoch replaces the old window.
 class Windows {
 public:
+    explicit Windows(Options options = {}, size_t rows = 64)
+        : options_(options), rows_(rows) {}
     void bind(uint64_t job, uint64_t cookie, uint64_t member_epoch);
     void erase(uint64_t job);
     bool add(const void* bytes, size_t len, const KernelSymbols& symbols);
     Snapshot take(uint64_t job);
 
 private:
+    Options options_;
+    size_t rows_;
     struct Binding {
         uint64_t cookie;
         uint64_t epoch;

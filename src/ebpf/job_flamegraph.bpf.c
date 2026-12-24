@@ -124,7 +124,7 @@ static __always_inline int belongs_now(const struct jf_sample *s)
     return binding && binding->cookie == s->cookie && binding->member_epoch == s->member_epoch;
 }
 
-static __always_inline void capture(void *ctx, struct jf_sample *s, __u64 job,
+static __always_inline void capture(void *ctx, struct jf_config *cfg, struct jf_sample *s, __u64 job,
                                       struct jf_active binding, __u32 tgid)
 {
     s->job_id = job;
@@ -133,10 +133,15 @@ static __always_inline void capture(void *ctx, struct jf_sample *s, __u64 job,
     s->weight = 0;
     s->tgid = tgid;
     bpf_get_current_comm(s->comm, sizeof(s->comm));
-    long bytes = bpf_get_stack(ctx, s->user, sizeof(s->user), BPF_F_USER_STACK | BPF_F_USER_BUILD_ID);
-    s->user_frames = jf_frames(bytes, sizeof(s->user[0]), JF_USER_DEPTH);
-    bytes = bpf_get_stack(ctx, s->kernel, sizeof(s->kernel), 0);
-    s->kernel_frames = jf_frames(bytes, sizeof(s->kernel[0]), JF_KERNEL_DEPTH);
+    __u32 u = cfg->user_depth;
+    __u32 k = cfg->kernel_depth;
+    if (u > JF_USER_DEPTH) u = JF_USER_DEPTH;
+    if (k > JF_KERNEL_DEPTH) k = JF_KERNEL_DEPTH;
+    long bytes = bpf_get_stack(ctx, s->user, (u + 1) * sizeof(s->user[0]),
+                               BPF_F_USER_STACK | BPF_F_USER_BUILD_ID);
+    s->user_frames = jf_frames(bytes, sizeof(s->user[0]), JF_USER_DEPTH + 1);
+    bytes = bpf_get_stack(ctx, s->kernel, (k + 1) * sizeof(s->kernel[0]), 0);
+    s->kernel_frames = jf_frames(bytes, sizeof(s->kernel[0]), JF_KERNEL_DEPTH + 1);
 }
 
 static __always_inline void emit_sample(const struct jf_sample *s, __u64 begin_ns, __u64 end_ns)
@@ -148,7 +153,11 @@ static __always_inline void emit_sample(const struct jf_sample *s, __u64 begin_n
         JF_LOSS(s->cookie, ring_full);
         return;
     }
-    __builtin_memcpy(&record->sample, s, sizeof(*s));
+    /* Large fixed memcpy lowers to an unavailable libc call on BPF. */
+    _Static_assert(sizeof(*s) % 8 == 0, "whole-word ring payload");
+#pragma clang loop unroll(full)
+    for (int i = 0; i < sizeof(*s) / 8; i++)
+        ((volatile __u64 *)&record->sample)[i] = ((const __u64 *)s)[i];
     record->observed_begin_ns = begin_ns;
     record->observed_end_ns = end_ns;
     bpf_ringbuf_submit(record, BPF_RB_NO_WAKEUP);
@@ -206,7 +215,7 @@ int jf_oncpu(void *ctx)
     struct jf_session_control *ctl = session_control();
     const unsigned claim = session_claim(ctl, sample_ns);
     if (claim) {
-        capture(ctx, s, job, binding, tgid);
+        capture(ctx, cfg, s, job, binding, tgid);
         s->weight = 1;
         if (belongs_now(s)) emit_sample(s, sample_ns, sample_ns);
         session_release(ctl, claim);
@@ -251,7 +260,7 @@ static __always_inline int begin_wait(struct trace_event_raw_sched_switch *ctx,
     struct jf_sample *s = bpf_map_lookup_elem(&jf_scratch, &zero);
     if (!s)
         return 0;
-    capture(ctx, s, job, binding, tgid);
+    capture(ctx, cfg, s, job, binding, tgid);
     if (!belongs_now(s))
         return 0;
     struct jf_pending_key key = { .cookie = binding.cookie, .since_ns = now, .tid = tid };

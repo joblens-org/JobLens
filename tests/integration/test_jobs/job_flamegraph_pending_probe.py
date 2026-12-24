@@ -13,7 +13,7 @@ import time
 LOCATOR = struct.Struct('=QQII')  # cookie, since_ns, TID, pad
 ACTIVE = struct.Struct('=QQ')  # cookie, member_epoch
 PENDING_HEADER = struct.Struct('=QQQQIHH16s')
-PENDING_SIZE = 696
+PENDING_SIZE = PENDING_HEADER.size + 65 * 32 + 33 * 8  # user/kernel including lookahead
 
 
 class FdOptions(ctypes.Structure):

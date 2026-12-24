@@ -231,8 +231,8 @@ point_capture:
     on-cpu:
       enabled: false
       record: {schema: job_cpu_flamegraph/v1, kind: sample}
-      params: {mode: oncpu, sample_hz: 49}
+      params: {mode: oncpu, sample_hz: 49, user_depth: 64, kernel_depth: 32}
     off-cpu:
       enabled: false
       record: {schema: job_cpu_flamegraph/v1, kind: sample}
-      params: {mode: offcpu, min_block_us: 1000, max_offcpu_per_cpu: 200}
+      params: {mode: offcpu, min_block_us: 1000, max_offcpu_per_cpu: 200, user_depth: 64, kernel_depth: 32}
