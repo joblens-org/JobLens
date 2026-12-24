@@ -71,6 +71,9 @@ struct Snapshot {
     std::map<std::string, uint64_t> stacks;
     uint64_t total_weight = 0;
     uint64_t clipped_weight = 0;
+    uint64_t samples_total = 0;
+    size_t stack_candidates = 0;
+    bool candidates_compacted = false;
     uint64_t unresolved_samples = 0;
     uint64_t stack_at_limit_samples = 0;
     uint64_t user_depth_exceeded = 0;
@@ -82,9 +85,10 @@ struct Snapshot {
     std::optional<ObservationBounds> observed;
 
     std::string folded() const;
+    nlohmann::json stackWindow() const;
     // Bounded structured user-frame references for deferred symbolization.
     // The folded string remains the compatibility representation.
-    nlohmann::json frameRefs() const;
+    nlohmann::json frameRefs(bool ranked = false) const;
 };
 
 // One mode-wide ring feeds many windows; both routing and take() are keyed by
