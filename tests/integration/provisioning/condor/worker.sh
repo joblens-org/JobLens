@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # HTCondor worker provisioning — 在 Worker 节点部署 master + startd (参数化版本)
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../dnf_retry.sh"
 
 # ---------------------------------------------------------------------------
 # 帮助信息
@@ -148,12 +149,12 @@ echo "[worker] 设置主机名: ${HOSTNAME}..."
 hostnamectl set-hostname "${HOSTNAME}"
 
 echo "[worker] 添加 HTCondor 仓库 (${REPO_URL})..."
-dnf install -y dnf-plugins-core
+dnf_install_retry dnf-plugins-core
 dnf config-manager --set-enabled crb 2>/dev/null || true
-dnf install -y "${REPO_URL}"
+dnf_install_retry "${REPO_URL}"
 
 echo "[worker] 安装 HTCondor 软件包..."
-dnf install -y condor
+dnf_install_retry condor
 
 echo "[worker] 创建 99-test-cluster.conf (worker 角色)..."
 cat > /etc/condor/config.d/99-test-cluster.conf << EOF

@@ -76,14 +76,20 @@ jobs:
     env:
       KEEP_VMS: ${{ inputs.strict_gate && '0' || vars.KEEP_VMS || '0' }}
       STRICT_GATE: ${{ inputs.strict_gate && '1' || '0' }}
+      BOX_VERSION: '9.8.20260907'
       # Vagrant 默认使用 libvirt provider
       VAGRANT_DEFAULT_PROVIDER: libvirt
 
     steps:
       # ─── Step 0: 检出代码 ────────────────────────────────────
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.vagrant.d/boxes
+          key: vagrant-box-almalinux-9-9.8.20260907
 
       # ─── Step 1: 安装宿主依赖 (KVM + libvirt + Vagrant) ────
       - name: 安装宿主依赖
@@ -152,7 +158,7 @@ jobs:
           REPORT_ROOT=$(mktemp -d "${RUNNER_TEMP}/joblens-evidence-XXXXXXXX")
           echo "report_root=${REPORT_ROOT}" >> "${GITHUB_OUTPUT}"
           echo "=== 预下载 Vagrant box (加速首次启动) ==="
-          timeout 600s vagrant box add almalinux/9 --provider=libvirt >/dev/null 2>&1 || echo "box prefetch unavailable"
+          timeout 600s vagrant box add almalinux/9 --provider=libvirt --box-version "${BOX_VERSION}" >/dev/null 2>&1 || echo "box prefetch unavailable"
 
           echo ""
           echo "=== 环境诊断 (排查 provider 问题) ==="
@@ -207,9 +213,10 @@ jobs:
       # ─── Step 4: 上传结果 (总是执行) ──────────────────────────
       - name: 上传测试结果
         if: always() && env.STRICT_GATE != '1' && steps.run_preset.outputs.report_root != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: integration-test-results
+          overwrite: true
           path: ${{ steps.run_preset.outputs.report_root }}
           retention-days: 7
           # 尚未开启 strict gate；setup 失败时可能没有 pytest 报告。
@@ -218,9 +225,10 @@ jobs:
       - name: 上传严格门禁证据
         id: upload_strict_evidence
         if: always() && env.STRICT_GATE == '1' && steps.run_preset.outputs.report_root != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: integration-gate-evidence
+          overwrite: true
           path: ${{ steps.run_preset.outputs.report_root }}
           retention-days: 7
           if-no-files-found: error
@@ -228,9 +236,10 @@ jobs:
       # ─── Step 4b: 上传诊断日志 (仅在失败时) ────────────────────
       - name: 上传诊断日志
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: integration-diagnostics
+          overwrite: true
           path: /tmp/integration-diagnostics/diagnostics.log
           retention-days: 7
           # 诊断日志可能不存在 (如果 run_preset 完全成功), 允许丢失
@@ -264,36 +273,41 @@ jobs:
     if: inputs.candidate_sha != ''
     name: Gate VM (${{ matrix.check_id }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 4
       matrix:
         check_id: ${{ fromJSON(inputs.profiles_json) }}
     env:
       VAGRANT_DEFAULT_PROVIDER: libvirt
+      BOX_VERSION: '9.8.20260907'
       KEEP_VMS: '0'
       JOBLENS_GATE_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
       CHECK_ID: ${{ matrix.check_id }}
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.candidate_sha }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.plan_artifact }}
           path: ${{ runner.temp }}/plan
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.rpm_artifact }}
           path: ${{ runner.temp }}/candidate
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.vagrant.d/boxes
+          key: vagrant-box-almalinux-9-9.8.20260907
       - name: Set up isolated test tools
         run: |
           set -euo pipefail
@@ -374,15 +388,17 @@ jobs:
         if: ${{ success() && steps.gate_cleanup.outcome == 'success' }}
         run: |
           PYTHONPATH=tests/integration python3 scripts/ci/develop_gate.py vm-record --plan "$RUNNER_TEMP/plan/plan.json" --package-dir "$RUNNER_TEMP/candidate" --report-dir "$RUNNER_TEMP/vm-report" --check-id "$CHECK_ID" --output "$RUNNER_TEMP/vm-evidence/$CHECK_ID.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: gate-evidence-${{ github.run_attempt }}-${{ matrix.check_id }}
+          name: gate-evidence-${{ matrix.check_id }}
+          overwrite: true
           path: ${{ runner.temp }}/vm-evidence
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: gate-vm-diagnostics-${{ github.run_attempt }}-${{ matrix.check_id }}
+          name: gate-vm-diagnostics-${{ matrix.check_id }}
+          overwrite: true
           path: ${{ runner.temp }}/vm-report
           if-no-files-found: warn

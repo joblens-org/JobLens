@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../dnf_retry.sh"
 
 # =============================================================================
 # HTCondor 控制器节点部署脚本 (参数化版本)
@@ -138,12 +139,12 @@ echo "==> 设置主机名: ${HOSTNAME}..."
 hostnamectl set-hostname "${HOSTNAME}"
 
 echo "==> 添加 HTCondor 仓库 (${REPO_URL})..."
-dnf install -y dnf-plugins-core
+dnf_install_retry dnf-plugins-core
 dnf config-manager --set-enabled crb 2>/dev/null || true
-dnf install -y "${REPO_URL}"
+dnf_install_retry "${REPO_URL}"
 
 echo "==> 安装 HTCondor 软件包..."
-dnf install -y condor
+dnf_install_retry condor
 
 echo "==> 确保配置目录存在..."
 mkdir -p /etc/condor/config.d

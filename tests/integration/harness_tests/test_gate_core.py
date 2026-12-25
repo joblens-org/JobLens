@@ -401,3 +401,30 @@ def test_cache_and_retry_runners_skip_rebuild_but_keep_default_build(runner, tmp
                                   capture_output=True, text=True)
         assert explicit.returncode == 0, explicit.stdout + explicit.stderr
         assert calls.read_text().splitlines()[-1].endswith(" --custom")
+
+
+def test_parallel_runner_count_writes_complete_evidence(sandbox, tmp_path):
+    root, build, checks, calls, env = sandbox
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(plan_for(checks, root)))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    env.update(JOBLENS_GATE_PLAN=str(plan), JOBLENS_GATE_EVIDENCE_DIR=str(evidence),
+               JOBLENS_GATE_CORE_JOBS="2")
+    result = run_gate(root, build, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(calls.read_text().splitlines()) == [
+        f"alpha 1 0 1 {build} --suite all", f"beta 1 0 1 {build}"]
+    for name in ("alpha", "beta"):
+        record = json.loads((evidence / f"core.{name}.json").read_text())
+        assert record["result"] == "PASS" and len(record["test_processes"]) == 1
+        assert (evidence / f"core.{name}.log").read_text().strip() == "fixture test executed"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "not-a-number"])
+def test_invalid_parallel_runner_count_fails_closed(sandbox, value):
+    root, build, _, calls, env = sandbox
+    env["JOBLENS_GATE_CORE_JOBS"] = value
+    result = run_gate(root, build, env)
+    assert result.returncode != 0
+    assert not calls.exists()

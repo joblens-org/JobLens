@@ -207,7 +207,8 @@ ln -sfn python3 %{buildroot}/usr/lib/joblens/trigger-venv/bin/python%{joblens_py
 export JOBLENS_VERSION="%{_version}"
 %{buildroot}/usr/lib/joblens/trigger-venv/bin/pip install \
     --no-input --no-cache-dir --no-compile \
-    --require-hashes -r trigger/requirements.lock
+    --require-hashes --only-binary=grpcio,pydantic-core,pyyaml \
+    -r trigger/requirements.lock
 %{buildroot}/usr/lib/joblens/trigger-venv/bin/pip install \
     --no-input --no-cache-dir --no-compile \
     --no-deps trigger/

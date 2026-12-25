@@ -8,6 +8,7 @@ if [[ $# != 1 ]]; then
 fi
 export PYTHONDONTWRITEBYTECODE=1
 exec python3 - "$root" "$1" <<'PY'
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import importlib.util
 import json
@@ -156,12 +157,21 @@ def main():
         if dirty:
             fail("plan mode requires a clean tracked, staged and untracked worktree")
     print("core gate: " + ("plan mode" if evidence else "LOCAL mode; not PR evidence"), flush=True)
+    try:
+        jobs = int(os.environ.get("JOBLENS_GATE_CORE_JOBS", "1"))
+    except ValueError:
+        fail("JOBLENS_GATE_CORE_JOBS must be a positive integer")
+    if jobs < 1:
+        fail("JOBLENS_GATE_CORE_JOBS must be a positive integer")
     failed = False
     env = dict(os.environ, SKIP_BUILD="1", JOBLENS_SYSCALL_TRACE="0", JOBLENS_GATE_FAST="1")
-    # Each runner is invoked as an argv list from validated catalog fields.
+    # Each runner is invoked as an argv list from validated catalog fields. Each
+    # runner uses its own temporary link directory and results file, so selected
+    # checks can run concurrently against the read-only production objects.
     with tempfile.TemporaryDirectory(prefix="joblens-core-gate-") as temporary:
         work = Path(temporary)
-        for check in selected:
+
+        def run_check(check):
             identifier = check["id"]
             log = evidence / (identifier + ".log") if evidence else work / (identifier + ".log")
             results_path = work / (identifier + ".results.jsonl")
@@ -177,19 +187,26 @@ def main():
             elapsed = time.monotonic() - started
             results, optional, complete = test_results(results_path)
             ok = process.returncode == 0 and complete and log.stat().st_size > 0
-            failed |= not ok
             record = {"schema_version": 1, "check_id": identifier, "candidate_sha": candidate,
                       "plan_sha256": plan_sha, "result": "PASS" if ok else "FAIL",
                       "exit_code": process.returncode, "duration_seconds": round(elapsed, 3),
                       "test_processes": results, "optional_tests": optional, "log": identifier + ".log"}
             if evidence:
                 (evidence / (identifier + ".json")).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-            else:
-                sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
-                for item in optional:
-                    print(f"OPTIONAL {identifier} {item['name']} {item['result']}: {item['reason']}", flush=True)
-            print(f"{record['result']} {identifier} exit={process.returncode} "
-                  f"seconds={elapsed:.3f} tests={len(results)} complete={complete}", flush=True)
+            return ok, record, optional, log, identifier, complete
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(run_check, check) for check in selected]
+            for future in as_completed(futures):
+                ok, record, optional, log, identifier, complete = future.result()
+                failed |= not ok
+                if not evidence:
+                    sys.stdout.write(log.read_text(encoding="utf-8", errors="replace"))
+                    for item in optional:
+                        print(f"OPTIONAL {identifier} {item['name']} {item['result']}: {item['reason']}", flush=True)
+                print(f"{record['result']} {identifier} exit={record['exit_code']} "
+                      f"seconds={record['duration_seconds']:.3f} tests={len(record['test_processes'])} "
+                      f"complete={complete}", flush=True)
     return 1 if failed else 0
 
 

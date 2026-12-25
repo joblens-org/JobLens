@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+import re
 
 import pytest
 import yaml
@@ -75,7 +76,7 @@ def test_integration_preserves_old_events_and_exposes_one_reusable_entry():
         assert value["type"] == "string" and value["required"] == "true"
     job = data["jobs"]["gate-vm"]
     assert job["strategy"]["fail-fast"] == "false"
-    assert job["strategy"]["max-parallel"] == "2"
+    assert job["strategy"]["max-parallel"] == "4"
 
 
 def test_reusable_workflow_inherits_pull_request_event_but_selects_gate_job():
@@ -113,3 +114,36 @@ def test_python_host_has_leveldb_for_offline_harness():
     script = next(step["run"] for step in data["jobs"]["python_fast"]["steps"]
                   if step.get("name") == "Run Python checks in EL9 Python 3.9 and modern harness Python")
     assert "libleveldb-dev" in script and "ctypes" in script
+
+
+def test_workflow_actions_are_pinned_and_develop_gate_is_cancellable_with_timeouts():
+    for path in sorted((Path(ROOT) / ".github/workflows").glob("*.yml")):
+        raw = path.read_text()
+        for uses in re.findall(r"uses:\s*([^\s]+)\s*(?:#.*)?", raw):
+            if uses.startswith("./"):
+                continue
+            assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", uses), f"{path.name}: {uses}"
+            assert re.search(rf"uses:\s*{re.escape(uses)}\s+# v\d+", raw), f"{path.name}: {uses}"
+    gate = load(".github/workflows/develop-gate.yml")
+    assert gate["concurrency"]["cancel-in-progress"] == "true"
+    for name, job in gate["jobs"].items():
+        if "uses" not in job:
+            assert job.get("timeout-minutes"), name
+    assert "run_attempt" not in (Path(ROOT) / ".github/workflows/develop-gate.yml").read_text()
+    for job in gate["jobs"].values():
+        for step in job.get("steps", []):
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                assert step["with"].get("overwrite") == "true", step
+    assert gate["jobs"]["scope"]["steps"][-1]["with"]["name"] == "gate-plan"
+    assert gate["jobs"]["vm"]["with"]["plan_artifact"] == "gate-plan"
+    assert gate["jobs"]["vm"]["with"]["rpm_artifact"] == "joblens-el9-candidate"
+
+
+def test_ci_skips_pr_to_develop_and_cancels_stale_runs():
+    ci = load(".github/workflows/ci.yml")
+    assert "develop" not in ci["on"]["pull_request"]["branches"]
+    assert "develop" in ci["on"]["push"]["branches"]
+    assert ci["concurrency"]["cancel-in-progress"] == "true"
+    assert ci["jobs"]["build"]["timeout-minutes"] == "30"
+    images = [row["image"] for row in ci["jobs"]["build"]["strategy"]["matrix"]["target"]]
+    assert "fedora:latest" not in images and "fedora:44" in images

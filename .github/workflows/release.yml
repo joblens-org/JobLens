@@ -25,7 +25,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Extract and validate version
         id: version
@@ -57,9 +57,9 @@ jobs:
     strategy:
       matrix:
         target:
-          - { name: fedora, image: fedora:latest, preset: rpm-system-deps }
+          - { name: fedora, image: fedora:44, preset: rpm-system-deps }
           - { name: el9,   image: almalinux:9,   preset: rpm-system-deps }
-          - { name: fedora-static-epel, image: fedora:latest, preset: rpm-static-epel }
+          - { name: fedora-static-epel, image: fedora:44, preset: rpm-static-epel }
       fail-fast: false
     container:
       image: ${{ matrix.target.image }}
@@ -67,7 +67,7 @@ jobs:
       - name: Install git
         run: dnf install -y git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
           fetch-depth: 0
@@ -179,7 +179,7 @@ jobs:
           ls -lh build/release-rpm/
 
       - name: Upload RPM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unified-rpm-${{ matrix.target.name }}
           path: build/release-rpm/joblens-*.rpm
@@ -187,7 +187,7 @@ jobs:
           retention-days: 7
 
       - name: Upload TGZ artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unified-tgz-${{ matrix.target.name }}
           path: build/joblens-*-Linux-x86_64-*.tar.gz
@@ -200,10 +200,10 @@ jobs:
     runs-on: ubuntu-latest
     if: success()
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download unified packages (all distros)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: unified-*
           path: release-assets
@@ -264,7 +264,7 @@ jobs:
           } > RELEASE_NOTES.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ format('ver-{0}', needs.prepare.outputs.version) }}
           name: "JobLens ${{ needs.prepare.outputs.version }}"
