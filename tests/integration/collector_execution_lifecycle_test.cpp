@@ -464,11 +464,24 @@ void run(const std::string& base)
         [](uint64_t, const Job&, std::string&) { return true; });
     WriterManager::instance().registerWriter<CaptureWriter>("CaptureWriter");
 
+    // Hold the worker before its snapshot, not inside a collector hook:
+    // hooks run under the same scheduler lock that actual() must acquire.
+    struct RecordSource final : IJobRecordSource {
+        mutable std::mutex snapshot;
+        bool runtimeRecords(std::vector<JobRecord>& out) const override {
+            std::lock_guard lock(snapshot);
+            return JobRegistry::instance().runtimeRecords(out);
+        }
+        bool runtimeRecord(uint64_t id, std::optional<JobRecord>& out) const override {
+            return JobRegistry::instance().runtimeRecord(id, out);
+        }
+    };
+    static RecordSource source;
     auto& scheduler = CollectorScheduler::instance();
     // Composition: the runtime pulls desired state from the registry and
     // reports drain completion back to it. There is no implicit registration.
     JobRegistry& registry = JobRegistry::instance();
-    scheduler.attach(&registry, &registry);
+    scheduler.attach(&source, &registry);
     registry.setCollectionRuntime(&scheduler);
     scheduler.start();
 
@@ -581,12 +594,16 @@ void run(const std::string& base)
     CollectionRequest bind;
     bind.targets = {bound.job_id};
     bind.collectors = std::vector<std::string>{"job_event"};
+    // setCollectors wakes the worker before reading actual state. Observe
+    // the accepted-but-not-yet-applied case deterministically.
+    std::unique_lock hold_snapshot(source.snapshot);
     const auto bound_outcome = JobRegistry::instance().setCollectors(bind);
     check(bound_outcome.ok, "set must be accepted: " + bound_outcome.message);
     const auto& target = bound_outcome.targets.front();
     check(target.revision > 0, "the accepted revision must be committed");
     check(!target.actual.tracked,
           "a command must not claim an attachment before the runtime converges");
+    hold_snapshot.unlock();
     eventually([&] {
         return FakeJobEvent::added.load() > added_before_bind &&
                collector_status(scheduler, "job_event").at("job_count").get<size_t>() == 1;
@@ -637,12 +654,16 @@ void run(const std::string& base)
     bind_two.targets = {bound_two.job_id};
     bind_two.collectors = std::vector<std::string>{"job_event"};
     check(JobRegistry::instance().setCollectors(bind_two).ok, "second bind");
+    eventually([&] {
+        return registry.actualCollection(bound_two.job_id).collectors ==
+               std::vector<std::string>{"job_event"};
+    }, "second bind must reach the event lane before natural completion");
     const int removed_before_removal = FakeJobEvent::removed.load();
     check(JobRegistry::instance().removeJob(bound_two.job_id),
           "remove the bound instance");
     eventually([&] { return JobRegistry::instance().closingJobCount() == 0; },
                "bound instance was not acknowledged after removal");
-    check(FakeJobEvent::removed.load() > removed_before_removal,
+    check(FakeJobEvent::removed.load() == removed_before_removal + 1,
           "natural completion must detach a still-bound lane");
     check(collector_status(scheduler, "job_event").at("job_count").get<size_t>() == 0,
           "the removed instance must leave the lane");
