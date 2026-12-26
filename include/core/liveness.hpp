@@ -40,9 +40,10 @@ struct LivenessResult {
 // ticks (and boot id when the probe can see it); reused pids therefore read as
 // Dead, not Alive.
 struct CgroupMembership {
-    bool readable = false;  // false = unknown, never "empty"
+    bool readable = false;  // false alone never means "empty"
     std::vector<pid_t> pids;
     std::string error;
+    bool removed = false;  // parent still present, recorded child directory gone
 };
 
 using ProcessLivenessProbe = std::function<LivenessResult(const ProcessIdentity&)>;

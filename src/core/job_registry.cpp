@@ -1155,13 +1155,19 @@ void JobRegistry::evaluateRemovals(const PassRun& pass) {
             continue;
         }
 
-        if (absences < kAbsencesBeforeRetirement) continue;
         // Unknown is not death: an unreadable manager blocks the absence rule
         // exactly like a live one does.
         if (evidence.evidence.manager != LivenessState::Dead) continue;
         if (evidence.evidence.any_pid_identity_live || evidence.evidence.pid_identity_inconclusive)
             continue;
 
+        // Condor may delete the whole slot before we ever read an empty
+        // cgroup.procs. A manual job need not have a discovery source.
+        if (evidence.evidence.cgroup_removed) {
+            removeIfConfirmed(record, "manager ended, execution cgroup removed and no live members");
+            continue;
+        }
+        if (absences < kAbsencesBeforeRetirement) continue;
         removeIfConfirmed(
             record, "two complete source passes without an observation and no live pid identity");
     }
