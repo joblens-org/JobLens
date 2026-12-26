@@ -20,8 +20,10 @@
 #include <charconv>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -154,6 +156,25 @@ LivenessResult verify_process_identity(const ProcessIdentity& identity,
     return probed;
 }
 
+// ENOENT on cgroup.procs alone could also mean a missing mount or a
+// missing control file. Check the recorded slot relative to its still
+// accessible cgroup parent. Sibling jobs may legitimately be populated.
+static bool removed_cgroup(const std::filesystem::path& path)
+{
+    if (!path.is_absolute() || !path.has_filename()) return false;
+    const int parent = ::open(path.parent_path().c_str(),
+                              O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_PATH);
+    if (parent < 0) return false;
+    struct stat st{};
+    const bool removed =
+        ::fstatat(parent, path.filename().c_str(), &st, AT_SYMLINK_NOFOLLOW) < 0 &&
+        errno == ENOENT &&
+        ::fstatat(parent, "cgroup.procs", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(st.st_mode);
+    ::close(parent);
+    return removed;
+}
+
 CgroupMembershipProbe make_cgroup_membership_probe()
 {
     return [](const std::string& cgroup_path) -> CgroupMembership {
@@ -165,7 +186,9 @@ CgroupMembershipProbe make_cgroup_membership_probe()
         const std::string procs = cgroup_path + "/cgroup.procs";
         const int fd = ::open(procs.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
-            result.error = std::string("cannot read ") + procs + ": " + std::strerror(errno);
+            const int saved = errno;
+            result.removed = saved == ENOENT && removed_cgroup(cgroup_path);
+            result.error = std::string("cannot read ") + procs + ": " + std::strerror(saved);
             return result;
         }
         std::string content;

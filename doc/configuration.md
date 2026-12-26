@@ -96,6 +96,9 @@ switches. They answer different questions and never override each other:
 | per-type watcher | `job_registry_config.auto_discovery_types` | Does this scheduler type's discovery watcher start? (The adapter itself exists either way) | `[]` (off) |
 | automatic action | `<type>_job_watcher.auto_add` (`off` / `default` / `rule`) | What does the automatic path do with an observation of this type? | `off` |
 
+Quote `"off"` in YAML. Some YAML 1.1 tools serialize bare `off` as `false`,
+which is accepted as an alias for `off`. `true` is not a valid policy.
+
 The `auto_add` tri-state:
 
 | `auto_add` | Meaning |
@@ -739,7 +742,7 @@ Code location: `include/job_watcher/slurm_job_watcher.hpp`
 
 ```yaml
 slurm_job_watcher:
-  auto_add: off                 # off | default | rule
+  auto_add: "off"               # off | default | rule
   auto_add_collectors:
     - cpumem_collector
     - net_collector
@@ -939,7 +942,7 @@ file_writer_config:
   #     file_path: /var/log/joblens/cpumem.log
 
 condor_job_watcher:
-  auto_add: off
+  auto_add: "off"
   auto_add_collectors:
     - cpumem_collector
     - net_collector

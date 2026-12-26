@@ -259,7 +259,9 @@ MaintenanceConfig resolve_maintenance_config(const nlohmann::json& config)
                 // The tri-state key is the contract; an explicit value wins
                 // over every legacy combination once resolution completes.
                 const std::string text = scalar_text(*auto_add, prefix + "auto_add");
-                if (text == "off") {
+                // YAML 1.1 loaders can serialize bare off as false. There
+                // is no corresponding true: default and rule are distinct.
+                if (text == "off" || text == "false") {
                     settings.auto_add = AutoAdd::Off;
                 } else if (text == "default") {
                     settings.auto_add = AutoAdd::Default;

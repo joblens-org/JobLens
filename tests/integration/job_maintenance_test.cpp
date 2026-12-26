@@ -680,6 +680,21 @@ void case_config()
         };
         check(resolve(condor_add("off")).settings.at("condor").auto_add == AutoAdd::Off,
               "config: explicit auto_add=off resolves to Off");
+        // YAML 1.1 tools rewrite an unquoted "off" to boolean false. Even
+        // an unused watcher is parsed when wiring maintenance for Condor.
+        auto rewritten = condor_add("default");
+        rewritten["slurm_job_watcher"] = {{"auto_add", false}, {"auto_collect", true}};
+        const auto roundtrip = resolve(rewritten);
+        check(roundtrip.settings.at("slurm").auto_add == AutoAdd::Off &&
+                  roundtrip.settings.at("condor").auto_add == AutoAdd::Default,
+              "config: a rewritten Slurm off must not disable Condor maintenance");
+        bool rejected_true = false;
+        try {
+            (void)resolve(condor_add("true"));
+        } catch (const std::invalid_argument&) {
+            rejected_true = true;
+        }
+        check(rejected_true, "config: true cannot select between default and rule");
         check(resolve(condor_add("default")).settings.at("condor").auto_add ==
                   AutoAdd::Default,
               "config: explicit auto_add=default resolves to Default");
@@ -2610,6 +2625,52 @@ void run_manual_absence_removal(const std::string& base)
               "removes on absence, never after one pass and never on a non-empty cgroup");
 }
 
+// With no watcher, a Condor starter may remove its slot before the next
+// heartbeat. A missing membership file alone must not retire an execution.
+void run_removed_condor_slot(const std::string& base)
+{
+    namespace fs = std::filesystem;
+    const fs::path dir = fresh_dir(base, "removed-condor-slot");
+    const auto parent = dir / "htcondor";
+    const auto slot = parent / "slot1";
+    fs::create_directories(slot);
+    std::ofstream(parent / "cgroup.procs") << "";
+    std::ofstream(slot / "cgroup.procs") << "4150311\n";
+    FakeProbes probes;
+    probes.set_process(4150301, LivenessState::Alive, 616161);
+    probes.set_process(4150311, LivenessState::Alive, 616161);
+    auto options = legacy_heartbeat_options((dir / "db").string(), probes);
+    options.test_cgroup_probe = make_cgroup_membership_probe();
+    JobRegistry registry(options);
+    check(registry.addJob(make_manual_condor_job("1201.0", 4150301, 616161,
+                                               slot.string(), {4150311})),
+          "registration without discovery failed");
+    const auto present = [&] {
+        check(registry.reconcileNow(), "slot refresh failed");
+        return find_native(registry, "1201.0").has_value();
+    };
+    check(present(), "live slot retired");
+    probes.set_process(4150301, LivenessState::Dead);
+    probes.set_process(4150311, LivenessState::Dead);
+    fs::remove(slot / "cgroup.procs");
+    check(present(), "missing cgroup.procs in an existing slot is not removal");
+    fs::rename(parent, dir / "hidden");
+    check(present(), "a missing hierarchy is not a removed slot");
+    fs::rename(dir / "hidden", parent);
+    fs::remove(slot);
+    probes.set_process(4150301, LivenessState::Unknown);
+    check(present(), "unverified starter death retired the slot");
+    probes.set_process(4150301, LivenessState::Dead);
+    probes.set_process(4150311, LivenessState::Alive, 616161);
+    check(present(), "a surviving member must veto removal");
+    probes.set_process(4150311, LivenessState::Unknown);
+    check(present(), "an unreadable member must veto removal");
+    probes.set_process(4150311, LivenessState::Dead);
+    check(!present(), "dead starter and removed slot stayed active without a watcher");
+    registry.deinit();
+    pass_case("REMOVED-SLOT", "manual Condor execution retired after slot removal");
+}
+
 // ---------------------------------------------------------------------------
 // EVENT-ADMISSION: the admission gate is a creation gate; an event for an
 // already-tracked identity updates it under a closed gate
@@ -2878,6 +2939,7 @@ int main(int argc, char** argv)
         run_discovery_create_only(base);
         run_manual_refresh_parity(base);
         run_manual_absence_removal(base);
+        run_removed_condor_slot(base);
         run_event_admission_create_only(base);
         run_manager_conflict_tracking(base);
         run_pass_admission_create_only(base);

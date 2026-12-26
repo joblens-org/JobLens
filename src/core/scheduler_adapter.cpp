@@ -76,6 +76,7 @@ RefreshResult ISchedulerAdapter::probeExecutionEvidence(
     const std::string cgroup_path = cgroup_probe ? cgroupPathOf(job) : std::string{};
     if (!cgroup_path.empty() && cgroup_probe) {
         const CgroupMembership membership = cgroup_probe(cgroup_path);
+        result.cgroup_removed = membership.removed;
         if (membership.readable) {
             if (membership.pids.empty()) result.cgroup_empty_confirmed = true;
             for (const pid_t pid : membership.pids) {

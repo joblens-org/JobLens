@@ -94,6 +94,9 @@ job_registry_config:
 | 按类型启停 Watcher | `job_registry_config.auto_discovery_types` | 该调度器类型的发现 Watcher 是否启动？（adapter 本身始终存在） | `[]`（关） |
 | 自动路径动作 | `<type>_job_watcher.auto_add`（`off` / `default` / `rule`） | 自动路径对该类型的观测做什么？ | `off` |
 
+YAML 中请写成 `"off"`。部分 YAML 1.1 工具会把未加引号的 `off` 写成
+`false`，因此也接受 `false` 表示关闭。`true` 不能指定具体策略，仍为无效值。
+
 `auto_add` 的三态：
 
 | `auto_add` | 含义 |
@@ -644,7 +647,7 @@ condor_job_watcher:
 
 ```yaml
 slurm_job_watcher:
-  auto_add: off                 # off | default | rule
+  auto_add: "off"               # off | default | rule
   auto_add_collectors:
     - cpumem_collector
     - net_collector
@@ -844,7 +847,7 @@ file_writer_config:
   #     file_path: /var/log/joblens/cpumem.log
 
 condor_job_watcher:
-  auto_add: off
+  auto_add: "off"
   auto_add_collectors:
     - cpumem_collector
     - net_collector
