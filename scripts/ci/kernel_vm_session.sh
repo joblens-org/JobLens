@@ -23,7 +23,7 @@ kernel_vm_session() {
 set -euo pipefail
 cd /vagrant/source
 sudo -n bash scripts/install-deps.sh
-sudo -n dnf install -y strace util-linux python3-pyyaml
+sudo -n bash -c 'source /vagrant/source/tests/integration/provisioning/dnf_retry.sh && dnf_install_retry strace util-linux python3-pyyaml'
 test -r /sys/kernel/btf/vmlinux
 test "$(id -u)" -ne 0
 uname -rs

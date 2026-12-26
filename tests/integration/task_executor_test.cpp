@@ -580,8 +580,19 @@ void stop_and_snapshot()
         check(executor.request(*queued, RequestPolicy::Remember), "discard queued request");
         check(executor.snapshot().at("currentQueuedTasks") == 1, "discard queued observed");
 
+        // Stop must claim the queued slot before the running blocker is
+        // released; otherwise the worker can pick the queued task during the
+        // release/open race and this assertion becomes scheduling-dependent.
+        std::thread stopping([&] { executor.shutdown(); });
+        try {
+            eventually([&] { return executor.stopped(); }, "discard shutdown entered");
+        } catch (...) {
+            release_blocker.open();
+            stopping.join();
+            throw;
+        }
         release_blocker.open();
-        executor.shutdown();
+        stopping.join();
         check(executor.snapshot().at("discardedQueuedOnStop") == 1,
               "discard counted on stop");
     }
