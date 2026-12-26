@@ -10,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -274,6 +275,31 @@ std::string_view KernelSymbols::resolve(uint64_t ip) const
     return next == symbols_.begin() ? std::string_view{} : std::string_view(std::prev(next)->second);
 }
 
+namespace {
+using Stack = std::map<std::string, uint64_t>::value_type;
+
+std::vector<const Stack*> rankedStacks(const Snapshot& snapshot)
+{
+    std::vector<const Stack*> rows;
+    rows.reserve(snapshot.stacks.size());
+    for (const auto& row : snapshot.stacks) rows.push_back(&row);
+    std::sort(rows.begin(), rows.end(), [](const Stack* a, const Stack* b) {
+        return a->second != b->second ? a->second > b->second : a->first < b->first;
+    });
+    return rows;
+}
+
+void retainTop(Snapshot& snapshot, size_t limit)
+{
+    if (snapshot.stacks.size() <= limit) return;
+    const auto rows = rankedStacks(snapshot);
+    for (size_t i = limit; i < rows.size(); ++i) {
+        snapshot.clipped_weight = add_weight(snapshot.clipped_weight, rows[i]->second);
+        snapshot.stacks.erase(rows[i]->first);
+    }
+}
+} // namespace
+
 std::string Snapshot::folded() const
 {
     std::string out;
@@ -283,10 +309,20 @@ std::string Snapshot::folded() const
     return out;
 }
 
-nlohmann::json Snapshot::frameRefs() const
+nlohmann::json Snapshot::stackWindow() const
+{
+    return {{"samples_total", samples_total}, {"stacks_returned", stacks.size()},
+            {"stacks_total", candidates_compacted ? nlohmann::json(nullptr) : nlohmann::json(stack_candidates)},
+            {"candidates_compacted", candidates_compacted}, {"truncated", clipped_weight != 0},
+            {"rank_by", "retained_weight_desc"}};
+}
+
+nlohmann::json Snapshot::frameRefs(bool ranked) const
 {
     auto refs = nlohmann::json::array();
+    std::map<std::pair<std::string, std::string>, size_t> positions;
     for (const auto& [stack, weight] : stacks) {
+        std::set<std::string> seen;
         const auto separator = stack.find(';');
         const auto comm = separator == std::string::npos ? stack : stack.substr(0, separator);
         size_t begin = separator == std::string::npos ? stack.size() : separator + 1;
@@ -303,15 +339,28 @@ nlohmann::json Snapshot::frameRefs() const
                     });
                 };
                 if (build.size() == 40 && validHex(build) && validHex(offset)) {
-                    refs.push_back({{"comm", comm}, {"frame", frame}, {"build_id", build},
-                                    {"offset", "0x" + offset}, {"offset_kind", "elf_file_offset"},
-                                    {"weight", weight}});
+                    if (!ranked || seen.insert(frame).second) {
+                        const auto entry = ranked ? positions.emplace(std::make_pair(comm, frame), refs.size())
+                                                  : std::make_pair(positions.end(), true);
+                        if (entry.second) {
+                            refs.push_back({{"comm", comm}, {"frame", frame}, {"build_id", build},
+                                            {"offset", "0x" + offset}, {"offset_kind", "elf_file_offset"},
+                                            {"weight", weight}});
+                        } else {
+                            auto& sum = refs[entry.first->second]["weight"];
+                            sum = add_weight(sum.get<uint64_t>(), weight);
+                        }
+                    }
                 }
             }
             if (end == std::string::npos) break;
             begin = end + 1;
         }
     }
+    // Equal weights retain the deterministic traversal order of stacks.
+    if (ranked) std::stable_sort(refs.begin(), refs.end(), [](const auto& a, const auto& b) {
+        return a.at("weight") > b.at("weight");
+    });
     return refs;
 }
 
@@ -323,7 +372,8 @@ std::vector<Snapshot> Snapshot::parts() const
     result.front().observed = observed;
     result.front().total_weight = result.front().clipped_weight = clipped_weight;
     size_t bytes = 0;
-    for (const auto& [stack, weight] : stacks) {
+    for (const auto* row : rankedStacks(*this)) {
+        const auto& [stack, weight] = *row;
         const auto cost = nlohmann::json(stack).dump().size() + 24;
         if (result.back().stacks.size() == max_rows || bytes + cost > 58 * 1024) {
             result.emplace_back();
@@ -395,8 +445,16 @@ bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
         ++window.stack_at_limit_samples;
     auto found = window.stacks.find(stack);
     if (found != window.stacks.end()) found->second = add_weight(found->second, event.weight);
-    else if (window.stacks.size() < rows_) window.stacks.emplace(std::move(stack), event.weight);
-    else window.clipped_weight = add_weight(window.clipped_weight, event.weight);
+    else {
+        window.stacks.emplace(std::move(stack), event.weight);
+        // Allow late arrivals to accumulate. Under sustained overload, compact
+        // in batches; dropped weight is never attributed to a retained stack.
+        if (window.stacks.size() > 4 * rows_) {
+            retainTop(window, 2 * rows_);
+            window.candidates_compacted = true;
+        }
+    }
+    ++window.samples_total;
 
     // Clipped stacks also contribute to the snapshot. Keep the legacy weight
     // for unproven times, but never stream a partial observation window.
@@ -418,6 +476,9 @@ Snapshot Windows::take(uint64_t job)
 {
     auto it = bindings_.find(job);
     if (it == bindings_.end()) return {};
-    return std::exchange(it->second.window, {});
+    auto snapshot = std::exchange(it->second.window, {});
+    snapshot.stack_candidates = snapshot.stacks.size();
+    retainTop(snapshot, rows_);
+    return snapshot;
 }
 } // namespace joblens::flamegraph

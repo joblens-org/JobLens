@@ -370,6 +370,39 @@ void depth_and_chunks()
     check(total == 170 && !snapshot.stack_at_limit_samples, "deep stack totals changed");
 }
 
+void ranked_output()
+{
+    f::Windows windows({}, 2);
+    windows.bind(10,20,1);
+    for (uint64_t weight : {1, 2, 40}) {
+        auto event = timed_sample(100, 100 + weight);
+        event.sample.user[0].offset = weight;
+        check(windows.add(&event, sizeof(event), {}), "weighted sample rejected");
+    }
+    auto snap = windows.take(10);
+    check(snap.total_weight == 43 && snap.clipped_weight == 1 &&
+          snap.folded().find("+0x28") != std::string::npos, "late hot stack displaced by arrival order");
+    check(snap.stackWindow().at("stacks_total") == 3 && snap.samples_total == 3, "wrong stack totals");
+    for (uint64_t i = 1; i <= 10; ++i) {
+        auto event = timed_sample(100, 100 + i);
+        event.sample.user[0].offset = i;
+        windows.add(&event, sizeof(event), {});
+    }
+    snap = windows.take(10);
+    check(snap.stackWindow().at("stacks_total").is_null() && snap.candidates_compacted &&
+          snap.clipped_weight == 36 && snap.total_weight == 55, "compaction lost weight or invented a total");
+    f::Snapshot wide;
+    const std::string prefix = "proc;u:0123456789abcdef0123456789abcdef01234567+0x";
+    for (int i=0; i<65; ++i) wide.stacks[prefix + std::to_string(i)] = 1;
+    wide.stacks[prefix + "ff"] = 100;
+    auto chunks = wide.parts();
+    check(chunks.size()==2 && chunks.front().stacks.count(prefix+"ff"), "hot stack sent after first part");
+    wide.stacks[prefix+"aa;"+prefix.substr(5)+"aa;"+prefix.substr(5)+"ff"] = 10;
+    auto refs = wide.frameRefs(true);
+    check(refs.size() == 67 && refs.at(0).at("weight") == 110 && refs.at(1).at("weight") == 10,
+          "reference ranking double-counted a recursive frame");
+}
+
 void pending_probe_layout()
 {
     // The existing OFF-CPU acceptance probe reads the pending map by layout.
@@ -387,6 +420,7 @@ int main()
         {"validity", rejects_bad_records}, {"config", config}, {"scope", verifies_scope_and_retirement},
         {"kernel-inputs", validates_kernel_stack_inputs}, {"admission-rollback", failed_admission_releases_capacity},
         {"pending-probe-layout", pending_probe_layout}, {"depth-and-chunks", depth_and_chunks},
+        {"ranked-output", ranked_output},
     };
     bool failed = false;
     for (const auto& test : cases) {
