@@ -137,7 +137,7 @@ struct BpfCapture::Impl {
 };
 
 BpfCapture::BpfCapture(const Job& job, uint64_t generation, std::string_view filename,
-                       std::initializer_list<std::string_view> programs)
+                       const std::vector<std::string_view>& programs)
     : impl_(std::make_unique<Impl>())
 {
 #if !defined(__x86_64__) || defined(__ILP32__)

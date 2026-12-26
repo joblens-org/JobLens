@@ -20,6 +20,6 @@ namespace profile {
 bool ioTraceLayout(std::string_view format, bool enter, bool positioned) noexcept;
 bool ioTraceAvailable(std::string_view op, bool positioned);
 // Require a matching native BTF prototype before asking libbpf to load fentry.
-bool ioVfsPrototype(bool write);
+bool ioVfsPrototypes(bool need_read, bool need_write);
 
 } // namespace profile

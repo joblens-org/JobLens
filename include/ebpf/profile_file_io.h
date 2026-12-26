@@ -182,6 +182,35 @@ static __always_inline int profile_io_visible_frame(const struct profile_io_stac
     return nonzero != 0;
 }
 
+/* Filter negatives only. A collision must still pass the full member check. */
+static __always_inline profile_io_u64 profile_io_tgid_bit(profile_io_u32 tgid)
+{
+    return 1ull << (tgid & 63);
+}
+
+/* Keep exactly the same frames as i < slots && profile_io_visible_frame().
+ * Branching per slot multiplies verifier states across the unrolled stack.
+ * The native x86-64 ABI packs status in the low 32 bits of word 0, then
+ * twenty build-ID bytes and an offset (possibly a fallback IP). */
+static __always_inline unsigned profile_io_scrub_frame(struct profile_io_stack_frame *frame,
+                                                        unsigned i, unsigned slots)
+{
+    profile_io_u64 words[4];
+    __builtin_memcpy(words, frame, sizeof(words));
+    const profile_io_u64 id = (words[0] >> 32) | words[1] | words[2];
+    /* Both indices are bounded by STACK_MAX. Unsigned subtraction sets
+     * the high bit on underflow; x | -x sets it for any nonzero x. */
+    const unsigned in_range = (i - slots) >> 31;
+    const profile_io_u64 mismatch = (profile_io_u32)frame->status ^ 1u;
+    const unsigned valid_status = (unsigned)((mismatch - 1) >> 63);
+    const unsigned has_id = (unsigned)((id | (0ull - id)) >> 63);
+    const unsigned keep = in_range & valid_status & has_id;
+    const profile_io_u64 mask = 0ull - keep;
+    for (unsigned j = 0; j < 4; ++j) words[j] &= mask;
+    __builtin_memcpy(frame, words, sizeof(words));
+    return keep;
+}
+
 static __always_inline unsigned profile_io_stack_failure(long result)
 {
     return result == -95 || result == -38 ? PROFILE_IO_STACK_UNSUPPORTED : PROFILE_IO_STACK_UNWIND_FAILED;

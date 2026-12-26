@@ -61,9 +61,20 @@ static __always_inline struct profile_io_thread io_thread(void)
                                       .tid = (u32)pid_tgid, .tgid = pid_tgid >> 32};
 }
 
+/* Patched once before I/O attachment. The all-ones default lets private
+ * object-only loaders use the original exact lookup without filtering. */
+volatile u64 io_tgids SEC(".data.io_tgids") = ~0ull;
+
+static __always_inline bool io_member(u32 *member)
+{
+    const u32 tgid = bpf_get_current_pid_tgid() >> 32;
+    if (!(io_tgids & profile_io_tgid_bit(tgid))) return false;
+    return profile_member_tgid(tgid, member);
+}
+
 static __always_inline bool native_member(void *ctx, u32 *member)
 {
-    if (!profile_member(member)) return false;
+    if (!io_member(member)) return false;
     if (!profile_native_syscall(ctx)) {
         profile_issue(PROFILE_ISSUE_ABI);
         return false;
@@ -128,7 +139,8 @@ static __always_inline int io_enter(struct io_named_enter *ctx, unsigned op)
     return 0;
 }
 
-static __always_inline void io_admit(u32 bank, u64 seq, unsigned candidates,
+/* Keep retry states separate from the unrolled stack scrub. */
+static __noinline void io_admit(u32 bank, u64 seq, unsigned candidates,
                                     unsigned *admitted, unsigned *contended)
 {
     if (!candidates) return;
@@ -172,8 +184,7 @@ static __always_inline bool io_sample_with_stack(void *ctx, const struct profile
     }
 #pragma unroll
     for (unsigned i = 0; i < PROFILE_IO_STACK_MAX; ++i) {
-        if (i < frames && profile_io_visible_frame(&event->frames[i])) ++valid;
-        else __builtin_memset(&event->frames[i], 0, sizeof(event->frames[i]));
+        valid += profile_io_scrub_frame(&event->frames[i], i, frames);
     }
     event->stack_slots = frames;
     if (!frames) {
@@ -342,7 +353,7 @@ static __always_inline int io_vfs_verified(struct file *file, bool write, u32 me
 static __always_inline int io_vfs(struct file *file, bool write)
 {
     u32 member = 0;
-    if (!profile_member(&member)) return 0;
+    if (!io_member(&member)) return 0;
     struct profile_control *ctl = profile_control_get();
     unsigned ticket = profile_activity_begin(ctl);
     if (ticket) {
