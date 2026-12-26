@@ -680,6 +680,21 @@ void case_config()
         };
         check(resolve(condor_add("off")).settings.at("condor").auto_add == AutoAdd::Off,
               "config: explicit auto_add=off resolves to Off");
+        // YAML 1.1 tools rewrite an unquoted "off" to boolean false. Even
+        // an unused watcher is parsed when wiring maintenance for Condor.
+        auto rewritten = condor_add("default");
+        rewritten["slurm_job_watcher"] = {{"auto_add", false}, {"auto_collect", true}};
+        const auto roundtrip = resolve(rewritten);
+        check(roundtrip.settings.at("slurm").auto_add == AutoAdd::Off &&
+                  roundtrip.settings.at("condor").auto_add == AutoAdd::Default,
+              "config: a rewritten Slurm off must not disable Condor maintenance");
+        bool rejected_true = false;
+        try {
+            (void)resolve(condor_add("true"));
+        } catch (const std::invalid_argument&) {
+            rejected_true = true;
+        }
+        check(rejected_true, "config: true cannot select between default and rule");
         check(resolve(condor_add("default")).settings.at("condor").auto_add ==
                   AutoAdd::Default,
               "config: explicit auto_add=default resolves to Default");

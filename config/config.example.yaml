@@ -57,7 +57,7 @@ condor_job_watcher:
   auto_add_collectors: [cpumem_collector]
 
 slurm_job_watcher:
-  auto_add: off
+  auto_add: "off"
   rules_dir: /etc/JobLens/rules/slurm_jobs
   auto_add_collectors: [cpumem_collector]
 
