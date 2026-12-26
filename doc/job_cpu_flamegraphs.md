@@ -78,9 +78,10 @@ elapsed wall time. Preempted and other runnable switch-outs, short waits,
 unfinished sleeps at detach, and unsampled events are not counted. There is no
 final-window delivery guarantee.
 
-`u:<Build ID>+0x<file offset>` is a stable user frame. A symbolizer can resolve
-it later from the matching ELF/debug file, translating the file offset using
-its program headers. Live user function-name/DWARF and JIT symbolization are not
+`u:<Build ID>+0x<file offset>` is a user frame reference. The
+[local symbolizer](profile-symbolize.md) verifies the matching ELF and
+executable segment before looking up a function or source line.
+Live user function-name/DWARF and JIT symbolization are not
 part of this collector. On Linux this path uses kernel-native callchain walking;
 frame-pointer-enabled userspace produces better stacks. Kernel frames in core
 text use `k:<symbol>` when available. Raw user and kernel virtual addresses are
