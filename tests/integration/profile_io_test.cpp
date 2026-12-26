@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -38,7 +39,6 @@
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
-#include <cstring>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -177,6 +177,27 @@ void testRingPrefix()
 
 void testStackPolicy()
 {
+    // Compare every build-ID byte (including the high bit) and stack boundary
+    // against the simpler decoder. No byte from an invalid slot may escape.
+    static_assert(sizeof(profile_io_stack_frame) == 32);
+    const profile_io_stack_frame zero{};
+    for (const int status : {0, 1, 2, -1, std::numeric_limits<int>::min()}) {
+        for (int byte = -1; byte < PROFILE_IO_BUILD_ID_BYTES; ++byte) {
+            profile_io_stack_frame original{};
+            original.status = status;
+            original.offset = UINT64_MAX;
+            if (byte >= 0) original.build_id[byte] = 0x80;
+            for (unsigned slots = 0; slots <= PROFILE_IO_STACK_MAX; ++slots) {
+                for (unsigned i = 0; i < PROFILE_IO_STACK_MAX; ++i) {
+                    auto got = original;
+                    const bool keep = i < slots && profile_io_visible_frame(&original);
+                    check(profile_io_scrub_frame(&got, i, slots) == unsigned(keep) &&
+                          std::memcmp(&got, keep ? &original : &zero, sizeof(got)) == 0,
+                          "stack scrub changed a valid frame or exposed an invalid frame");
+                }
+            }
+        }
+    }
     profile_io_stack_frame frame{};
     frame.status = 2; // BPF_STACK_BUILD_ID_IP, not a build-ID/file-offset result.
     frame.offset = 0xfeedface;
@@ -293,7 +314,7 @@ static int testKernel(const char* path, bool object_identity, bool stack)
         check(profile::ioTraceAvailable(op, std::string_view(op).find('p') == 0), "named syscall layout");
     }
     if (object_identity) {
-        check(profile::ioVfsPrototype(false) && profile::ioVfsPrototype(true), "read and write native BTF prototype");
+        check(profile::ioVfsPrototypes(true, true), "read and write native BTF prototype");
     }
     std::unique_ptr<bpf_object, decltype(&bpf_object__close)> bpf(bpf_object__open_file(path, nullptr), bpf_object__close);
     check(bpf && !libbpf_get_error(bpf.get()), "open private I/O object");
@@ -355,9 +376,15 @@ static int testKernel(const char* path, bool object_identity, bool stack)
     const int cpus = libbpf_num_possible_cpus();
     check(cpus > 0, "possible CPUs");
     std::vector<profile_io_stats> counters(cpus);
+    const int filter = map(".data.io_tgids");
+    const uint64_t empty = 0, target = profile_io_tgid_bit(pid);
+    check(!bpf_map_update_elem(filter, &zero, &empty, BPF_EXIST), "deny all in private fixture");
     set(control.seq, 1);
     set(control.live, 1);
     char bytes[16]{};
+    check(pread(ro.fd, bytes, 1, 0) == 1 && ring.producer() == ring.consumer(),
+          "negative filter suppresses even an otherwise verified target");
+    check(!bpf_map_update_elem(filter, &zero, &target, BPF_EXIST), "enable the verified target");
     check(pread(ro.fd, bytes, 8, 2) == 2 && std::string_view(bytes, 2) == "CD", "actual short read");
     check(pread(ro.fd, bytes, 8, 4) == 0, "actual EOF");
     check(pread(ro.fd, bytes, 8, -1) == -1 && errno == EINVAL, "negative offset truth");
@@ -372,6 +399,9 @@ static int testKernel(const char* path, bool object_identity, bool stack)
     auto neighbor = fork();
     check(neighbor >= 0, "fork a same-workload nonmember");
     if (!neighbor) {
+        // Emulate another allowed TGID colliding with this nonmember.
+        const uint64_t collision = target | profile_io_tgid_bit(getpid() + 64);
+        if (bpf_map_update_elem(filter, &zero, &collision, BPF_EXIST)) _exit(3);
         for (int i = 0; i < 300; ++i) if (pread(ro.fd, bytes, 1, 0) != 1) _exit(2);
         _exit(0);
     }

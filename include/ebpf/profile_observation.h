@@ -160,9 +160,8 @@ static __always_inline bool profile_native_syscall(void *ctx)
            !(BPF_CORE_READ(task, thread_info.flags) & tif_addr32);
 }
 
-static __always_inline bool profile_member(u32 *slot)
+static __always_inline bool profile_member_tgid(u32 tgid, u32 *slot)
 {
-    u32 tgid = bpf_get_current_pid_tgid() >> 32;
     struct profile_expected_member *m = profile_birth_member(tgid);
     if (!m)
         return false;
@@ -178,6 +177,11 @@ static __always_inline bool profile_member(u32 *slot)
     }
     *slot = m->slot;
     return true;
+}
+
+static __always_inline bool profile_member(u32 *slot)
+{
+    return profile_member_tgid(bpf_get_current_pid_tgid() >> 32, slot);
 }
 
 static __always_inline unsigned profile_claim_seq(u64 *out_seq)
