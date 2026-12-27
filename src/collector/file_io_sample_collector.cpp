@@ -43,6 +43,8 @@ using namespace profile;
 using nlohmann::json;
 
 constexpr std::string_view schema = "file_io_sample/v1";
+constexpr std::string_view shared_exit = "io_shared_exit";
+constexpr std::string_view shared_stack = "io_shared_stack";
 constexpr std::array<std::string_view, PROFILE_IO_OPS> op_names{"read", "write", "pread64", "pwrite64"};
 constexpr std::array<std::string_view, PROFILE_IO_RESULTS> result_names{
     "full_positive", "short_positive", "zero", "errno", "restart", "unexpected"};
@@ -88,6 +90,17 @@ struct IoCapture final : BpfCapture {
         for (auto typed : options.ops) enabled_ops |= 1u << opIndex(typed);
         for (const auto name : programs) {
             auto* probe = program(name);
+            if (name == shared_exit || name == shared_stack) {
+                for (auto typed : options.ops) {
+                    const auto op = opIndex(typed);
+                    const auto event = "sys_exit_" + std::string(op_names[op]);
+                    bpf_tracepoint_opts opts{};
+                    opts.sz = sizeof(opts);
+                    opts.bpf_cookie = op + 1;
+                    addLink(bpf_program__attach_tracepoint_opts(probe, "syscalls", event.c_str(), &opts));
+                }
+                continue;
+            }
             addLink(name.substr(0, 7) == "io_vfs_" ? bpf_program__attach_trace(probe)
                                                   : bpf_program__attach(probe));
         }
@@ -120,7 +133,10 @@ struct IoCapture final : BpfCapture {
             throw CaptureError("unsupported", "tracepoint user stack helper is unavailable");
         }
         if (!IoRing::supported()) throw CaptureError("unsupported", "fixed-prefix I/O drain requires libbpf >= 1.5");
-        // Keep the autoload allowlist and the actual attachments identical.
+        // Verification dominates setup for stack exits. With attach cookies
+        // only one copy of the exit program needs to be verified per capture.
+        const bool share_exit = options.ops.size() > 1 &&
+            libbpf_probe_bpf_helper(BPF_PROG_TYPE_TRACEPOINT, BPF_FUNC_get_attach_cookie, nullptr) == 1;
         std::vector<std::string> hooks;
         bool read = false, write = false;
         for (auto typed : options.ops) {
@@ -130,12 +146,13 @@ struct IoCapture final : BpfCapture {
                 throw CaptureError("unsupported", "unexpected or inaccessible named syscall format: " + name);
             }
             hooks.push_back("io_enter_" + name);
-            hooks.push_back((stack ? "io_stack_" : "io_exit_") + name);
+            if (!share_exit) hooks.push_back((stack ? "io_stack_" : "io_exit_") + name);
             read |= !profile_io_is_write(op);
             write |= profile_io_is_write(op);
         }
         std::vector<std::string_view> programs{"io_thread_exit"};
         programs.insert(programs.end(), hooks.begin(), hooks.end());
+        if (share_exit) programs.push_back(stack ? shared_stack : shared_exit);
         if (options.identity_mode == IdentityMode::Object) {
             if (!ioVfsPrototypes(read, write)) {
                 throw CaptureError("unsupported", "required VFS fentry prototype is not available");

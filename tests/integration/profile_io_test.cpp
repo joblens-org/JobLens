@@ -318,10 +318,15 @@ static int testKernel(const char* path, bool object_identity, bool stack)
     }
     std::unique_ptr<bpf_object, decltype(&bpf_object__close)> bpf(bpf_object__open_file(path, nullptr), bpf_object__close);
     check(bpf && !libbpf_get_error(bpf.get()), "open private I/O object");
+    const bool shared = object_identity &&
+        libbpf_probe_bpf_helper(BPF_PROG_TYPE_TRACEPOINT, BPF_FUNC_get_attach_cookie, nullptr) == 1;
     bpf_program* program = nullptr;
     bpf_object__for_each_program(program, bpf.get()) {
         const auto name = std::string_view(bpf_program__name(program));
-        if ((!object_identity && name.find("io_vfs_") == 0) ||
+        const bool shared_exit = name == "io_shared_stack" || name == "io_shared_exit";
+        const bool per_op_exit = name.find("io_stack_") == 0 || name.find("io_exit_") == 0;
+        if ((shared_exit && (!shared || name != (stack ? "io_shared_stack" : "io_shared_exit"))) ||
+            (per_op_exit && shared) || (!object_identity && name.find("io_vfs_") == 0) ||
             (!stack && name.find("io_stack_") == 0) || (stack && name.find("io_exit_") == 0)) {
             check(bpf_program__set_autoload(program, false) == 0, "disable unselected program variant explicitly");
         }
@@ -335,10 +340,22 @@ static int testKernel(const char* path, bool object_identity, bool stack)
     KernelLinks links;
     bpf_object__for_each_program(program, bpf.get()) {
         if (!bpf_program__autoload(program)) continue;
+        if (std::string_view(bpf_program__name(program)).find("io_shared_") == 0) {
+            bpf_tracepoint_opts opts{};
+            opts.sz = sizeof(opts);
+            for (const auto* event : {"sys_exit_read", "sys_exit_write", "sys_exit_pread64", "sys_exit_pwrite64"}) {
+                ++opts.bpf_cookie;
+                auto* link = bpf_program__attach_tracepoint_opts(program, "syscalls", event, &opts);
+                check(link && !libbpf_get_error(link), event);
+                links.links.push_back(link);
+            }
+            continue;
+        }
         auto* link = bpf_program__attach(program);
         check(link && !libbpf_get_error(link), bpf_program__name(program));
         links.links.push_back(link);
     }
+    check(links.links.size() == (object_identity ? 13u : 11u), "one link per requested hook");
     profile::IoRing ring(map("io_ring"), stack);
     const uint32_t zero = 0, pid = getpid();
     const uint64_t job_id = 42;
