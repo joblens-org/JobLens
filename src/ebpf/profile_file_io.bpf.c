@@ -312,6 +312,22 @@ IO_SYSCALL(write, PROFILE_IO_WRITE)
 IO_SYSCALL(pread64, PROFILE_IO_PREAD)
 IO_SYSCALL(pwrite64, PROFILE_IO_PWRITE)
 
+// Multi-op sessions attach one exit program to multiple named tracepoints.
+// A nonzero cookie identifies the actual syscall independently of the pending
+// entry. Keep the per-op programs for single-op and non-cookie kernels.
+static __always_inline int io_exit_by_cookie(struct io_named_exit *ctx, bool stack)
+{
+    u64 cookie = bpf_get_attach_cookie(ctx);
+    if (!cookie || cookie > PROFILE_IO_OPS) return 0;
+    return io_complete(ctx, cookie - 1, stack);
+}
+
+SEC("tracepoint")
+int io_shared_exit(struct io_named_exit *ctx) { return io_exit_by_cookie(ctx, false); }
+
+SEC("tracepoint")
+int io_shared_stack(struct io_named_exit *ctx) { return io_exit_by_cookie(ctx, true); }
+
 static __always_inline int io_vfs_verified(struct file *file, bool write, u32 member)
 {
     struct profile_io_thread thread = io_thread();
