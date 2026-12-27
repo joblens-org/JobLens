@@ -17,7 +17,7 @@
 #include "core/output_record.h"
 
 #include <cstdint>
-#include <initializer_list>
+#include <vector>
 #include <memory>
 #include <stdexcept>
 
@@ -46,7 +46,7 @@ struct Window {
 class BpfCapture {
 public:
     BpfCapture(const Job&, uint64_t generation, std::string_view object_filename,
-               std::initializer_list<std::string_view> programs);
+               const std::vector<std::string_view>& programs);
     virtual ~BpfCapture();
     BpfCapture(const BpfCapture&) = delete;
     BpfCapture& operator=(const BpfCapture&) = delete;

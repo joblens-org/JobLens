@@ -61,9 +61,20 @@ static __always_inline struct profile_io_thread io_thread(void)
                                       .tid = (u32)pid_tgid, .tgid = pid_tgid >> 32};
 }
 
+/* Patched once before I/O attachment. The all-ones default lets private
+ * object-only loaders use the original exact lookup without filtering. */
+volatile u64 io_tgids SEC(".data.io_tgids") = ~0ull;
+
+static __always_inline bool io_member(u32 *member)
+{
+    const u32 tgid = bpf_get_current_pid_tgid() >> 32;
+    if (!(io_tgids & profile_io_tgid_bit(tgid))) return false;
+    return profile_member_tgid(tgid, member);
+}
+
 static __always_inline bool native_member(void *ctx, u32 *member)
 {
-    if (!profile_member(member)) return false;
+    if (!io_member(member)) return false;
     if (!profile_native_syscall(ctx)) {
         profile_issue(PROFILE_ISSUE_ABI);
         return false;
@@ -128,7 +139,8 @@ static __always_inline int io_enter(struct io_named_enter *ctx, unsigned op)
     return 0;
 }
 
-static __always_inline void io_admit(u32 bank, u64 seq, unsigned candidates,
+/* Keep retry states separate from the unrolled stack scrub. */
+static __noinline void io_admit(u32 bank, u64 seq, unsigned candidates,
                                     unsigned *admitted, unsigned *contended)
 {
     if (!candidates) return;
@@ -172,8 +184,7 @@ static __always_inline bool io_sample_with_stack(void *ctx, const struct profile
     }
 #pragma unroll
     for (unsigned i = 0; i < PROFILE_IO_STACK_MAX; ++i) {
-        if (i < frames && profile_io_visible_frame(&event->frames[i])) ++valid;
-        else __builtin_memset(&event->frames[i], 0, sizeof(event->frames[i]));
+        valid += profile_io_scrub_frame(&event->frames[i], i, frames);
     }
     event->stack_slots = frames;
     if (!frames) {
@@ -301,6 +312,22 @@ IO_SYSCALL(write, PROFILE_IO_WRITE)
 IO_SYSCALL(pread64, PROFILE_IO_PREAD)
 IO_SYSCALL(pwrite64, PROFILE_IO_PWRITE)
 
+// Multi-op sessions attach one exit program to multiple named tracepoints.
+// A nonzero cookie identifies the actual syscall independently of the pending
+// entry. Keep the per-op programs for single-op and non-cookie kernels.
+static __always_inline int io_exit_by_cookie(struct io_named_exit *ctx, bool stack)
+{
+    u64 cookie = bpf_get_attach_cookie(ctx);
+    if (!cookie || cookie > PROFILE_IO_OPS) return 0;
+    return io_complete(ctx, cookie - 1, stack);
+}
+
+SEC("tracepoint")
+int io_shared_exit(struct io_named_exit *ctx) { return io_exit_by_cookie(ctx, false); }
+
+SEC("tracepoint")
+int io_shared_stack(struct io_named_exit *ctx) { return io_exit_by_cookie(ctx, true); }
+
 static __always_inline int io_vfs_verified(struct file *file, bool write, u32 member)
 {
     struct profile_io_thread thread = io_thread();
@@ -342,7 +369,7 @@ static __always_inline int io_vfs_verified(struct file *file, bool write, u32 me
 static __always_inline int io_vfs(struct file *file, bool write)
 {
     u32 member = 0;
-    if (!profile_member(&member)) return 0;
+    if (!io_member(&member)) return 0;
     struct profile_control *ctl = profile_control_get();
     unsigned ticket = profile_activity_begin(ctl);
     if (ticket) {

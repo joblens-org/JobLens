@@ -74,15 +74,15 @@ uint64_t tick_ns()
 
 std::shared_ptr<const f::KernelSymbols> core_symbols()
 {
-    // The two optional modes use the same immutable core text table. Drop it
-    // when the last instance stops; don't retain it for a disabled profiler.
+    // Only immutable, non-module kernel text is retained. A failed or
+    // restricted read must not prevent later captures from trying again.
     static std::mutex mutex;
-    static std::weak_ptr<const f::KernelSymbols> cache;
+    static std::shared_ptr<const f::KernelSymbols> cache;
     std::lock_guard guard(mutex);
-    if (auto cached = cache.lock()) return cached;
+    if (cache) return cache;
     std::ifstream kallsyms("/proc/kallsyms");
     auto result = std::make_shared<const f::KernelSymbols>(f::KernelSymbols::read(kallsyms));
-    cache = result;
+    if (kallsyms.eof() && !kallsyms.bad() && !result->empty()) cache = result;
     return result;
 }
 } // namespace
@@ -158,7 +158,9 @@ public:
             bool first = true;
             for (const auto& part : snapshot.parts()) {
                 auto folded = part.folded();
-                auto refs = part.frameRefs();
+                auto refs = part.frameRefs(true);
+                const size_t ref_count = refs.size();
+                const bool first_part = first;
                 // The folded representation is authoritative. Only shorten its
                 // redundant structured preview to fit the 64 KiB log envelope.
                 size_t used = json(folded).dump().size();
@@ -188,9 +190,13 @@ public:
                     {"stack_provenance", {{"arch", "x86_64"}, {"user_frame_format", "build_id+offset"},
                                           {"offset_kind", "elf_file_offset"}, {"kernel_frames", "symbolized_or_unresolved"}}},
                     {"frame_refs", std::move(refs)}, {"frame_refs_truncated", truncated},
+                    {"frame_refs_total", ref_count}, {"frame_refs_returned", keep},
+                    {"frame_refs_rank_by", "part_inclusive_weight_per_comm"},
                     {"observed_begin_ns", std::to_string(snapshot.observed->begin_ns)},
                     {"observed_end_ns", std::to_string(snapshot.observed->end_ns)},
                     {"diagnostics", std::move(diagnostics)}});
+                // Emit window totals only once across all parts.
+                if (first_part) out.records.back()["stack_window"] = snapshot.stackWindow();
             }
         } else if (snapshot.total_weight) faults_ |= invalid_observation;
         out.faults = faults_;
@@ -475,7 +481,7 @@ CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& ou
         {"collector", sample.collector_name}, {"sample_id", sample.sample_id},
         {"timestamp_unix_ms", duration_cast<milliseconds>(sample.sampled_at.time_since_epoch()).count()},
         {"mode", oncpu ? "oncpu" : "offcpu"}, {"unit", oncpu ? "samples" : "nanoseconds"},
-        {"folded", snapshot.folded()}, {"total_weight", snapshot.total_weight},
+        {"stack_window", snapshot.stackWindow()}, {"folded", snapshot.folded()}, {"total_weight", snapshot.total_weight},
         {"coverage_state", coverage_state},
         {"stack_provenance", {{"arch", "x86_64"}, {"user_frame_format", "build_id+offset"},
                               {"offset_kind", "elf_file_offset"}, {"kernel_frames", "symbolized_or_unresolved"}}},

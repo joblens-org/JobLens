@@ -8,22 +8,27 @@ on:
       - '.gitignore'
       - 'LICENSE'
   pull_request:
-    branches: [main, develop, feat/one-rpm]
+    branches: [main, feat/one-rpm]
     paths-ignore:
       - '**.md'
       - '.gitignore'
       - 'LICENSE'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build & Package (${{ matrix.target.name }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         target:
-          - { name: fedora, image: fedora:latest, preset: rpm-system-deps }
+          - { name: fedora, image: fedora:44, preset: rpm-system-deps }
           - { name: el9,   image: almalinux:9,   preset: rpm-system-deps }
-          - { name: fedora-static-epel, image: fedora:latest, preset: rpm-static-epel }
+          - { name: fedora-static-epel, image: fedora:44, preset: rpm-static-epel }
       fail-fast: false
     container:
       image: ${{ matrix.target.image }}
@@ -32,9 +37,10 @@ jobs:
       - name: Install git
         run: dnf install -y git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -47,7 +53,7 @@ jobs:
               dnf config-manager --set-enabled powertools 2>/dev/null || true
           fi
           # unified RPM 构建额外依赖
-          dnf install -y rpm-build rpmdevtools python3 python3-devel python3-pip python3-setuptools python3-wheel systemd-rpm-macros
+          dnf install -y rpm-build rpmdevtools python3 python3-devel python3-pip python3-setuptools python3-wheel systemd-rpm-macros ccache
 
       - name: Diagnose build environment versions
         run: |
@@ -157,18 +163,32 @@ jobs:
           fi
 
       - name: Upload unified RPM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: joblens-unified-rpm-${{ matrix.target.name }}
+          overwrite: true
           path: ~/rpmbuild/RPMS/x86_64/joblens-*.rpm
 
       # ════════════════════════════════════════════════════════
       # TGZ 构建与验证（仅 rpm-system-deps 模式，独立于 unified RPM）
       # ════════════════════════════════════════════════════════
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: matrix.target.preset == 'rpm-system-deps'
+        with:
+          path: .cache-ccache
+          key: ccache-${{ matrix.target.name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.target.name }}-
+
       - name: Configure & Build (CMake for TGZ)
         if: matrix.target.preset == 'rpm-system-deps'
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.cache-ccache
+          CCACHE_COMPILERCHECK: content
+          CCACHE_MAXSIZE: 400M
         run: |
           cmake --preset ${{ matrix.target.preset }} \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DBUILD_ID="$(echo '${{ github.sha }}' | cut -c1-7)" \
             -DCPACK_RPM_PACKAGE_RELEASE="1${{ matrix.target.dist }}"
           cmake --build --preset ${{ matrix.target.preset }}
@@ -203,8 +223,9 @@ jobs:
 
       - name: Upload TGZ artifact
         if: matrix.target.preset == 'rpm-system-deps'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: joblens-core-tgz-${{ matrix.target.name }}
+          overwrite: true
           path: build/joblens-*-Linux-x86_64.tar.gz
 

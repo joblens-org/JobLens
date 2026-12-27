@@ -96,6 +96,9 @@ switches. They answer different questions and never override each other:
 | per-type watcher | `job_registry_config.auto_discovery_types` | Does this scheduler type's discovery watcher start? (The adapter itself exists either way) | `[]` (off) |
 | automatic action | `<type>_job_watcher.auto_add` (`off` / `default` / `rule`) | What does the automatic path do with an observation of this type? | `off` |
 
+Quote `"off"` in YAML. Some YAML 1.1 tools serialize bare `off` as `false`,
+which is accepted as an alias for `off`. `true` is not a valid policy.
+
 The `auto_add` tri-state:
 
 | `auto_add` | Meaning |
@@ -409,7 +412,13 @@ access. Per-fd `path`/`mount_point` are emitted only when
 - Output dimensions: Job-level totals (`job_total`), read/write latency histograms, per-process detail (including short-lived processes), and per-file detail with per-process breakdown — the latter two only when `include_process_details=true`
 - `include_process_details=false` also skips fd→path resolution (mountinfo/readlink/stat), the dominant user-space cost of the detail path
 - With details disabled, the I/O probes skip per-process and per-FD updates in
-  the kernel. Job totals and latency buckets still include short-lived processes.
+  the kernel and skip userspace detail scans. Job totals and latency buckets
+  still include short-lived processes.
+
+Both I/O monitors store latency bins alongside job counters in private maps.
+The output still has 64 bins. Upgrade Core and its BPF objects together.
+Detail entries are allocated on demand. A failed detail allocation marks the
+cumulative job document partial without dropping its job-level counters.
 
 ---
 
@@ -739,7 +748,7 @@ Code location: `include/job_watcher/slurm_job_watcher.hpp`
 
 ```yaml
 slurm_job_watcher:
-  auto_add: off                 # off | default | rule
+  auto_add: "off"               # off | default | rule
   auto_add_collectors:
     - cpumem_collector
     - net_collector
@@ -939,7 +948,7 @@ file_writer_config:
   #     file_path: /var/log/joblens/cpumem.log
 
 condor_job_watcher:
-  auto_add: off
+  auto_add: "off"
   auto_add_collectors:
     - cpumem_collector
     - net_collector

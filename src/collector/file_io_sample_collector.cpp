@@ -43,6 +43,8 @@ using namespace profile;
 using nlohmann::json;
 
 constexpr std::string_view schema = "file_io_sample/v1";
+constexpr std::string_view shared_exit = "io_shared_exit";
+constexpr std::string_view shared_stack = "io_shared_stack";
 constexpr std::array<std::string_view, PROFILE_IO_OPS> op_names{"read", "write", "pread64", "pwrite64"};
 constexpr std::array<std::string_view, PROFILE_IO_RESULTS> result_names{
     "full_positive", "short_positive", "zero", "errno", "restart", "unexpected"};
@@ -62,9 +64,8 @@ unsigned opIndex(Syscall op)
 }
 
 struct IoCapture final : BpfCapture {
-    // Load both VFS entry programs only when both directions are requested.
     IoCapture(const Job& job, uint64_t generation, const FileIOOptions& options, SourceRegistrar* registrar,
-              std::initializer_list<std::string_view> programs)
+              const std::vector<std::string_view>& programs)
         : BpfCapture(job, generation, "profile_file_io.bpf.o", programs),
           ring(mapFd("io_ring"), options.stack == Stack::User), prefix(ring.stride())
     {
@@ -79,19 +80,30 @@ struct IoCapture final : BpfCapture {
                           static_cast<ssize_t>(file_key.size())) {
             throw CaptureError("not_bound", "cannot obtain capture-local file reference key");
         }
-        addLink(bpf_program__attach(program("io_thread_exit")));
-        bool read = false, write = false;
-        for (auto typed : options.ops) {
-            const auto op = opIndex(typed);
-            enabled_ops |= 1u << op;
-            read |= !profile_io_is_write(op);
-            write |= profile_io_is_write(op);
-            const std::string name(op_names[op]);
-            addLink(bpf_program__attach(program("io_enter_" + name)));
-            addLink(bpf_program__attach(program((options.stack == Stack::User ? "io_stack_" : "io_exit_") + name)));
+        // A private map per capture. Set it before attaching any syscall or
+        // VFS hook, and never narrow the set while links are live.
+        uint64_t mask = 0;
+        for (const auto& m : members()) mask |= profile_io_tgid_bit(m.pid);
+        if (bpf_map_update_elem(mapFd(".data.io_tgids"), &key, &mask, BPF_EXIST)) {
+            throw CaptureError("not_bound", "cannot initialize the I/O member filter");
         }
-        if (object && read) addLink(bpf_program__attach_trace(program("io_vfs_read")));
-        if (object && write) addLink(bpf_program__attach_trace(program("io_vfs_write")));
+        for (auto typed : options.ops) enabled_ops |= 1u << opIndex(typed);
+        for (const auto name : programs) {
+            auto* probe = program(name);
+            if (name == shared_exit || name == shared_stack) {
+                for (auto typed : options.ops) {
+                    const auto op = opIndex(typed);
+                    const auto event = "sys_exit_" + std::string(op_names[op]);
+                    bpf_tracepoint_opts opts{};
+                    opts.sz = sizeof(opts);
+                    opts.bpf_cookie = op + 1;
+                    addLink(bpf_program__attach_tracepoint_opts(probe, "syscalls", event.c_str(), &opts));
+                }
+                continue;
+            }
+            addLink(name.substr(0, 7) == "io_vfs_" ? bpf_program__attach_trace(probe)
+                                                  : bpf_program__attach(probe));
+        }
         // Factory thread: registrar mutex -> poller mutex; the poller releases
         // its mutex before invoking the sink. Register before enabling the gate.
         if (registrar) {
@@ -121,41 +133,34 @@ struct IoCapture final : BpfCapture {
             throw CaptureError("unsupported", "tracepoint user stack helper is unavailable");
         }
         if (!IoRing::supported()) throw CaptureError("unsupported", "fixed-prefix I/O drain requires libbpf >= 1.5");
+        // Verification dominates setup for stack exits. With attach cookies
+        // only one copy of the exit program needs to be verified per capture.
+        const bool share_exit = options.ops.size() > 1 &&
+            libbpf_probe_bpf_helper(BPF_PROG_TYPE_TRACEPOINT, BPF_FUNC_get_attach_cookie, nullptr) == 1;
+        std::vector<std::string> hooks;
         bool read = false, write = false;
         for (auto typed : options.ops) {
             const auto op = opIndex(typed);
-            if (!ioTraceAvailable(op_names[op], profile_io_positioned(op))) {
-                throw CaptureError("unsupported", "unexpected or inaccessible named syscall format: " + std::string(op_names[op]));
+            const std::string name(op_names[op]);
+            if (!ioTraceAvailable(name, profile_io_positioned(op))) {
+                throw CaptureError("unsupported", "unexpected or inaccessible named syscall format: " + name);
             }
+            hooks.push_back("io_enter_" + name);
+            if (!share_exit) hooks.push_back((stack ? "io_stack_" : "io_exit_") + name);
             read |= !profile_io_is_write(op);
             write |= profile_io_is_write(op);
         }
-        const bool object = options.identity_mode == IdentityMode::Object;
-        if (object && ((read && !ioVfsPrototype(false)) || (write && !ioVfsPrototype(true)))) {
-            throw CaptureError("unsupported", "required VFS fentry prototype is not available");
+        std::vector<std::string_view> programs{"io_thread_exit"};
+        programs.insert(programs.end(), hooks.begin(), hooks.end());
+        if (share_exit) programs.push_back(stack ? shared_stack : shared_exit);
+        if (options.identity_mode == IdentityMode::Object) {
+            if (!ioVfsPrototypes(read, write)) {
+                throw CaptureError("unsupported", "required VFS fentry prototype is not available");
+            }
+            if (read) programs.emplace_back("io_vfs_read");
+            if (write) programs.emplace_back("io_vfs_write");
         }
-        // BpfCapture's allowlist accepts an initializer list. Four short-lived
-        // program sets would otherwise require enumerating every op selection;
-        // load the fixed syscall programs but attach only the requested pairs.
-#define IO_TRACE_ENTER "io_thread_exit", "io_enter_read", "io_enter_write", "io_enter_pread64", "io_enter_pwrite64"
-#define IO_TRACE_EXIT "io_exit_read", "io_exit_write", "io_exit_pread64", "io_exit_pwrite64"
-#define IO_TRACE_STACK "io_stack_read", "io_stack_write", "io_stack_pread64", "io_stack_pwrite64"
-        auto create = [&](std::initializer_list<std::string_view> programs) {
-            return std::make_shared<IoCapture>(job, generation, options, registrar, programs);
-        };
-        if (stack) {
-            if (object && read && write) return create({IO_TRACE_ENTER, IO_TRACE_STACK, "io_vfs_read", "io_vfs_write"});
-            if (object && read) return create({IO_TRACE_ENTER, IO_TRACE_STACK, "io_vfs_read"});
-            if (object && write) return create({IO_TRACE_ENTER, IO_TRACE_STACK, "io_vfs_write"});
-            return create({IO_TRACE_ENTER, IO_TRACE_STACK});
-        }
-        if (object && read && write) return create({IO_TRACE_ENTER, IO_TRACE_EXIT, "io_vfs_read", "io_vfs_write"});
-        if (object && read) return create({IO_TRACE_ENTER, IO_TRACE_EXIT, "io_vfs_read"});
-        if (object && write) return create({IO_TRACE_ENTER, IO_TRACE_EXIT, "io_vfs_write"});
-        return create({IO_TRACE_ENTER, IO_TRACE_EXIT});
-#undef IO_TRACE_ENTER
-#undef IO_TRACE_EXIT
-#undef IO_TRACE_STACK
+        return std::make_shared<IoCapture>(job, generation, options, registrar, programs);
     }
 
     std::string fileRef(const profile_io_sample& sample) const

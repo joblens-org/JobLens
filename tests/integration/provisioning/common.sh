@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/dnf_retry.sh"
 
 # ============================================================================
 # JobLens 集成测试 — 通用 VM 初始化脚本 (AlmaLinux 9)
@@ -200,7 +201,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "   [DRY-RUN] dnf config-manager --set-enabled crb"
 else
     if ! rpm -q epel-release &>/dev/null; then
-        dnf install -y epel-release
+        dnf_install_retry epel-release
         echo "   EPEL 安装完成"
     else
         echo "   EPEL 已安装，跳过"
@@ -228,7 +229,7 @@ BASE_PACKAGES=(
 if [[ "$DRY_RUN" == true ]]; then
     echo "   [DRY-RUN] dnf install -y ${BASE_PACKAGES[*]}"
 else
-    dnf install -y "${BASE_PACKAGES[@]}"
+    dnf_install_retry "${BASE_PACKAGES[@]}"
 fi
 
 # ---- 7. 设置时区 ----

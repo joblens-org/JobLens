@@ -133,6 +133,7 @@ struct RefreshResult {
     // The resulting vector can replace the old one even when partial/empty.
     bool membership_reconciled = false;
     std::string cgroup_empty_source;  // optional adapter-specific provenance for the retirement log
+    bool cgroup_removed = false;  // distinct from a successful empty membership read
 };
 
 // Component-wise compatibility: a component where both sides hold a known,

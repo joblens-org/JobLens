@@ -78,12 +78,12 @@ struct fs_meta_stat {
  * 预留至 64 便于 key 对齐与后续扩展）。 */
 #define FS_META_LATENCY_BUCKETS 64
 
-/* 时延直方图 key：{job_id, op, bucket}。value=count（累积计数）。
- * 每种操作类型独立一套直方图，可区分 open/getattr/readdir 等各自的时延分布。 */
-struct fs_meta_latency_key {
-    u64 job_id;  /* 归属的 Job ID */
-    u32 op;      /* 操作类型 */
-    u32 bucket;  /* 时延桶编号，[0, FS_META_LATENCY_BUCKETS) */
+#define FS_META_USED_BUCKETS 48
+
+struct fs_meta_totals {
+    struct fs_meta_stat counters;
+    u64 hist[FS_META_USED_BUCKETS];
+    u64 detail_drops;
 };
 
 #endif

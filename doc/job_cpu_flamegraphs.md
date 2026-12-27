@@ -86,6 +86,13 @@ frame-pointer-enabled userspace produces better stacks. Kernel frames in core
 text use `k:<symbol>` when available. Raw user and kernel virtual addresses are
 never written; failed resolution becomes an explicit unresolved marker.
 
+On-CPU and Off-CPU reuse one kernel text table after the first successful
+read of `/proc/kallsyms`. It is bounded to 300,000 symbols and remains
+in memory until Core exits. Module entries, unreadable tables and masked
+addresses are not cached. Each capture still owns its own probes and
+window. A blocking interval that has not switched back in before the
+deadline can produce `open_interval` even if the probes detach cleanly.
+
 ## Coverage, bounds and diagnostics
 
 This collector needs the existing JobLens kernel tracker/pinned maps and the
@@ -101,6 +108,13 @@ spaced by at least 250 ms (not a latency guarantee). Up to 64 active job binding
 8,192 verified process keys in total and 512 per job are supported. The periodic collector retains up to 64
 user and 32 kernel frames and 64 folded stacks per job/window;
 additional stack weight goes to `[other-stacks]` and `clipped_weight`.
+Windows rank stacks by descending accumulated weight (samples or blocked
+nanoseconds), using the folded path to break ties. To let late hot stacks
+compete without unbounded memory, the candidate table compacts from over
+4× the output limit to 2×. Ranking after compaction is approximate: dropped
+weight stays clipped even if that path returns. `stack_window` reports input
+sample count, retained stack count, truncation and rank basis. Its
+`stacks_total` is the distinct count, or null after candidate compaction.
 
 For example, `pending_full: 8` means eight OFF switch-outs could not reserve a
 pending slot for that job, so the reported nanoseconds underestimate captured
@@ -126,7 +140,12 @@ of at most 64 rows to fit the 64 KiB envelope. Parts share interval bounds;
 do not add durations. Each folded row appears once. Sum `total_weight` and
 `clipped_weight` across parts. When `frame_refs_truncated` is true the
 structured preview was shortened; use `folded` for all retained frames.
-The session still stops on overflow of the 64-record log.
+The first part carries `stack_window` for the interval. Parts are packed
+heaviest first. The timed structured preview ranks (comm, user frame)
+pairs by inclusive weight **within each part**, counting recursion once
+per stack. Compare `frame_refs_returned` with `frame_refs_total`; neither
+is a global distinct count. The session still stops on overflow of the
+64-record log: later intervals are unobserved, not zero.
 
 For each capture take the maximum of cumulative `ring_full`, `pending_full`,
 `locator_error`, `rate_limited`, and `stack_unavailable` counters. Sum the

@@ -18,9 +18,12 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <limits>
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <filesystem>
 #include <unistd.h>
 
@@ -356,35 +359,25 @@ bool CPUMemCollector::MemOf(int pid,CPUMemInfo& info){
     std::string line;
     while (std::getline(sf, line))
     {
-        std::istringstream iss(line);
-        std::string key;
-        long val = 0;
-        std::string unit;
+        // Parse only the numeric fields we publish. /proc/<pid>/status
+        // has many unrelated rows, including potentially large CPU masks.
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string_view field(line.data(), colon);
+        long* metric = nullptr;
+        if (field == "VmRSS") metric = &info.mem_rss_kb;
+        else if (field == "VmSize") metric = &info.mem_vm_kb;
+        else if (field == "VmHWM") metric = &info.mem_peak_rss_kb;
+        else if (field == "VmSwap") metric = &info.mem_swap_kb;
+        else if (field != "Threads") continue;
 
-        if (line.compare(0, 6, "VmRSS:") == 0)
-        {
-            iss >> key >> val >> unit;   // unit = "kB"
-            info.mem_rss_kb = val;
-        }
-        else if (line.compare(0, 7, "VmSize:") == 0)
-        {
-            iss >> key >> val >> unit;
-            info.mem_vm_kb = val;
-        }
-        else if (line.compare(0, 6, "VmHWM:") == 0)
-        {
-            iss >> key >> val >> unit;
-            info.mem_peak_rss_kb = val;
-        }
-        else if (line.compare(0, 7, "VmSwap:") == 0)
-        {
-            iss >> key >> val >> unit;
-            info.mem_swap_kb = val;
-        }
-        else if (line.compare(0, 8, "Threads:") == 0){
-            iss >> key >> val;
-            info.numThreads = val;
-        }
+        const auto start = line.find_first_not_of(" \t", colon + 1);
+        if (start == std::string::npos) continue;
+        long value = 0;
+        const auto result = std::from_chars(line.data() + start, line.data() + line.size(), value);
+        if (result.ec != std::errc{} || value < 0) continue;
+        if (metric) *metric = value;
+        else if (value <= std::numeric_limits<int>::max()) info.numThreads = static_cast<int>(value);
     }
     info.memoryPercent = info.mem_rss_kb > 0 && PhysMemKB > 0 ?
                          100.0 * double(info.mem_rss_kb) / double(PhysMemKB) : 0.0;

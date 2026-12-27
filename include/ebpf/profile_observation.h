@@ -131,8 +131,8 @@ static __always_inline void profile_issue(u64 bit)
 
 static __always_inline u64 profile_thread_birth(void)
 {
-    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-    return BPF_CORE_READ(task, start_boottime);
+    struct task_struct *task = bpf_get_current_task_btf();
+    return task->start_boottime;
 }
 
 static __always_inline struct profile_expected_member *profile_birth_member(u32 tgid)
@@ -140,9 +140,9 @@ static __always_inline struct profile_expected_member *profile_birth_member(u32 
     struct profile_expected_member *m = bpf_map_lookup_elem(&profile_members, &tgid);
     if (!m)
         return 0;
-    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct task_struct *task = bpf_get_current_task_btf();
     // Native x86-64 Linux procfs USER_HZ == 100 (verified before loading).
-    u64 birth = BPF_CORE_READ(task, group_leader, start_boottime);
+    u64 birth = task->group_leader->start_boottime;
     if (!birth || birth / 10000000ull != m->start_ticks)
         return 0;
     return m;
@@ -153,16 +153,15 @@ static __always_inline bool profile_native_syscall(void *ctx)
     // The named tracepoints select the syscall. Their common-header width
     // differs across EL9 builds; never interpret it as raw_syscalls::id.
     (void)ctx;
-    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct task_struct *task = bpf_get_current_task_btf();
     const u32 ts_compat = 2u;
     const unsigned long tif_addr32 = 1ul << 29;
-    return !(BPF_CORE_READ(task, thread_info.status) & ts_compat) &&
-           !(BPF_CORE_READ(task, thread_info.flags) & tif_addr32);
+    return !(task->thread_info.status & ts_compat) &&
+           !(task->thread_info.flags & tif_addr32);
 }
 
-static __always_inline bool profile_member(u32 *slot)
+static __always_inline bool profile_member_tgid(u32 tgid, u32 *slot)
 {
-    u32 tgid = bpf_get_current_pid_tgid() >> 32;
     struct profile_expected_member *m = profile_birth_member(tgid);
     if (!m)
         return false;
@@ -178,6 +177,11 @@ static __always_inline bool profile_member(u32 *slot)
     }
     *slot = m->slot;
     return true;
+}
+
+static __always_inline bool profile_member(u32 *slot)
+{
+    return profile_member_tgid(bpf_get_current_pid_tgid() >> 32, slot);
 }
 
 static __always_inline unsigned profile_claim_seq(u64 *out_seq)

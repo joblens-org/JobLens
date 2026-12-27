@@ -1,5 +1,28 @@
 # JobLens Changelog
 
+## v0.5.3 (2026-12-27)
+
+### Fixed
+
+- Keep heavy folded stacks when a profile hits its output limit. Timed flamegraph previews now show the highest-weight stacks first. ([#44](https://github.com/joblens-org/JobLens/pull/44))
+- Retire manually registered HTCondor jobs when the starter has exited, the slot cgroup is confirmed removed and no member process is alive or unverified. Watchers also accept `auto_add: false` as `"off"` after YAML rewrites, keeping job maintenance active. ([#48](https://github.com/joblens-org/JobLens/pull/48))
+
+### Changed
+
+- Reduce CPU and file sampling work by parsing only the required procfs fields. Power accounting reads the incoming task directly on scheduler switches. ([#49](https://github.com/joblens-org/JobLens/pull/49), [#50](https://github.com/joblens-org/JobLens/pull/50))
+- Read NewIO and FSMetadata latency histograms together with job counters. NewIO skips file detail scans when details are disabled. If detail allocation fails, job totals still advance and details are marked incomplete. ([#51](https://github.com/joblens-org/JobLens/pull/51))
+- Reduce File I/O probe setup and skip unnecessary lookups for tasks outside the job. Multi-operation captures share an exit program on kernels with tracepoint cookie support. ([#47](https://github.com/joblens-org/JobLens/pull/47), [#52](https://github.com/joblens-org/JobLens/pull/52))
+- Reuse one validated table of up to 300,000 kernel text symbols across On-CPU and Off-CPU captures until Core exits. ([#53](https://github.com/joblens-org/JobLens/pull/53))
+
+### Upgrade notes
+
+- Upgrade or roll back Core and its BPF objects together. The private I/O map layouts changed; the public latency histograms still have 64 buckets.
+- Lower setup CPU does not guarantee shorter job wall time. In a 2-vCPU KVM test, the workload ran slower during Off-CPU capture. As before, a blocked thread that does not resume before the capture deadline can trigger `open_interval`. See [#53](https://github.com/joblens-org/JobLens/pull/53) for measurements.
+
+[Compare 0.5.2 with 0.5.3](https://github.com/joblens-org/JobLens/compare/ver-0.5.2...ver-0.5.3)
+
+---
+
 ## v0.5.2 (2026-12-24)
 
 ### Fixed

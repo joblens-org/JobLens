@@ -2,6 +2,7 @@
 # Slurm worker provisioning — EPEL 9 安装 slurmd + munge
 # 参考: https://packages.fedoraproject.org/pkgs/slurm/slurm/epel-9.html
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../dnf_retry.sh"
 
 # =============================================================================
 # Slurm Worker 部署脚本
@@ -108,9 +109,9 @@ echo "============================================"
 
 # ---- 1. 安装 Slurm worker + munge ----
 echo "==> 安装 slurm-slurmd + munge (EPEL 9)..."
-dnf install -y dnf-plugins-core epel-release
+dnf_install_retry dnf-plugins-core epel-release
 dnf config-manager --set-enabled crb 2>/dev/null || true
-dnf install -y slurm-slurmd munge
+dnf_install_retry slurm-slurmd munge
 
 if ! id slurm &>/dev/null; then
   useradd -r -s /bin/false -d /var/spool/slurm slurm

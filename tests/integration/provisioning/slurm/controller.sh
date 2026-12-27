@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../dnf_retry.sh"
 
 # =============================================================================
 # Slurm 控制器部署 — EPEL 9 安装 (Slurm 22.05.9)
@@ -203,11 +204,11 @@ echo "  RPM 目录: ${RPM_DIR}"
 echo "  计算节点: ${NODE_LIST}"
 
 # ---- 1. 确保 CRB + EPEL 可用 ----
-dnf install -y dnf-plugins-core epel-release
+dnf_install_retry dnf-plugins-core epel-release
 dnf config-manager --set-enabled crb 2>/dev/null || true
 
 # ---- 2. 安装 Slurm 控制器 + munge ----
-dnf install -y slurm-slurmctld slurm-perlapi munge
+dnf_install_retry slurm-slurmctld slurm-perlapi munge
 
 # EPEL 包可能不会自动创建 slurm 用户，手动确保存在
 if ! id slurm &>/dev/null; then

@@ -76,6 +76,7 @@ struct JobIOStat {
     // Explicit telemetry state. These fields describe collection quality;
     // they do not attempt to diagnose the I/O bottleneck.
     std::string data_quality{"observed"};
+    bool detail_loss{false};
     std::string window_state{"unknown"};
     std::string counter_state{"observed"};
     std::string file_identity_state{"observed"};
@@ -144,7 +145,6 @@ private:
 
     std::string jobstat_map_name = "job_stat";
     std::string jobfdstat_map_name = "job_fd_stat";
-    std::string latency_map_name = "latency_hist";
 
     bpf_object* bpf_obj_{nullptr};
     std::vector<bpf_link*> bpf_links_;

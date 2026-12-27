@@ -19,7 +19,7 @@
  *
  * 工作原理:
  *   每次Linux调度器切换进程时 (~10,000次/秒):
- *     step 1. 通过BPF_CORE_READ读prev进程的pid和tgid (CO-RE: 跨内核兼容)
+ *     step 1. 通过 BTF 直接读取 next 任务的 pid 和 tgid
  *     step 2. delta = bpf_ktime_get_ns() - cpu_state[本核].start_ns
  *     step 3. task_cpu_time[{prev_pid_tgid, cpu}] += delta
  *     step 4. cpu_state[本核] = {next_pid_tgid, now}  (为下一次切换做准备)
@@ -92,21 +92,10 @@ SEC("tp_btf/sched_switch")
 int BPF_PROG(on_sched_switch, bool preempt,
              struct task_struct *prev, struct task_struct *next)
 {
-    /* ── 通过CO-RE读取prev和next的pid/tgid ──
-     * BPF_CORE_READ_INTO 使用内核BTF自动解析task_struct字段偏移，
-     * 同一份eBPF字节码可跨内核版本运行 (5.5+)
-     */
-    pid_t prev_pid = 0, prev_tgid = 0, next_pid = 0, next_tgid = 0;
-    int ret;
-
-    ret = BPF_CORE_READ_INTO(&prev_pid, prev, pid);
-    if (ret) return 0;
-    ret = BPF_CORE_READ_INTO(&prev_tgid, prev, tgid);
-    if (ret) return 0;
-    ret = BPF_CORE_READ_INTO(&next_pid, next, pid);
-    if (ret) return 0;
-    ret = BPF_CORE_READ_INTO(&next_tgid, next, tgid);
-    if (ret) return 0;
+    /* tp_btf supplies a typed task pointer; clang emits CO-RE field relocations.
+     * The outgoing identity is already saved in cpu_state from the last switch. */
+    const pid_t next_pid = next->pid;
+    const pid_t next_tgid = next->tgid;
 
     /* ── 获取当前时间和CPU编号 ── */
     u64 now = bpf_ktime_get_ns();          // CLOCK_MONOTONIC 纳秒时间戳

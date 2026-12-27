@@ -72,17 +72,12 @@ bool ioTraceAvailable(std::string_view op, bool positioned)
     return false;
 }
 
-bool ioVfsPrototype(bool write)
+static bool ioVfsPrototype(const btf* types, bool write)
 {
-    std::unique_ptr<btf, decltype(&btf__free)> types(btf__load_vmlinux_btf(), btf__free);
-    if (!types || libbpf_get_error(types.get())) {
-        (void)types.release(); // libbpf error pointer, if any
-        return false;
-    }
-    const int id = btf__find_by_name_kind(types.get(), write ? "vfs_write" : "vfs_read", BTF_KIND_FUNC);
+    const int id = btf__find_by_name_kind(types, write ? "vfs_write" : "vfs_read", BTF_KIND_FUNC);
     if (id < 0) return false;
-    auto read = [&](int t) { return t > 0 ? btf__type_by_id(types.get(), t) : nullptr; };
-    auto resolve = [&](unsigned t) { return read(btf__resolve_type(types.get(), t)); };
+    auto read = [&](int t) { return t > 0 ? btf__type_by_id(types, t) : nullptr; };
+    auto resolve = [&](unsigned t) { return read(btf__resolve_type(types, t)); };
     const auto* function = read(id);
     if (!function) return false;
     const auto* proto = read(function->type);
@@ -97,11 +92,22 @@ bool ioVfsPrototype(bool write)
             !!(btf_int_encoding(type) & BTF_INT_SIGNED) == signed_int;
     };
     const auto* file = pointee(args[0].type);
-    const char* name = file && btf_is_struct(file) ? btf__name_by_offset(types.get(), file->name_off) : nullptr;
+    const char* name = file && btf_is_struct(file) ? btf__name_by_offset(types, file->name_off) : nullptr;
     const auto* buffer = pointee(args[1].type);
     return name && std::string_view(name) == "file" && buffer && btf_is_int(buffer) && buffer->size == 1 &&
         isInt(resolve(args[2].type), 8, false) && isInt(pointee(args[3].type), 8, true) &&
         isInt(resolve(proto->type), 8, true);
+}
+
+bool ioVfsPrototypes(bool need_read, bool need_write)
+{
+    std::unique_ptr<btf, decltype(&btf__free)> types(btf__load_vmlinux_btf(), btf__free);
+    if (!types || libbpf_get_error(types.get())) {
+        (void)types.release(); // libbpf error pointer, if any
+        return false;
+    }
+    return (!need_read || ioVfsPrototype(types.get(), false)) &&
+           (!need_write || ioVfsPrototype(types.get(), true));
 }
 
 } // namespace profile

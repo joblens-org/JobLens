@@ -95,6 +95,10 @@ struct Worker {
                 for (unsigned i = 0; i < p.count; ++i) profile_kernel_truth_point();
             } else if (c == 'B') {
                 if (read(p.command[0], &c, 1) != 1 || c != 'B') _exit(10);
+            } else if (c == 'Z') {
+                char byte;
+                if (pread(io_fd, &byte, 1, 4) != 0) _exit(13);
+                if (pread(-1, &byte, 1, 0) != -1 || errno != EBADF) _exit(14);
             } else if (c == 'A') {
                 // Empty names fail without touching the filesystem. Exercise both
                 // branches of each flag decoder and the signed return value.
@@ -502,7 +506,24 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
         const auto& doc = std::get<Document>(rows.at(cursor)->payload).value;
         check(doc.at("job_id") == sample.JobID, type + ": identity");
         check(doc.at("processes").empty() != details, type + ": detail selection");
+        const auto total = [&](const json& bins) {
+            check(bins.size() == 64, type + ": latency wire shape changed");
+            uint64_t sum = 0;
+            for (size_t i = 0; i < bins.size(); ++i) {
+                const auto n = bins.at(i).get<uint64_t>();
+                check(i < 48 || n == 0, type + ": nonzero reserved latency bucket");
+                sum += n;
+            }
+            return sum;
+        };
         if (!metadata) {
+            const auto& latency = doc.at("job_latency");
+            const auto reads = doc.at("job_total").at("syscr").get<uint64_t>();
+            const auto writes = doc.at("job_total").at("syscw").get<uint64_t>();
+            const bool target_job = sample.JobID == job.JobID;
+            if (target_job) check(reads == 80, "EOF or failed read charged as a transfer");
+            check(total(latency.at("read_hist")) == reads + (target_job ? 2 : 0) &&
+                  total(latency.at("write_hist")) == writes, "reads, writes or failed calls lost from latency");
             if (details && sample.JobID == job.JobID) {
                 bool found = false;
                 for (const auto& file : doc.at("files"))
@@ -512,6 +533,9 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
             }
             return doc.at("job_total").at("rchar");
         }
+        for (const auto& op : doc.at("job_ops"))
+            check(total(op.at("latency_hist")) == op.at("calls").get<uint64_t>(),
+                  "metadata latency must count successes and failures");
         if (sample.JobID == job.JobID) {
             std::set<std::string> expected{"open", "create", "unlink", "rmdir"};
             for (const auto& op : doc.at("job_ops"))
@@ -546,6 +570,7 @@ void runSelection(const Job& job, const Job& neighbour, const Worker& target,
     handle.on_job_added(neighbour);
     other.run('I');
     check(count(neighbour) == 2 * unit, type + ": detached interval or missed reattach");
+    if (!metadata) target.run('Z');
     check(count(job) == 2 * unit, type + ": lost enabled target I/O");
     if (!metadata) {
         cpu_set_t allowed;
