@@ -128,19 +128,29 @@ static void run(const char* path, bool details) {
             !bpf_map_update_elem(fd, &b, &bv, BPF_ANY) &&
             !bpf_map_update_elem(fd, &same_pid, &extra, BPF_ANY), "初始化明细失败");
     uint64_t job_id = 7;
-    require(!bpf_map_update_elem(totals, &job_id, &av, BPF_ANY), "初始化总量失败");
+    job_io_totals counters{};
+    counters.io = av;
+    counters.read_hist[0] = 2;
+    counters.write_hist[47] = 1; // a failed write still contributes a latency sample
+    require(!bpf_map_update_elem(totals, &job_id, &counters, BPF_ANY), "初始化总量失败");
     NewIOUsageCollector collector;
     NewIOUsageCollectorTestAccess::setup(collector, object.get(), details);
     Job job; job.JobID = 7; set_pids(job, {getpid()});
     liveness_calls.clear();
     metadata_calls = 0;
+    const auto reads = batch_calls;
     const auto first = collector.sample_job(job);
+    if (!details) require(batch_calls == reads && liveness_calls.empty(),
+                          "summary sampling traversed the FD map or checked PIDs");
     require(metadata_calls == 0, "IO collection attempted a blocking metadata lookup");
     require(first.job_total.rchar == 100, "Job 总量改变");
-    require(liveness_calls[pid] == 1, "liveness queried once per FD instead of once per PID");
-    require(NewIOUsageCollectorTestAccess::output_count(collector, 7, pid) == 1,
-            "output count must increment once per collect, not once per FD");
+    require(first.job_latency.read_hist[0] == 2 && first.job_latency.write_hist[47] == 1 &&
+            first.job_latency.read_hist[47] == 0 && first.job_latency.write_hist[63] == 0,
+            "packed counters lost direction, last active bin or zero padding");
     if (details) {
+        require(liveness_calls[pid] == 1, "liveness queried once per FD instead of once per PID");
+        require(NewIOUsageCollectorTestAccess::output_count(collector, 7, pid) == 1,
+                "output count must increment once per collect, not once per FD");
         require(first.processes.at(getpid()).io.rchar == 150, "明细串作业");
         require(first.files.size() == 1 && first.files.begin()->second.total.rchar == 150, "文件明细不正确");
         const auto output = collector.to_document(first);
@@ -152,15 +162,29 @@ static void run(const char* path, bool details) {
     }
 
     av.read_bytes = 160;
+    counters.io = av;
     require(!bpf_map_update_elem(fd, &a, &av, BPF_ANY) &&
-            !bpf_map_update_elem(totals, &job_id, &av, BPF_ANY), "更新计数失败");
+            !bpf_map_update_elem(totals, &job_id, &counters, BPF_ANY), "更新计数失败");
     NewIOUsageCollectorTestAccess::expire(collector);
     const auto second = collector.sample_job(job);
-    require(NewIOUsageCollectorTestAccess::output_count(collector, 7, pid) == 2,
-            "known PID output count did not advance on the next sample");
     require(second.collect_period > 0 && second.job_total.rchar_speed > 0, "差分基线失效");
     require(second.job_total.rchar_speed * second.collect_period > 59.99 &&
             second.job_total.rchar_speed * second.collect_period < 60.01, "差分计数不正确");
+
+    if (!details) {
+        close(duplicate_fd);
+        require(batch_calls == reads && !NewIOUsageCollectorTestAccess::has_pid_state(collector, 7),
+                "summary-only sampling retained per-PID state");
+        std::cout << "PASS summary totals and rates without FD traversal or PID checks\n";
+        return;
+    }
+    require(NewIOUsageCollectorTestAccess::output_count(collector, 7, pid) == 2,
+            "known PID output count did not advance on the next sample");
+    counters.detail_drops = 1;
+    require(!bpf_map_update_elem(totals, &job_id, &counters, BPF_ANY), "seed detail loss");
+    const auto incomplete = collector.sample_job(job);
+    require(incomplete.data_quality == "partial" && incomplete.job_total.rchar == 160,
+            "detail loss hid job totals or was silently reported as complete");
 
     const pid_t child = fork();
     require(child >= 0, "fork 失败");

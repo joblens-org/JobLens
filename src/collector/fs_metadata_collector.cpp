@@ -13,6 +13,7 @@
  * limitations under the License. */
 #include "collector/fs_metadata_collector.hpp"
 #include "collector/monitor_io_trace.hpp"
+#include <algorithm>
 #include "core/output_context.hpp"
 #include "core/collector_registry.hpp"
 #include "common/utils.hpp"
@@ -82,7 +83,8 @@ bool FSMetadataCollector::init_ebpf() {
     // 复用共享 pinned pid2job / cgroup2job（对标 new_io）
     bpf_obj_ = EbpfCommon::load_bpf_obj_pinned(path, bpf_links_, JOBLENS_BPF_PIN_ROOT,
                                                monitor_io::validateTracepoints);
-    if (!bpf_obj_ || !selection_.bind(bpf_obj_)) {
+    auto* totals = bpf_obj_ ? bpf_object__find_map_by_name(bpf_obj_, fs_meta_job_map_name.c_str()) : nullptr;
+    if (!totals || bpf_map__value_size(totals) != sizeof(fs_meta_totals) || !selection_.bind(bpf_obj_)) {
         spdlog::error("FSMetadataCollector: failed to load eBPF object from {}", path);
         return false;
     }
@@ -136,10 +138,10 @@ JobFSMetaStat FSMetadataCollector::sample_job(const Job& job) {
         fs_meta_job_key jkey{};
         jkey.job_id = job.JobID;
         jkey.op = op;
-        auto jval = EbpfCommon::lookup_hashmap_elem<fs_meta_job_key, fs_meta_stat>(
+        auto jval = EbpfCommon::lookup_hashmap_elem<fs_meta_job_key, fs_meta_totals>(
             bpf_obj_, fs_meta_job_map_name, jkey);
-        if (jval.has_value() && jval->calls > 0) {
-            const auto& v = jval.value();
+        if (jval && jval->counters.calls > 0) {
+            const auto& v = jval->counters;
             FSMetaOpCounters oc{};
             oc.op_id = op;
             oc.op_name = op_name_from_id(op);
@@ -151,24 +153,13 @@ JobFSMetaStat FSMetadataCollector::sample_job(const Job& job) {
             oc.max_latency_ns = v.max_latency_ns;
             result.job_ops[op] = oc;
             result.job_metadata_ops_total += v.calls;
-        }
 
-        // Job 级各 op 的时延直方图（逐桶查询）
-        FSMetaLatencyHist hist{};
-        bool any = false;
-        for (uint32_t b = 0; b < FS_META_LATENCY_BUCKETS; ++b) {
-            fs_meta_latency_key lk{};
-            lk.job_id = job.JobID;
-            lk.op = op;
-            lk.bucket = b;
-            if (auto c = EbpfCommon::lookup_hashmap_elem<fs_meta_latency_key, u64>(
-                    bpf_obj_, fs_meta_latency_map_name, lk)) {
-                hist.hist[b] = *c;
-                any = true;
+            auto& hist = result.job_latency[op];
+            std::copy_n(jval->hist, FS_META_USED_BUCKETS, hist.hist);
+            if (jval->detail_drops) {
+                result.coverage_state = "partial";
+                result.data_quality = "partial";
             }
-        }
-        if (any) {
-            result.job_latency[op] = hist;
         }
     }
 

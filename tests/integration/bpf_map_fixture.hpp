@@ -17,13 +17,12 @@ inline std::unordered_map<int, Entries> maps;
 inline int fd(const char* name) {
     if (std::strcmp(name, "job_fd_stat") == 0) return 1;
     if (std::strcmp(name, "job_stat") == 0) return 2;
-    if (std::strcmp(name, "latency_hist") == 0) return 3;
     return -1;
 }
 inline size_t key_size(int fd) {
-    return fd == 1 ? sizeof(job_pid_fd_key) : fd == 2 ? sizeof(uint64_t) : sizeof(latency_key);
+    return fd == 1 ? sizeof(job_pid_fd_key) : sizeof(uint64_t);
 }
-inline size_t value_size(int fd) { return fd == 3 ? sizeof(uint64_t) : sizeof(rw_stat); }
+inline size_t value_size(int fd) { return fd == 2 ? sizeof(job_io_totals) : sizeof(rw_stat); }
 inline Bytes bytes(const void* value, size_t size) {
     const auto* begin = static_cast<const unsigned char*>(value);
     return Bytes(begin, begin + size);

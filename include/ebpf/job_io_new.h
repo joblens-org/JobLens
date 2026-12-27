@@ -40,13 +40,15 @@ struct job_pid_fd_key {
     u64 start_boottime_ns; // group leader; do not merge recycled TGIDs
 };
 
-// 时延直方图 key
-struct latency_key {
-    u64 job_id;
-    u32 bucket;
-    u32 is_write;
-};
-
+// The output schema reserves 64 bins. Only [0,47] can be populated.
 #define LATENCY_BUCKETS 64
+#define IO_USED_BUCKETS 48
+
+struct job_io_totals {
+    struct rw_stat io;
+    u64 read_hist[IO_USED_BUCKETS];
+    u64 write_hist[IO_USED_BUCKETS];
+    u64 detail_drops;
+};
 
 #endif
