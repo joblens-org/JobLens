@@ -89,7 +89,7 @@ struct JobFSMetaStat {
  *
  * 数据链路对标 NewIOUsageCollector：
  *   - 内核态: eBPF hook 各元数据 syscall → 全量累加到 {job_id,pid,op} 明细 map、
- *             {job_id,op} Job 级 map、{job_id,op,bucket} 时延直方图；
+ *             {job_id,op} Job 级总量及其时延直方图；
  *   - 用户态: batch dump 明细 map（周期缓存）按 Job 切片聚合进程；Job 级 map + 直方图
  *             按 job_id 直接切片；速率由用户态差分。
  */
@@ -119,7 +119,6 @@ private:
     // eBPF map 名（对标 new_io）
     std::string fs_meta_map_name{"fs_meta_stat"};             ///< {job_id,pid,op} 明细 map
     std::string fs_meta_job_map_name{"fs_meta_job_stat"};     ///< {job_id,op} Job 级 map
-    std::string fs_meta_latency_map_name{"fs_meta_latency_hist"};  ///< {job_id,op,bucket} 时延桶
 
     bpf_object* bpf_obj_{nullptr};
     std::vector<bpf_link*> bpf_links_;

@@ -46,7 +46,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, u64);
-    __type(value, struct rw_stat);
+    __type(value, struct job_io_totals);
     __uint(max_entries, 4096);
 } job_stat SEC(".maps");
 
@@ -56,15 +56,11 @@ struct {
     __type(key, struct job_pid_fd_key);
     __type(value, struct rw_stat);
     __uint(max_entries, MAX_ENTRIES);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
 } job_fd_stat SEC(".maps");
 
-/* 时延直方图：key={job_id,bucket,is_write}，value=count（累积） */
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __type(key, struct latency_key);
-    __type(value, u64);
-    __uint(max_entries, 4096 * 64);
-} latency_hist SEC(".maps");
+// Larger than the BPF stack. Use a read-only zero template on first touch.
+static const struct job_io_totals empty_job = {};
 
 /* 逐级解析归属 JobID：先查 pid2job；miss 则查 cgroup2job。
  * 注意: pid2job 的繁衍(回写)统一由 job_pid_track 的 fork hook 负责, 本处只读, 不回写。 */
@@ -132,51 +128,43 @@ static __always_inline void apply_rw(struct rw_stat *stat, ssize_t ret, bool is_
 }
 
 /* 明细 + Job 级双累加：短命进程无法被用户态按 pid 枚举，但在内核侧按 job_id 汇总 */
-static __always_inline void account_rw(u64 selection, u64 job_id, u32 pid, u32 fd, ssize_t ret, bool is_write)
+static __always_inline void account_rw(u64 selection, u64 job_id, u32 pid, u32 fd,
+                                       ssize_t ret, bool is_write, u64 enter_ns)
 {
-    if (ret <= 0) return;
+    struct job_io_totals *job = bpf_map_lookup_elem(&job_stat, &job_id);
+    if (!job) {
+        bpf_map_update_elem(&job_stat, &job_id, &empty_job, BPF_NOEXIST);
+        job = bpf_map_lookup_elem(&job_stat, &job_id);
+        if (!job) return;
+    }
 
-    if (selection & JOBLENS_IO_DETAILS) {
-        struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    if (ret > 0 && (selection & JOBLENS_IO_DETAILS)) {
+        struct task_struct *task = bpf_get_current_task_btf();
         struct job_pid_fd_key key = {
             .job_id = job_id, .pid = pid, .fd = fd,
-            .start_boottime_ns = BPF_CORE_READ(task, group_leader, start_boottime),
+            .start_boottime_ns = task->group_leader->start_boottime,
         };
         struct rw_stat *stat = bpf_map_lookup_elem(&job_fd_stat, &key);
         if (!stat) {
             struct rw_stat init = {};
             bpf_map_update_elem(&job_fd_stat, &key, &init, BPF_NOEXIST);
             stat = bpf_map_lookup_elem(&job_fd_stat, &key);
-            if (!stat) return;
         }
-        apply_rw(stat, ret, is_write);
+        if (stat)
+            apply_rw(stat, ret, is_write);
+        else
+            __sync_fetch_and_add(&job->detail_drops, 1);
     }
 
-    struct rw_stat *jstat = bpf_map_lookup_elem(&job_stat, &job_id);
-    if (!jstat) {
-        struct rw_stat init = {};
-        bpf_map_update_elem(&job_stat, &job_id, &init, BPF_NOEXIST);
-        jstat = bpf_map_lookup_elem(&job_stat, &job_id);
-        if (!jstat) return;
-    }
-    apply_rw(jstat, ret, is_write);
-}
-
-static __always_inline void record_latency(u64 job_id, u64 enter_ns, bool is_write)
-{
-    u64 now = bpf_ktime_get_ns();
-    struct latency_key lk = {
-        .job_id = job_id,
-        .bucket = latency_bucket(now - enter_ns),
-        .is_write = is_write ? 1 : 0,
-    };
-    u64 one = 1;
-    u64 *cnt = bpf_map_lookup_elem(&latency_hist, &lk);
-    if (cnt) {
-        __sync_fetch_and_add(cnt, 1);
-    } else {
-        bpf_map_update_elem(&latency_hist, &lk, &one, BPF_ANY);
-    }
+    // Keep failures and EOF in the latency distribution only.
+    if (ret > 0) apply_rw(&job->io, ret, is_write);
+    u32 bucket = latency_bucket(bpf_ktime_get_ns() - enter_ns);
+    barrier_var(bucket); // Retain the verifier-visible bound after narrowing to u32.
+    if (bucket >= IO_USED_BUCKETS) return;
+    if (is_write)
+        __sync_fetch_and_add(&job->write_hist[bucket], 1);
+    else
+        __sync_fetch_and_add(&job->read_hist[bucket], 1);
 }
 
 static __always_inline int begin_rw(u32 op, u32 fd)
@@ -197,8 +185,7 @@ static __always_inline int end_rw(u32 op, bool is_write, long ret)
     u32 pid = bpf_get_current_task_btf()->tgid;
     const u64 *job = resolve_job(pid);
     if (!job || *job != p->job_id || io_selection(p->job_id) != selection) return 0;
-    account_rw(selection, p->job_id, pid, p->fd, ret, is_write);
-    record_latency(p->job_id, p->ts, is_write);
+    account_rw(selection, p->job_id, pid, p->fd, ret, is_write, p->ts);
     return 0;
 }
 

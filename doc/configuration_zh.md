@@ -337,7 +337,11 @@ PSI，`NodeMemoryPressureCollector` 读取 `/proc/meminfo` 和内存 PSI，
 - 通用 I/O 计量采集器（VFS syscall 层语义，rchar/wchar），始终基于 eBPF，没有 `use_ebpf` 开关
 - 输出维度：Job 级总量（`job_total`）、读/写时延直方图、进程级明细（含短命进程）、文件级明细（含按进程细分）——后两者仅在 `include_process_details=true` 时输出
 - `include_process_details=false` 时同时跳过 fd→path 反查（mountinfo/readlink/stat），即明细路径用户态开销的大头
-- 短命进程状态机与 `job_fd_stat` eBPF 条目清理不受此开关影响，持续运行，关闭明细不会导致 eBPF map 无限增长
+- 关闭明细时内核不创建进程或 FD 明细，用户态不遍历这些表；短命进程的操作仍计入作业总量和时延桶。
+
+两项 I/O 采集器都将时延桶和作业计数存入同一个私有 map 值，输出仍保留 64 桶。
+升级时需配套替换 Core 和 BPF 对象。明细表按需分配；分配失败时继续累计作业总量，
+并将对应作业的累计文档标为 partial。
 
 ---
 
