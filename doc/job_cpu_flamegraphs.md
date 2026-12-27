@@ -78,13 +78,28 @@ elapsed wall time. Preempted and other runnable switch-outs, short waits,
 unfinished sleeps at detach, and unsampled events are not counted. There is no
 final-window delivery guarantee.
 
-`u:<Build ID>+0x<file offset>` is a stable user frame. A symbolizer can resolve
+`u:<Build ID>+0x<file offset>` is a checked user frame. A symbolizer can resolve
 it later from the matching ELF/debug file, translating the file offset using
 its program headers. Live user function-name/DWARF and JIT symbolization are not
 part of this collector. On Linux this path uses kernel-native callchain walking;
 frame-pointer-enabled userspace produces better stacks. Kernel frames in core
 text use `k:<symbol>` when available. Raw user and kernel virtual addresses are
 never written; failed resolution becomes an explicit unresolved marker.
+
+At capture preparation or a new membership epoch, Core indexes each verified
+TGID's executable mappings. It uses only procfs `exe` and `map_files` handles
+with matching device/inode, not pathnames from the job. A frame must match
+one GNU build ID in this member and exactly one intersection of an executable
+mapping and a file-backed executable ELF LOAD range (exclusive end).
+Unsigned wraparound, non-code bytes and ambiguous offsets do not enter
+`folded` as user references or appear in `frame_refs`. Their stack position
+becomes `[user-unresolved]`; the sample retains its weight.
+
+The index is a snapshot, not a loader event stream. A newly loaded library,
+an inaccessible image, duplicate ID or a budget miss can leave an ID
+unverified. The index considers up to 4096 executable file mappings and
+1024 files per binding, with up to 128 program headers and 16 KiB of notes
+per file. No procfs or ELF reads occur in the sample callback.
 
 On-CPU and Off-CPU reuse one kernel text table after the first successful
 read of `/proc/kallsyms`. It is bounded to 300,000 symbols and remains
@@ -155,6 +170,12 @@ counts samples with any retained IP fallback even if another frame resolved.
 This does not prove the ELF lacks a build ID. Missing newer fields on old
 nodes are unknown, not zero. Final receipts include aggregate faults even
 if an interval produced no stack record.
+
+`invalid_user_offset_samples` counts samples with at least one wrapped or
+out-of-range/ambiguous offset. `unverified_user_samples` counts samples
+whose reported user reference could not be checked against the index.
+These deltas may overlap with each other and with IP fallback. Do not sum
+them to derive a loss rate. See [capture quality bits](point-capture-pilot.md).
 
 ## Upstream provenance
 

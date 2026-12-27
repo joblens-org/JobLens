@@ -13,6 +13,7 @@
  * limitations under the License. */
 
 #include "collector/profile_targets.hpp"
+#include "collector/profile_frame_index.hpp"
 #include "common/procfs.hpp"
 
 #include <algorithm>
@@ -223,7 +224,8 @@ struct OpenFile {
     struct stat stamp{};
 };
 
-OpenFile openMappedFile(const MemberSnapshot& snap, const std::vector<const Mapping*>& aliases)
+OpenFile openMappedFile(const MemberSnapshot& snap, const std::vector<const Mapping*>& aliases,
+                        bool allowPathFallback = true)
 {
     auto openChecked = [&](const std::string& path) -> OpenFile {
         // Inspect with O_PATH first: a pathname replaced by a FIFO/device
@@ -249,7 +251,7 @@ OpenFile openMappedFile(const MemberSnapshot& snap, const std::vector<const Mapp
         std::snprintf(range, sizeof(range), "map_files/%" PRIx64 "-%" PRIx64, map->begin, map->end);
         auto opened = openChecked(range);
         if (opened.fd.get() >= 0) return opened;
-        if (!map->path.empty() && map->path.front() == '/') {
+        if (allowPathFallback && !map->path.empty() && map->path.front() == '/') {
             opened = openChecked("root" + map->path);
             if (opened.fd.get() >= 0) return opened;
         }
@@ -261,7 +263,7 @@ struct FilePoint { uint64_t address, offset; };
 
 class Image {
 public:
-    explicit Image(const OpenFile& file)
+    explicit Image(const OpenFile& file, bool framesOnly = false)
         : size_(file.stamp.st_size < 0 ? 0 : static_cast<uint64_t>(file.stamp.st_size))
     {
         if (elf_version(EV_CURRENT) == EV_NONE) fail(Status::Failed, "libelf initialization failed");
@@ -271,7 +273,7 @@ public:
         if (!gelf_getehdr(elf_.get(), &header_)) fail(Status::Unsupported, "invalid ELF header");
         size_t count = 0;
         if (elf_getphdrnum(elf_.get(), &count) != 0 || count > INT_MAX ||
-            elf_getshdrstrndx(elf_.get(), &strings_) != 0)
+            (framesOnly ? count > 128 : elf_getshdrstrndx(elf_.get(), &strings_) != 0))
             fail(Status::Unsupported, "invalid ELF program or section table");
         for (size_t i = 0; i < count; ++i) {
             GElf_Phdr p{};
@@ -290,7 +292,8 @@ public:
     bool isElf() const { return elf_kind(elf_.get()) == ELF_K_ELF; }
     bool native() const { return isNative(header_); }
     bool dynamic() const { return header_.e_type == ET_DYN; }
-    std::string buildId() const;
+    std::string buildId(bool segmentsOnly = false) const;
+    const auto& loads() const { return loads_; }
     FilePoint function(std::string_view name) const;
 
     struct Site {
@@ -361,7 +364,7 @@ void eachNote(Elf_Data* data, F callback)
     }
 }
 
-std::string Image::buildId() const
+std::string Image::buildId(bool segmentsOnly) const
 {
     std::string found;
     const auto handle = [&](const Note& n) {
@@ -375,10 +378,16 @@ std::string Image::buildId() const
         if (!found.empty() && found != hex) fail(Status::Ambiguous, "conflicting ELF build IDs");
         found = std::move(hex);
     };
+    size_t budget = 16384;
     for (const auto& p : notes_) {
+        if (segmentsOnly) {
+            if (p.p_filesz > budget) return {};
+            budget -= p.p_filesz;
+        }
         eachNote(elf_getdata_rawchunk(elf_.get(), p.p_offset, p.p_filesz,
                                     p.p_align == 8 ? ELF_T_NHDR8 : ELF_T_NHDR), handle);
     }
+    if (segmentsOnly) return found;
     for (Elf_Scn* scn = nullptr; (scn = elf_nextscn(elf_.get(), scn));) {
         const auto s = section(scn);
         if (s.hdr.sh_type == SHT_NOTE && s.name == ".note.gnu.build-id")
@@ -701,6 +710,61 @@ void requireUsdtBackend(const bpf_program* program, const Evidence& evidence)
 #endif
 
 } // namespace
+
+// Build once per binding, never inside a ring callback. Only open kernel
+// references to pinned regular files; never resolve job-supplied paths here.
+FrameIndex indexFrames(const std::vector<ProcessIdentity>& members)
+{
+    FrameIndex index;
+    size_t files = 1024, mappings = 4096;
+    for (const auto& member : members) {
+        if (!files || !mappings) break;
+        MemberSnapshot snap;
+        try {
+            snap = snapshot(member, false);
+        } catch (const TargetError&) {
+            continue;
+        }
+        std::map<FileKey, std::vector<const Mapping*>> images;
+        for (const auto& m : snap.maps) {
+            if (!m.executable() || !m.file.second) continue;
+            if (!mappings) break;
+            --mappings;
+            images[m.file].push_back(&m);
+        }
+        for (const auto& [file, aliases] : images) {
+            if (!files) break;
+            --files;
+            try {
+                auto pinned = openMappedFile(snap, aliases, false);
+                Image image(pinned, true);
+                if (!image.isElf() || !image.native()) continue;
+                const auto hex = image.buildId(true);
+                FrameIndex::Id id{};
+                if (hex.empty() || hex.size() > id.size() * 2) continue;
+                for (size_t i = 0; i < hex.size(); i += 2)
+                    id[i / 2] = std::stoul(hex.substr(i, 2), nullptr, 16);
+                std::vector<FrameIndex::Range> ranges;
+                for (const auto& p : image.loads()) {
+                    if (!(p.p_flags & PF_X)) continue;
+                    for (const auto* m : aliases) {
+                        const auto length = m->end - m->begin;
+                        if (length > UINT64_MAX - m->offset) continue;
+                        const auto begin = std::max(p.p_offset, m->offset);
+                        const auto end = std::min(p.p_offset + p.p_filesz, m->offset + length);
+                        if (begin < end) ranges.push_back({begin, end});
+                    }
+                }
+                struct stat after{};
+                if (!fstat(pinned.fd.get(), &after) && sameStamp(after, pinned.stamp))
+                    index.add(member.pid, id, std::move(ranges));
+            } catch (const TargetError&) {
+                // Keep other DSOs and explicitly degrade unverifiable frames.
+            }
+        }
+    }
+    return index;
+}
 
 struct ResolvedTarget::State {
     explicit State(Evidence&& evidence) : evidence(std::move(evidence)) {}

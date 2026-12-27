@@ -3,6 +3,7 @@
 
 #include "ebpf/job_flamegraph.h"
 #include "collector/profile_session.hpp"
+#include "collector/profile_frame_index.hpp"
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -80,6 +81,9 @@ struct Snapshot {
     uint64_t user_depth_exceeded = 0;
     uint64_t kernel_depth_exceeded = 0;
     uint64_t unresolved_user_samples = 0;
+    uint64_t invalid_user_offset_samples = 0;
+    uint64_t unverified_user_samples = 0;
+    uint64_t qualityFlags(const jf_losses& losses) const noexcept;
     // Bounded records for the timed capture log, including structured refs.
     std::vector<Snapshot> parts() const;
     // Absent when empty or any folded contribution has unproven bounds.
@@ -98,7 +102,7 @@ class Windows {
 public:
     explicit Windows(Options options = {}, size_t rows = 64)
         : options_(options), rows_(rows) {}
-    void bind(uint64_t job, uint64_t cookie, uint64_t member_epoch);
+    void bind(uint64_t job, uint64_t cookie, uint64_t member_epoch, ::profile::FrameIndex frames);
     void erase(uint64_t job);
     bool add(const void* bytes, size_t len, const KernelSymbols& symbols);
     Snapshot take(uint64_t job);
@@ -109,6 +113,7 @@ private:
     struct Binding {
         uint64_t cookie;
         uint64_t epoch;
+        ::profile::FrameIndex frames;
         Snapshot window;
     };
     std::map<uint64_t, Binding> bindings_;

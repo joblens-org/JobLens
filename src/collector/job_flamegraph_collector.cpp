@@ -109,7 +109,7 @@ public:
         require_map_result(kernel_->add_counters(cookie), "allocate capture flamegraph counters");
         for (const auto& [pid, start] : members_)
             require_map_result(kernel_->publish_member({cookie, pid, 0}, {epoch, start}), "install capture member");
-        windows_.bind(job_id_, cookie, epoch);
+        windows_.bind(job_id_, cookie, epoch, ::profile::indexFrames(ids));
         require_map_result(kernel_->publish_job(job_id_, {cookie, epoch}), "install closed capture membership");
         if (!oncpu_) {
             const auto begin = ::profile::monotonicNs();
@@ -148,12 +148,9 @@ public:
         out.report_flushed = true;
         jf_losses stats{};
         require_map_result(kernel_->read_counters(cookie, stats), "read capture flamegraph loss counters");
-        if (stats.ring_full || stats.pending_full || stats.locator_error || stats.rate_limited || stats.stack_unavailable)
-            faults_ |= producer_loss;
         if (stats.censored || (sealed && kernel_->pending())) faults_ |= open_interval;
         auto snapshot = windows_.take(job_id_);
-        if (snapshot.unresolved_samples || snapshot.unresolved_user_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight)
-            faults_ |= producer_loss;
+        faults_ |= snapshot.qualityFlags(stats);
         if (snapshot.total_weight && snapshot.observed) {
             bool first = true;
             for (const auto& part : snapshot.parts()) {
@@ -180,6 +177,8 @@ public:
                         {"stack_unavailable", stats.stack_unavailable},
                         {"unresolved_samples", snapshot.unresolved_samples},
                         {"unresolved_user_samples", snapshot.unresolved_user_samples},
+                        {"invalid_user_offset_samples", snapshot.invalid_user_offset_samples},
+                        {"unverified_user_samples", snapshot.unverified_user_samples},
                         {"user_depth_exceeded", snapshot.user_depth_exceeded},
                         {"kernel_depth_exceeded", snapshot.kernel_depth_exceeded},
                         {"stack_at_limit_samples", snapshot.stack_at_limit_samples}});
@@ -353,7 +352,10 @@ struct JobFlamegraphCollector::State {
                                       "remove verified flamegraph process binding");
                 },
                 [&] {
-                    windows.bind(job.JobID, binding.cookie, epoch);
+                    std::vector<ProcessIdentity> members;
+                    for (const auto& [pid, ticks] : wanted)
+                        members.push_back({static_cast<pid_t>(pid), ticks, boot_id});
+                    windows.bind(job.JobID, binding.cookie, epoch, ::profile::indexFrames(members));
                     require_map_result(kernel->publish_job(job.JobID, {binding.cookie, epoch}),
                                        "activate verified flamegraph membership");
                     binding.epoch = epoch;
@@ -469,11 +471,9 @@ CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& ou
 
     const auto& sample = output.sample();
     const bool oncpu = state.options.mode == f::Mode::OnCpu;
-    const bool producer_loss = delta.ring_full || delta.pending_full || delta.locator_error ||
-        delta.rate_limited || delta.stack_unavailable ||
-        snapshot.unresolved_samples || snapshot.unresolved_user_samples || snapshot.stack_at_limit_samples || snapshot.clipped_weight;
+    const auto flags = snapshot.qualityFlags(delta);
     const bool member_coverage_partial = omitted != 0;
-    const char* coverage_state = producer_loss || member_coverage_partial ? "partial" :
+    const char* coverage_state = flags || member_coverage_partial ? "partial" :
         snapshot.total_weight ? "observed" : "valid_zero";
     json profile{
         {"schema", "job_cpu_flamegraph/v1"}, {"job_id", format_job_id(job.JobID)},
@@ -483,6 +483,7 @@ CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& ou
         {"mode", oncpu ? "oncpu" : "offcpu"}, {"unit", oncpu ? "samples" : "nanoseconds"},
         {"stack_window", snapshot.stackWindow()}, {"folded", snapshot.folded()}, {"total_weight", snapshot.total_weight},
         {"coverage_state", coverage_state},
+        {"kernel_quality_flags", std::to_string(flags)},
         {"stack_provenance", {{"arch", "x86_64"}, {"user_frame_format", "build_id+offset"},
                               {"offset_kind", "elf_file_offset"}, {"kernel_frames", "symbolized_or_unresolved"}}},
         {"frame_refs", snapshot.frameRefs()},
@@ -491,6 +492,8 @@ CollectOutcome JobFlamegraphCollector::collect(const Job& job, OutputContext& ou
                          {"stack_unavailable", delta.stack_unavailable}, {"omitted_members", omitted},
                          {"unresolved_samples", snapshot.unresolved_samples},
                          {"unresolved_user_samples", snapshot.unresolved_user_samples},
+                         {"invalid_user_offset_samples", snapshot.invalid_user_offset_samples},
+                         {"unverified_user_samples", snapshot.unverified_user_samples},
                          {"user_depth_exceeded", snapshot.user_depth_exceeded},
                          {"kernel_depth_exceeded", snapshot.kernel_depth_exceeded},
                          {"stack_at_limit_samples", snapshot.stack_at_limit_samples},

@@ -13,6 +13,7 @@
  * limitations under the License. */
 
 #include "collector/profile_targets.hpp"
+#include "collector/profile_frame_index.hpp"
 #include "common/procfs.hpp"
 
 #ifdef PROFILE_TARGETS_WRAP_ATTACH
@@ -203,6 +204,21 @@ void testFunction(const ProcessIdentity& self, const std::string& exe)
           "wrong executable file offset");
     check(resolved.sites().empty(), "function incorrectly exposed as USDT");
     check(!resolved.identity().build_id.empty(), "GNU build-id lost");
+    FrameIndex::Id id{};
+    const auto& hex = resolved.identity().build_id;
+    check(hex.size() <= 2 * id.size(), "test executable build ID exceeds BPF ABI");
+    for (size_t i = 0; i < hex.size(); i += 2)
+        id[i/2] = std::stoul(hex.substr(i, 2), nullptr, 16);
+    const auto frames = indexFrames({self});
+    using Match = FrameIndex::Match;
+    check(frames.check(self.pid, id, resolved.fileOffset()) == Match::Valid, "live text missed");
+    check(frames.check(self.pid, id, 0) == Match::InvalidOffset, "ELF header is not code");
+    check(frames.check(self.pid, id, UINT64_MAX) == Match::InvalidOffset, "offset wrapped");
+    check(frames.check(self.pid + 1, id, resolved.fileOffset()) == Match::Unverified, "wrong member");
+    auto recycled = self;
+    ++recycled.start_ticks;
+    check(indexFrames({recycled}).check(self.pid, id, resolved.fileOffset()) == Match::Unverified,
+          "stale process indexed");
     struct stat fromPath{}, fromFd{};
     check(stat(resolved.procfdPath().c_str(), &fromPath) == 0 && fstat(resolved.fd(), &fromFd) == 0,
           "pinned file not open");
