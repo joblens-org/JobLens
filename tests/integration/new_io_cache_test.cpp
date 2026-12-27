@@ -1,5 +1,6 @@
 #include "collector/new_io_usage_collector.hpp"
 #include "common/procfs.hpp"
+#include "common/mountinfo_utils.hpp"
 #include <sys/stat.h>
 #include <cerrno>
 #include <bpf/bpf.h>
@@ -375,12 +376,26 @@ static void run_stream(const char* path) {
     std::cout << "PASS verified NewIO stream windows, rates, reset, generation, TTL and read failures\n";
 }
 
+static void check_mountinfo() {
+    const auto table = MountInfoUtils::parse(
+        "24 1 8:1 / / rw - ext4 /dev/root rw\n"
+        "25 24 8:2 / /unusable rw - missing source\n"
+        "26 24 8:3 / /data\\040set rw shared:2 master:1 - xfs /dev/test rw");
+    require(table.size() == 2, "truncated mount row was accepted");
+    auto mount = MountInfoUtils::resolve(table, "/data set/file");
+    require(mount && mount->mount_point == "/data set" && mount->fs_type == "xfs",
+            "mount escapes or optional propagation fields broke resolution");
+    mount = MountInfoUtils::resolve(table, "/data settings");
+    require(mount && mount->fs_type == "ext4", "partial directory match hid the root mount");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--map-fixture") == 0) BpfMapFixture::enabled = true;
     else if (argc != 2) { std::cerr << "Usage: new_io_cache_test maps.bpf.o [--map-fixture]\n"; return 2; }
     spdlog::set_level(spdlog::level::warn);
     if (BpfMapFixture::enabled) std::cout << "BPF map backend: in-memory fixture (no kernel BPF validation)\n";
     try {
+        check_mountinfo();
         const auto channels = NewIOUsageCollector{}.output_channels();
         require(std::any_of(channels.begin(), channels.end(), [](const auto& c) {
             return c.name == "document" && c.carries_observation_window;
