@@ -239,6 +239,12 @@ Probe failure, job exit, and incomplete final drains can leave partial or
 unobserved results. `kernel_quality_flags` is a decimal string: low bits are the
 common probe flags, bit 16 reports producer/sample coverage loss, bit 17 an
 unfinished interval, and bit 18 an observation that could not be verified.
+For On-CPU and Off-CPU, bit 19 (`stack_truncated`) denotes proven depth
+truncation, bit 20 (`stack_resolution_degraded`) unavailable stacks,
+IP fallback, missing resolution or failed ELF verification, and bit 21
+(`stack_clipped`) weight merged into `[other-stacks]`. These flags combine.
+They no longer set bit 16 by themselves. Older nodes through 0.5.3 report
+these conditions under bit 16; inspect the record diagnostics to disambiguate.
 A truncated, omitted, or unresolved sample can make coverage partial even if
 the remaining tail was drained. A censored interval is not synthesized as a
 completed span, call, or stack.

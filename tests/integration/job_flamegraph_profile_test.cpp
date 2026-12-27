@@ -124,10 +124,53 @@ void kernel_symbol_boundaries()
     check(f::KernelSymbols::read(masked).resolve(1).empty(), "address masking must remain unknown");
 }
 
+profile::FrameIndex codeRanges()
+{
+    profile::FrameIndex index;
+    index.add(73, {0x21}, {{0, 512}});
+    index.add(73, {0x12}, {{16, 32}});
+    return index;
+}
+
+void bad_user_offsets()
+{
+    f::Windows windows;
+    windows.bind(10, 20, 1, codeRanges());
+    auto event = timed_sample(100, 107);
+    event.sample.kernel_frames = 0;
+    event.sample.user_frames = 1;
+    event.sample.user[0].offset = 0xffffffffffc00000ULL;
+    check(windows.add(&event, sizeof(event), symbols()), "invalid frame lost its sample");
+    auto s = windows.take(10);
+    using namespace joblens::capture;
+    check(s.invalid_user_offset_samples == 1 && s.unresolved_user_samples == 0 &&
+          s.qualityFlags({}) == stack_resolution_degraded, "bad offset is not producer loss");
+    check(s.folded() == "own;[user-unresolved] 7\n" && s.frameRefs().empty() &&
+          s.unresolved_samples == 1 && s.total_weight == 7, "wrapped ELF offset reached a hotspot");
+    event.sample.user[0].offset = 512;
+    event.sample.user_frames = 2;
+    check(windows.add(&event, sizeof(event), symbols()), "mixed user frames");
+    auto mixed = windows.take(10);
+    check(mixed.frameRefs().size() == 1 && mixed.frameRefs()[0]["offset"] == "0x10" &&
+          !mixed.unresolved_samples && mixed.invalid_user_offset_samples == 1,
+          "bad frame hid the valid caller or segment end was accepted");
+    windows.bind(10, 20, 2, {});
+    event.sample.member_epoch = 2;
+    check(windows.add(&event, sizeof(event), symbols()), "new member binding");
+    check(windows.take(10).unverified_user_samples == 1, "reused previous executable ranges");
+    jf_losses loss{};
+    loss.ring_full = 1;
+    check(f::Snapshot{}.qualityFlags(loss) == producer_loss, "ring overflow not separated");
+    check(mixed.qualityFlags(loss) == (producer_loss | stack_resolution_degraded), "mixed fault lost");
+    loss = {};
+    loss.stack_unavailable = 1;
+    check(f::Snapshot{}.qualityFlags(loss) == stack_resolution_degraded, "missing stack counted as lost sample");
+}
+
 void format_stack()
 {
     f::Windows windows;
-    windows.bind(10, 20, 1);
+    windows.bind(10, 20, 1, codeRanges());
     auto event = sample();
     check(windows.add(&event, sizeof(event), symbols()), "own sample did not reach its job window");
     auto snapshot = windows.take(10);
@@ -144,7 +187,7 @@ void format_stack()
 void folded_observation_window()
 {
     f::Windows windows;
-    windows.bind(10, 20, 1);
+    windows.bind(10, 20, 1, codeRanges());
     auto point = timed_sample(180, 180);
     auto late = timed_sample(150, 260);
     auto early = timed_sample(100, 140);
@@ -163,8 +206,8 @@ void folded_observation_window()
 void window_isolation()
 {
     f::Windows windows;
-    windows.bind(10, 20, 1); // A's turn drains B's record first
-    windows.bind(11, 21, 1);
+    windows.bind(10, 20, 1, codeRanges()); // A's turn drains B's record first
+    windows.bind(11, 21, 1, codeRanges());
     auto old_b = timed_sample(10, 17, 11, 21);
     check(windows.add(&old_b, sizeof(old_b), {}), "B did not accumulate during A's drain");
     const auto empty_a = windows.take(10);
@@ -173,16 +216,16 @@ void window_isolation()
     const auto a = timed_sample(171, 171);
     check(windows.add(&a, sizeof(a), {}), "current A was not admitted");
     windows.erase(11);
-    windows.bind(11, 22, 1);
+    windows.bind(11, 22, 1, codeRanges());
     check(!windows.add(&old_b, sizeof(old_b), {}), "queued old attachment was admitted");
     const auto new_cookie = windows.take(11);
     check(new_cookie.folded().empty(), "B's old buffered window was replayed");
     check(!new_cookie.observed, "B's replaced cookie leaked observation bounds");
     auto b = timed_sample(200, 202, 11, 22);
     check(windows.add(&b, sizeof(b), {}), "current B was not admitted");
-    windows.bind(11, 22, 0); // stale same-PID membership is now disabled
+    windows.bind(11, 22, 0, codeRanges()); // stale same-PID membership is now disabled
     check(!windows.add(&b, sizeof(b), {}), "disabled membership was admitted");
-    windows.bind(11, 22, 2);
+    windows.bind(11, 22, 2, codeRanges());
     check(!windows.add(&b, sizeof(b), {}), "stale membership epoch was admitted");
     const auto new_epoch = windows.take(11);
     check(new_epoch.folded().empty(), "old membership buffer was replayed");
@@ -201,7 +244,7 @@ void window_isolation()
 void clips_and_sanitizes()
 {
     f::Windows windows;
-    windows.bind(10, 20, 1);
+    windows.bind(10, 20, 1, codeRanges());
     for (uint64_t i = 0; i < 65; ++i) {
         const auto begin = i == 64 ? 30 : 100 + i;
         auto event = timed_sample(begin, begin + 7);
@@ -216,6 +259,8 @@ void clips_and_sanitizes()
     const auto folded = snap.folded();
     check(std::count(folded.begin(), folded.end(), '\n') == 65 && snap.total_weight == 455,
           "cardinality cap lost weight or admitted too many rows");
+    check(snap.qualityFlags({}) == (joblens::capture::stack_clipped |
+          joblens::capture::stack_resolution_degraded), "other-stacks is not a lost sample");
     check(snap.clipped_weight == 7 && folded.find("[other-stacks] 7\n") != std::string::npos,
           "cap did not report overflow weight");
     check_observed(snap, 30, 170, "clipped contribution did not extend observation bounds");
@@ -234,7 +279,7 @@ void clips_and_sanitizes()
 void rejects_bad_records()
 {
     f::Windows windows;
-    windows.bind(10, 20, 1);
+    windows.bind(10, 20, 1, codeRanges());
     auto event = sample();
     check(!windows.add(&event, sizeof(event) - 1, {}), "truncated record accepted");
     check(!windows.add(&event.sample, sizeof(event.sample), {}), "old untimed ring layout accepted");
@@ -259,7 +304,7 @@ void unproven_observation_is_not_timed()
     for (const auto& [begin, end] : bad_bounds) {
         for (const bool good_first : {false, true}) {
             f::Windows windows;
-            windows.bind(10, 20, 1);
+            windows.bind(10, 20, 1, codeRanges());
             if (good_first) check(windows.add(&point, sizeof(point), {}), "valid first sample rejected");
             auto bad = sample();
             bad.observed_begin_ns = begin;
@@ -351,7 +396,7 @@ void depth_and_chunks()
 {
     auto options = f::Options::parse({{"mode","oncpu"},{"user_depth",16},{"kernel_depth","4"}});
     f::Windows small(options);
-    small.bind(10,20,1);
+    small.bind(10,20,1, codeRanges());
     auto a = timed_sample(1,1);
     a.sample.user_frames = 16;
     a.sample.kernel_frames = 4;
@@ -364,13 +409,15 @@ void depth_and_chunks()
     a.sample.user[2].status = BPF_STACK_BUILD_ID_IP;
     check(small.add(&a,sizeof(a),symbols()), "long stack rejected");
     auto cut = small.take(10);
+    check(cut.qualityFlags({}) == (joblens::capture::stack_truncated |
+          joblens::capture::stack_resolution_degraded), "depth and IP fallback were conflated");
     check(cut.stack_at_limit_samples == 1 && cut.user_depth_exceeded == 1 &&
           cut.kernel_depth_exceeded == 1 && cut.unresolved_user_samples == 1 &&
           cut.unresolved_samples == 0 && cut.frameRefs().size() == 15 &&
           cut.folded().find("deadbeef") == std::string::npos, "lookahead/partial frame diagnostic");
 
     f::Windows deep({},256);
-    deep.bind(10,20,1);
+    deep.bind(10,20,1, codeRanges());
     for (unsigned i=0; i<170; ++i) {
         auto event = timed_sample(1+i,1+i);
         auto& row = event.sample;
@@ -392,7 +439,7 @@ void depth_and_chunks()
 void ranked_output()
 {
     f::Windows windows({}, 2);
-    windows.bind(10,20,1);
+    windows.bind(10,20,1, codeRanges());
     for (uint64_t weight : {1, 2, 40}) {
         auto event = timed_sample(100, 100 + weight);
         event.sample.user[0].offset = weight;
@@ -433,7 +480,7 @@ void pending_probe_layout()
 int main()
 {
     struct { const char* name; void (*run)(); } cases[] = {
-        {"kernel-symbol-boundaries", kernel_symbol_boundaries},
+        {"kernel-symbol-boundaries", kernel_symbol_boundaries}, {"bad-user-offsets", bad_user_offsets},
         {"folded", format_stack}, {"isolation", window_isolation}, {"caps", clips_and_sanitizes},
         {"folded-observation", folded_observation_window}, {"unproven-observation", unproven_observation_is_not_timed},
         {"initial-waits", initial_waits},

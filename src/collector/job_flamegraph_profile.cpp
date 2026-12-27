@@ -119,13 +119,8 @@ uint64_t add_weight(uint64_t a, uint64_t b)
     return a + std::min(b, std::numeric_limits<uint64_t>::max() - a);
 }
 
-void append_user_frame(std::string& stack, const bpf_stack_build_id& frame, bool& resolved)
+void append_user_frame(std::string& stack, const bpf_stack_build_id& frame)
 {
-    if (frame.status == BPF_STACK_BUILD_ID_EMPTY) return;
-    if (frame.status != BPF_STACK_BUILD_ID_VALID) {
-        stack += ";[user-unresolved]";
-        return;
-    }
     static constexpr char hex[] = "0123456789abcdef";
     stack += ";u:";
     for (const auto byte : frame.build_id) {
@@ -136,7 +131,6 @@ void append_user_frame(std::string& stack, const bpf_stack_build_id& frame, bool
     char digits[16];
     const auto encoded = std::to_chars(digits, digits + sizeof(digits), frame.offset, 16);
     stack.append(digits, encoded.ptr);
-    resolved = true;
 }
 } // namespace
 
@@ -400,12 +394,25 @@ std::vector<Snapshot> Snapshot::parts() const
     return result;
 }
 
-void Windows::bind(uint64_t job, uint64_t cookie, uint64_t member_epoch)
+uint64_t Snapshot::qualityFlags(const jf_losses& losses) const noexcept
+{
+    uint64_t flags = 0;
+    if (losses.ring_full || losses.pending_full || losses.locator_error || losses.rate_limited)
+        flags |= capture::producer_loss;
+    if (losses.stack_unavailable || unresolved_samples || unresolved_user_samples ||
+        invalid_user_offset_samples || unverified_user_samples)
+        flags |= capture::stack_resolution_degraded;
+    if (stack_at_limit_samples) flags |= capture::stack_truncated;
+    if (clipped_weight) flags |= capture::stack_clipped;
+    return flags;
+}
+
+void Windows::bind(uint64_t job, uint64_t cookie, uint64_t member_epoch, ::profile::FrameIndex frames)
 {
     if (!job || !cookie || !member_epoch) { erase(job); return; }
     auto it = bindings_.find(job);
     if (it == bindings_.end() || it->second.cookie != cookie || it->second.epoch != member_epoch)
-        bindings_.insert_or_assign(job, Binding{cookie, member_epoch, {}});
+        bindings_.insert_or_assign(job, Binding{cookie, member_epoch, std::move(frames), {}});
 }
 
 void Windows::erase(uint64_t job)
@@ -433,13 +440,30 @@ bool Windows::add(const void* bytes, size_t len, const KernelSymbols& symbols)
     bool resolved = false;
     const bool user_cut = event.user_frames > options_.user_depth;
     const bool kernel_cut = event.kernel_frames > options_.kernel_depth;
-    bool unresolved_user = false;
+    bool unresolved_user = false, invalid_offset = false, unverified = false;
     for (size_t i = event.user_frames - user_cut; i; --i) {
         const auto& frame = event.user[i - 1];
-        unresolved_user |= frame.status == BPF_STACK_BUILD_ID_IP;
-        append_user_frame(stack, frame, resolved);
+        if (frame.status == BPF_STACK_BUILD_ID_EMPTY) continue;
+        if (frame.status == BPF_STACK_BUILD_ID_VALID) {
+            using Index = ::profile::FrameIndex;
+            Index::Id id;
+            static_assert(sizeof(frame.build_id) == sizeof(id));
+            std::memcpy(id.data(), frame.build_id, id.size());
+            const auto match = selected->second.frames.check(event.tgid, id, frame.offset);
+            if (match == Index::Match::Valid) {
+                append_user_frame(stack, frame);
+                resolved = true;
+                continue;
+            }
+            invalid_offset |= match == Index::Match::InvalidOffset;
+            unverified |= match == Index::Match::Unverified;
+        } else if (frame.status == BPF_STACK_BUILD_ID_IP) unresolved_user = true;
+        else unverified = true;
+        stack += ";[user-unresolved]";
     }
     if (unresolved_user) ++window.unresolved_user_samples;
+    if (invalid_offset) ++window.invalid_user_offset_samples;
+    if (unverified) ++window.unverified_user_samples;
     for (size_t i = event.kernel_frames - kernel_cut; i; --i) {
         if (!event.kernel[i - 1]) continue;
         const auto symbol = symbols.resolve(event.kernel[i - 1]);

@@ -26,6 +26,9 @@ struct Batch {
 constexpr uint64_t producer_loss = 1ULL << 16;
 constexpr uint64_t open_interval = 1ULL << 17;
 constexpr uint64_t invalid_observation = 1ULL << 18;
+constexpr uint64_t stack_truncated = 1ULL << 19;
+constexpr uint64_t stack_resolution_degraded = 1ULL << 20;
+constexpr uint64_t stack_clipped = 1ULL << 21;
 
 // A pre-arm census is context for a capture, not a stack or a duration.
 struct OffCpuStart {
