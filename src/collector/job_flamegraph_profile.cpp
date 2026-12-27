@@ -243,15 +243,28 @@ KernelSymbols KernelSymbols::read(std::istream& input)
     // module must not resolve another module's later allocation.
     std::string line;
     for (size_t count = 0; count < 1000000 && std::getline(input, line); ++count) {
-        std::istringstream row(line);
-        std::string address, name, module;
-        char type;
-        if (!(row >> address >> type >> name) || (row >> module)) continue;
+        std::string_view rest(line);
+        auto field = [&]() -> std::string_view {
+            constexpr std::string_view spaces = " \t\r\v\f";
+            const auto start = rest.find_first_not_of(spaces);
+            if (start == rest.npos) return {};
+            rest.remove_prefix(start);
+            const auto token = rest.substr(0, rest.find_first_of(spaces));
+            rest.remove_prefix(token.size());
+            return token;
+        };
+        const auto address = field();
+        const auto kind = field();
+        const auto name = field();
+        if (kind.size() != 1 || name.empty() || !field().empty()) continue;
+        const char type = kind.front();
+        const bool text = type == 'T' || type == 't' || type == 'W' || type == 'w';
+        if (!text && name != "_stext" && name != "_etext") continue;
         const auto ip = number(address, 16);
         if (!ip || *ip == 0) continue;
         if (name == "_stext") { result.first_ = *ip; continue; }
         if (name == "_etext") { result.end_ = *ip; continue; }
-        if (result.symbols_.size() < 300000 && (type == 'T' || type == 't' || type == 'W' || type == 'w'))
+        if (text && result.symbols_.size() < 300000)
             result.symbols_.emplace_back(*ip, safe_label(name));
     }
     if (!result.first_ || result.end_ <= result.first_) {
