@@ -536,6 +536,10 @@ exit 0
 # %%changelog
 # ============================================================
 %changelog
+* Sun Dec 27 2026 JobLens Team <joblens@example.com> - 0.5.3-1
+- Reduce I/O, CPU, power and profile collection overhead.
+- Retain heavy stacks in flamegraph previews and retire completed manual Condor jobs.
+
 * Thu Dec 24 2026 JobLens Team <joblens@example.com> - 0.5.2-1
 - Isolate I/O counters by job and validate syscall layouts on the running kernel.
 - Fix capture startup, stack quality, summary output and off-CPU coverage.
