@@ -320,10 +320,6 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
         // 文件级聚合（仅存活进程能 fd→path；短命进程死后无法反查文件路径）。
         // fd→path 反查（mountinfo/readlink）是明细路径的主要开销，受开关控制。
         if (proc.alive){
-            auto mount_table_it = mount_tables.find(pid);
-            if (mount_table_it == mount_tables.end()) {
-                mount_table_it = mount_tables.emplace(pid, MountInfoUtils::read_for_pid(pid)).first;
-            }
             std::string fdpath = "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd);
             char buf[512];
             ssize_t n = ::readlink(fdpath.c_str(), buf, sizeof(buf) - 1);
@@ -331,6 +327,10 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
                 buf[n] = '\0';
                 std::string path(buf);
                 if (!path.empty() && path[0] == '/'){
+                    auto mount_table_it = mount_tables.find(pid);
+                    if (mount_table_it == mount_tables.end()) {
+                        mount_table_it = mount_tables.emplace(pid, MountInfoUtils::read_for_pid(pid)).first;
+                    }
                     // Never query target metadata: AFS authentication may block collection.
                     std::string mount_point;
                     std::string fs_type;
