@@ -105,6 +105,25 @@ f::KernelSymbols symbols()
     return f::KernelSymbols::read(data);
 }
 
+void kernel_symbol_boundaries()
+{
+    std::istringstream table("0000 T hidden\n"
+                             "0001 T before\n"
+                             "1000 T _stext\n"
+                             "  1010\tt\twait_fn  \n"
+                             "1011 t module_fn [module]\n"
+                             "1012 tbroken\n"
+                             "1013 D data\n"
+                             "1020 W weak_fn\n"
+                             "2000 T _etext\n");
+    const auto parsed = f::KernelSymbols::read(table);
+    check(parsed.resolve(0x1).empty() && parsed.resolve(0x2000).empty(), "resolved outside core text");
+    check(parsed.resolve(0x101f) == "wait_fn", "module, invalid row or data displaced a core symbol");
+    check(parsed.resolve(0x1020) == "weak_fn", "weak text symbol missing");
+    std::istringstream masked("0000 T _stext\n0000 T _etext\n");
+    check(f::KernelSymbols::read(masked).resolve(1).empty(), "address masking must remain unknown");
+}
+
 void format_stack()
 {
     f::Windows windows;
@@ -414,6 +433,7 @@ void pending_probe_layout()
 int main()
 {
     struct { const char* name; void (*run)(); } cases[] = {
+        {"kernel-symbol-boundaries", kernel_symbol_boundaries},
         {"folded", format_stack}, {"isolation", window_isolation}, {"caps", clips_and_sanitizes},
         {"folded-observation", folded_observation_window}, {"unproven-observation", unproven_observation_is_not_timed},
         {"initial-waits", initial_waits},

@@ -54,6 +54,7 @@ bool reap_pending(const jf_pending_key& key, bool admitted,
 class KernelSymbols {
 public:
     static KernelSymbols read(std::istream& input);
+    bool empty() const noexcept { return symbols_.empty(); }
     std::string_view resolve(uint64_t ip) const;
 
 private:

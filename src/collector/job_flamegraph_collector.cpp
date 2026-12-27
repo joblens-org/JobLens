@@ -74,15 +74,15 @@ uint64_t tick_ns()
 
 std::shared_ptr<const f::KernelSymbols> core_symbols()
 {
-    // The two optional modes use the same immutable core text table. Drop it
-    // when the last instance stops; don't retain it for a disabled profiler.
+    // Only immutable, non-module kernel text is retained. A failed or
+    // restricted read must not prevent later captures from trying again.
     static std::mutex mutex;
-    static std::weak_ptr<const f::KernelSymbols> cache;
+    static std::shared_ptr<const f::KernelSymbols> cache;
     std::lock_guard guard(mutex);
-    if (auto cached = cache.lock()) return cached;
+    if (cache) return cache;
     std::ifstream kallsyms("/proc/kallsyms");
     auto result = std::make_shared<const f::KernelSymbols>(f::KernelSymbols::read(kallsyms));
-    cache = result;
+    if (kallsyms.eof() && !kallsyms.bad() && !result->empty()) cache = result;
     return result;
 }
 } // namespace

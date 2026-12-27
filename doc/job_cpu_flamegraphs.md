@@ -86,6 +86,13 @@ frame-pointer-enabled userspace produces better stacks. Kernel frames in core
 text use `k:<symbol>` when available. Raw user and kernel virtual addresses are
 never written; failed resolution becomes an explicit unresolved marker.
 
+On-CPU and Off-CPU reuse one kernel text table after the first successful
+read of `/proc/kallsyms`. It is bounded to 300,000 symbols and remains
+in memory until Core exits. Module entries, unreadable tables and masked
+addresses are not cached. Each capture still owns its own probes and
+window. A blocking interval that has not switched back in before the
+deadline can produce `open_interval` even if the probes detach cleanly.
+
 ## Coverage, bounds and diagnostics
 
 This collector needs the existing JobLens kernel tracker/pinned maps and the
