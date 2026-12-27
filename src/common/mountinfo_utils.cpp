@@ -57,34 +57,31 @@ namespace MountInfoUtils {
 MountTable parse(const std::string& content)
 {
     MountTable table;
-    std::istringstream lines(content);
-    std::string line;
+    std::string_view remaining(content);
+    while (!remaining.empty()) {
+        auto line = remaining.substr(0, remaining.find('\n'));
+        remaining.remove_prefix(line.size() + (line.size() < remaining.size()));
+        auto next = [&]() -> std::string_view {
+            constexpr std::string_view spaces = " \t\r\f\v";
+            const auto start = line.find_first_not_of(spaces);
+            if (start == line.npos) return {};
+            line.remove_prefix(start);
+            auto field = line.substr(0, line.find_first_of(spaces));
+            line.remove_prefix(field.size());
+            return field;
+        };
 
-    while (std::getline(lines, line)) {
-        std::istringstream fields(line);
-        std::vector<std::string> tokens;
-        std::string token;
-        while (fields >> token) {
-            tokens.push_back(token);
-        }
-
-        if (tokens.size() < 10) {
-            continue;
-        }
-
-        std::size_t separator = 6;
-        while (separator < tokens.size() && tokens[separator] != "-") {
-            ++separator;
-        }
-
-        if (separator == tokens.size() || separator + 3 >= tokens.size()) {
-            continue;
-        }
-
-        table.push_back(MountEntry{
-            decode_mountinfo_field(tokens[4]),
-            decode_mountinfo_field(tokens[separator + 1]),
-        });
+        // Skip ID, parent, device and root. The separator follows the mount
+        // options and any optional propagation fields.
+        for (int i = 0; i < 4; ++i) next();
+        const auto point = next();
+        next();
+        auto field = next();
+        while (!field.empty() && field != "-") field = next();
+        if (field.empty()) continue;
+        const auto type = next();
+        if (type.empty() || next().empty() || next().empty()) continue;
+        table.push_back({decode_mountinfo_field(point), decode_mountinfo_field(type)});
     }
 
     return table;

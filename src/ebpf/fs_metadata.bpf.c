@@ -26,7 +26,6 @@
 #define FS_META_MAX_JOBS      384   /* Job 上限余量(~300 实际 + 冗余)          */
 #define FS_META_PROCS_PER_JOB 128   /* 单 Job 做元数据操作的进程/线程规模上限   */
 #define FS_META_OP_KINDS      21    /* 元数据操作类型数(= FS_META_MAX)         */
-#define FS_META_USED_BUCKETS  48    /* latency_bucket() 实际使用的桶数(0..47)  */
 /* 明细 map 的稀疏系数: 单进程通常只触发少数几种元数据 op(open/close/getattr/
  * read...), 而非全部 21 种。按每进程活跃 op 种类上限精算, 避免为不存在的
  * {pid,op} 笛卡尔组合过度预分配内核内存(HASH map 按 max_entries 预分配)。 */
@@ -63,6 +62,7 @@ struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, struct fs_meta_key);
     __type(value, struct fs_meta_stat);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __uint(max_entries, FS_META_MAX_JOBS * FS_META_PROCS_PER_JOB * FS_META_OPS_PER_PROC);
 } fs_meta_stat SEC(".maps");
 
@@ -70,17 +70,11 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, struct fs_meta_job_key);
-    __type(value, struct fs_meta_stat);
+    __type(value, struct fs_meta_totals);
     __uint(max_entries, FS_META_MAX_JOBS * FS_META_OP_KINDS);
 } fs_meta_job_stat SEC(".maps");
 
-/* 时延直方图：key={job_id,op,bucket}，value=count（累积） */
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __type(key, struct fs_meta_latency_key);
-    __type(value, u64);
-    __uint(max_entries, FS_META_MAX_JOBS * FS_META_OP_KINDS * FS_META_USED_BUCKETS);
-} fs_meta_latency_hist SEC(".maps");
+static const struct fs_meta_totals empty_job_op = {};
 
 /* 逐级解析归属 JobID：先查 pid2job；miss 则查 cgroup2job。
  * 注意: pid2job 的繁衍(回写)统一由 job_pid_track 的 fork hook 负责, 本处只读, 不回写。 */
@@ -128,24 +122,6 @@ static __always_inline void apply_meta(struct fs_meta_stat *stat, ssize_t ret, u
     stat->last_timestamp_ns = bpf_ktime_get_ns();
 }
 
-/* 记录时延桶：key={job_id,op,bucket}，计数累加 */
-static __always_inline void record_meta_latency(u64 job_id, u32 op, u64 lat_ns)
-{
-    if (lat_ns == 0) return;
-    struct fs_meta_latency_key lk = {
-        .job_id = job_id,
-        .op     = op,
-        .bucket = latency_bucket(lat_ns),
-    };
-    u64 one = 1;
-    u64 *cnt = bpf_map_lookup_elem(&fs_meta_latency_hist, &lk);
-    if (cnt) {
-        __sync_fetch_and_add(cnt, 1);
-    } else {
-        bpf_map_update_elem(&fs_meta_latency_hist, &lk, &one, BPF_ANY);
-    }
-}
-
 /* 明细 + Job 级双累加 + 时延桶：短命进程无法被用户态按 pid 枚举，
  * 但在内核侧按 {job_id,op} 汇总，summary 仍可 O(1) 读取。 */
 static __always_inline void account_meta(u64 selection, u64 job_id, u32 pid, u32 op, ssize_t ret, u64 enter_ns)
@@ -156,32 +132,34 @@ static __always_inline void account_meta(u64 selection, u64 job_id, u32 pid, u32
         lat_ns = now - enter_ns;
     }
 
+    struct fs_meta_job_key jkey = {.job_id = job_id, .op = op};
+    struct fs_meta_totals *job = bpf_map_lookup_elem(&fs_meta_job_stat, &jkey);
+    if (!job) {
+        bpf_map_update_elem(&fs_meta_job_stat, &jkey, &empty_job_op, BPF_NOEXIST);
+        job = bpf_map_lookup_elem(&fs_meta_job_stat, &jkey);
+        if (!job) return;
+    }
+
     if (selection & JOBLENS_IO_DETAILS) {
         /* 1. 明细累加器 {job_id,pid,op} */
         struct fs_meta_key key = {.job_id = job_id, .pid = pid, .op = op};
         struct fs_meta_stat *stat = bpf_map_lookup_elem(&fs_meta_stat, &key);
         if (!stat) {
             struct fs_meta_stat init = {};
-            bpf_map_update_elem(&fs_meta_stat, &key, &init, BPF_ANY);
+            bpf_map_update_elem(&fs_meta_stat, &key, &init, BPF_NOEXIST);
             stat = bpf_map_lookup_elem(&fs_meta_stat, &key);
-            if (!stat) return;
         }
-        apply_meta(stat, ret, lat_ns);
+        if (stat)
+            apply_meta(stat, ret, lat_ns);
+        else
+            __sync_fetch_and_add(&job->detail_drops, 1);
     }
 
-    /* 2. Job 级累加器 {job_id,op} */
-    struct fs_meta_job_key jkey = {.job_id = job_id, .op = op, ._pad = 0};
-    struct fs_meta_stat *jstat = bpf_map_lookup_elem(&fs_meta_job_stat, &jkey);
-    if (!jstat) {
-        struct fs_meta_stat init = {};
-        bpf_map_update_elem(&fs_meta_job_stat, &jkey, &init, BPF_ANY);
-        jstat = bpf_map_lookup_elem(&fs_meta_job_stat, &jkey);
-        if (!jstat) return;
-    }
-    apply_meta(jstat, ret, lat_ns);
-
-    /* 3. 时延直方图 {job_id,op,bucket} */
-    record_meta_latency(job_id, op, lat_ns);
+    apply_meta(&job->counters, ret, lat_ns);
+    u32 bucket = latency_bucket(lat_ns);
+    barrier_var(bucket);
+    if (lat_ns && bucket < FS_META_USED_BUCKETS)
+        __sync_fetch_and_add(&job->hist[bucket], 1);
 }
 
 static __always_inline int begin_meta(u32 op)

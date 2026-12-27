@@ -13,6 +13,7 @@
  * limitations under the License. */
 #include "collector/new_io_usage_collector.hpp"
 #include "collector/monitor_io_trace.hpp"
+#include <algorithm>
 #include "core/output_context.hpp"
 #include "common/mountinfo_utils.hpp"
 #include "common/procfs.hpp"
@@ -145,7 +146,12 @@ bool NewIOUsageCollector::init_ebpf(){
                                                monitor_io::validateTracepoints);
     spdlog::info("NewIOUsageCollector: eBPF load completed loaded={} links={}",
                  bpf_obj_ != nullptr, bpf_links_.size());
-    return bpf_obj_ && selection_.bind(bpf_obj_);
+    auto* totals = bpf_obj_ ? bpf_object__find_map_by_name(bpf_obj_, jobstat_map_name.c_str()) : nullptr;
+    if (!totals || bpf_map__value_size(totals) != sizeof(job_io_totals)) {
+        spdlog::error("NewIOUsageCollector: incompatible job_stat; install matching BPF objects");
+        return false;
+    }
+    return selection_.bind(bpf_obj_);
 }
 
 void NewIOUsageCollector::deinit_ebpf(){
@@ -263,39 +269,38 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
 
     // pid2job / cgroup2job 由 JobRegistry + 内核 fork/exit hook 统一维护, 本处只读。
 
-    // 2. Job 级总量（权威，含短命进程）
-    if (auto js = EbpfCommon::lookup_hashmap_elem<uint64_t, rw_stat>(bpf_obj_, jobstat_map_name, job.JobID)){
-        result.job_total.rchar = js->read_bytes;
-        result.job_total.wchar = js->write_bytes;
-        result.job_total.syscr = js->read_count;
-        result.job_total.syscw = js->write_count;
-        result.job_total.read_mean = js->read_mean;
-        result.job_total.write_mean = js->write_mean;
-        result.job_total.read_variance = js->read_variance;
-        result.job_total.write_variance = js->write_variance;
-    } else {
+    // One map read supplies both totals and all populated latency bins.
+    const auto totals = EbpfCommon::lookup_hashmap_elem<uint64_t, job_io_totals>(
+        bpf_obj_, jobstat_map_name, job.JobID);
+    if (totals) {
+        const auto& io = totals->io;
+        result.job_total.rchar = io.read_bytes;
+        result.job_total.wchar = io.write_bytes;
+        result.job_total.syscr = io.read_count;
+        result.job_total.syscw = io.write_count;
+        result.job_total.read_mean = io.read_mean;
+        result.job_total.write_mean = io.write_mean;
+        result.job_total.read_variance = io.read_variance;
+        result.job_total.write_variance = io.write_variance;
+        std::copy_n(totals->read_hist, IO_USED_BUCKETS, result.job_latency.read_hist);
+        std::copy_n(totals->write_hist, IO_USED_BUCKETS, result.job_latency.write_hist);
+        result.detail_loss = totals->detail_drops != 0;
+        if (result.detail_loss) result.data_quality = "partial";
+    }
+    // EOF and failures contribute latency but not a successful byte count.
+    if (!totals || (!totals->io.read_count && !totals->io.write_count)) {
         result.data_quality = "partial";
         result.counter_state = "unavailable";
     }
 
-    // 3. 时延直方图（64 桶 × 读/写 逐桶查询）
-    for (uint32_t b = 0; b < LATENCY_BUCKETS; ++b){
-        struct latency_key rk = {.job_id = job.JobID, .bucket = b, .is_write = 0};
-        if (auto v = EbpfCommon::lookup_hashmap_elem<latency_key, u64>(bpf_obj_, latency_map_name, rk))
-            result.job_latency.read_hist[b] = *v;
-        struct latency_key wk = {.job_id = job.JobID, .bucket = b, .is_write = 1};
-        if (auto v = EbpfCommon::lookup_hashmap_elem<latency_key, u64>(bpf_obj_, latency_map_name, wk))
-            result.job_latency.write_hist[b] = *v;
-    }
-
-    // 4. 刷新周期缓存 + 聚合进程/文件
-    const bool fresh_dump = refresh_dump_cache_if_needed(force_dump);
-    result.window_state = fresh_dump ? "fresh" : (dump_cache_valid_ ? "cached" : "partial");
-    if (!dump_cache_valid_) result.data_quality = "partial";
+    result.window_state = "fresh";
     std::unordered_map<pid_t, bool> pid_liveness;
-    // Only completed samples authorize deletion. Rebuild the cache before
-    // aggregation if cleanup removed data returned by an earlier sample.
-    if (cleanup_dead_pids(job.JobID, pid_liveness, fresh_dump)) refresh_dump_cache_if_needed();
+    if (include_process_details) {
+        const bool fresh_dump = refresh_dump_cache_if_needed(force_dump);
+        if (!fresh_dump) result.window_state = dump_cache_valid_ ? "cached" : "partial";
+        if (!dump_cache_valid_) result.data_quality = "partial";
+        if (cleanup_dead_pids(job.JobID, pid_liveness, fresh_dump)) refresh_dump_cache_if_needed();
+    }
     std::unordered_map<pid_t, std::optional<MountInfoUtils::MountTable>> mount_tables;
     std::unordered_map<pid_t, DeadFds> dead_snapshots;
     IoAggregationStatus io_status;
@@ -306,7 +311,6 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
         if (inserted) alive_it->second = Utils::is_process_running(pid);
         if (!alive_it->second)
             dead_snapshots[pid][{dump_keys_[i].start_boottime_ns, dump_keys_[i].fd}] = dump_vals_[i];
-        if (!include_process_details) continue;
 
         // 进程级聚合（含短命进程）
         u32 fd = dump_keys_[i].fd;
@@ -320,10 +324,6 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
         // 文件级聚合（仅存活进程能 fd→path；短命进程死后无法反查文件路径）。
         // fd→path 反查（mountinfo/readlink）是明细路径的主要开销，受开关控制。
         if (proc.alive){
-            auto mount_table_it = mount_tables.find(pid);
-            if (mount_table_it == mount_tables.end()) {
-                mount_table_it = mount_tables.emplace(pid, MountInfoUtils::read_for_pid(pid)).first;
-            }
             std::string fdpath = "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(fd);
             char buf[512];
             ssize_t n = ::readlink(fdpath.c_str(), buf, sizeof(buf) - 1);
@@ -331,6 +331,10 @@ JobIOStat NewIOUsageCollector::sample_job(const Job& job, bool force_dump){
                 buf[n] = '\0';
                 std::string path(buf);
                 if (!path.empty() && path[0] == '/'){
+                    auto mount_table_it = mount_tables.find(pid);
+                    if (mount_table_it == mount_tables.end()) {
+                        mount_table_it = mount_tables.emplace(pid, MountInfoUtils::read_for_pid(pid)).first;
+                    }
                     // Never query target metadata: AFS authentication may block collection.
                     std::string mount_point;
                     std::string fs_type;
@@ -646,7 +650,7 @@ std::optional<NewIOUsageCollector::StreamFrame> NewIOUsageCollector::sample_stre
     // it once; a repeat of our own snapshot inside the TTL is not a new sample.
     persistent = sample_job(job, state.sampled != dump_end_);
     const long hz = ::sysconf(_SC_CLK_TCK);
-    if (!include_process_details || !dump_cache_valid_ || dump_end_ <= state.sampled ||
+    if (!include_process_details || persistent.detail_loss || !dump_cache_valid_ || dump_end_ <= state.sampled ||
         last_dump_time_ < begin || hz <= 0 || 1000000000L % hz) {
         state.members.clear();
         return std::nullopt;

@@ -412,7 +412,13 @@ access. Per-fd `path`/`mount_point` are emitted only when
 - Output dimensions: Job-level totals (`job_total`), read/write latency histograms, per-process detail (including short-lived processes), and per-file detail with per-process breakdown — the latter two only when `include_process_details=true`
 - `include_process_details=false` also skips fd→path resolution (mountinfo/readlink/stat), the dominant user-space cost of the detail path
 - With details disabled, the I/O probes skip per-process and per-FD updates in
-  the kernel. Job totals and latency buckets still include short-lived processes.
+  the kernel and skip userspace detail scans. Job totals and latency buckets
+  still include short-lived processes.
+
+Both I/O monitors store latency bins alongside job counters in private maps.
+The output still has 64 bins. Upgrade Core and its BPF objects together.
+Detail entries are allocated on demand. A failed detail allocation marks the
+cumulative job document partial without dropping its job-level counters.
 
 ---
 
