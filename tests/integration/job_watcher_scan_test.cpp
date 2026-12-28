@@ -60,6 +60,13 @@
 
 namespace fs = std::filesystem;
 
+struct JobRegistryNamespaceTestAccess {
+    static void forkHint(JobRegistry& registry, uint64_t id, pid_t child)
+    {
+        registry.attributionJobAddPid(id, child);
+    }
+};
+
 namespace {
 
 constexpr std::int64_t kFakeNowMs = 1700000000123LL;
@@ -2030,6 +2037,39 @@ std::optional<JobRecord> nested_step_record(JobRegistry& registry)
     return registry.jobRecordByKey(*key);
 }
 
+void slurm_fork_refreshes_only_bound_step(const Fixture& shared)
+{
+    Fixture fixture;
+    make_nested_step(fixture, shared, "slurm-fork");
+    SlurmJobWatcher source(fixture_options(fixture, ""), fixture.slurmd.string());
+    JobRegistry registry(slurm_registry_options(fixture, source));
+    set_registry_slurm_environment(registry, fixture);
+    const auto initial = nested_step_record(registry);
+    check(initial && initial->job.execution.cgroup_scope, "missing initial step binding");
+    const auto last_scan = source.health().last_scan_start_ms;
+    const auto id = initial->job.JobID;
+    // Inherited attribution is only a hint: another step and a child already
+    // gone must not be added, even in the same burst as a genuine new member.
+    make_process(fixture.proc, 5680, "child", 5610, 8480, {}, kNestedStep + "/user/task_0");
+    make_cgroup(fixture.cgroup, kNestedStep + "/user/task_0", {5610, 5680});
+    for (auto pid : {5630, 5681, 5680, 5680})
+        JobRegistryNamespaceTestAccess::forkHint(registry, id, pid);
+    auto expected = kStepMembers;
+    expected.push_back({5680, 8480, kFixtureBoot});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        auto row = nested_step_record(registry);
+        check(row && row->job.JobID == id && row->job.execution.cgroup_scope == initial->job.execution.cgroup_scope,
+              "fork changed execution or step binding");
+        const auto& members = pid_identities_of(row->job);
+        if (members == expected) break;
+        check(members == kStepMembers, "fork hint published unverified or foreign PID");
+        check(std::chrono::steady_clock::now() < deadline, "fork waited for periodic reconciliation");
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(source.health().last_scan_start_ms == last_scan, "fork triggered a full discovery scan");
+}
+
 void slurm_registry_refresh_rechecks_migration_and_reuse(const Fixture& shared)
 {
     Fixture fixture;
@@ -2390,6 +2430,7 @@ int main(int argc, char** argv)
             void (*run)(const Fixture&);
         };
         const Test tests[] = {
+            {"slurm_fork_refreshes_only_bound_step", slurm_fork_refreshes_only_bound_step},
             {"condor_pass_finds_fixture_job", condor_pass_finds_fixture_job},
             {"condor_incomplete_observations_are_not_published",
              condor_incomplete_observations_are_not_published},

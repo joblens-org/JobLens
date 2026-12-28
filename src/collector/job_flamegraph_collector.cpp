@@ -134,7 +134,9 @@ public:
     bool valid() const noexcept override { return kernel_->live(); }
     void revoke() noexcept override { kernel_->revoke(); }
     bool release() noexcept override { return kernel_->release_links(); }
-    uint64_t issues() const noexcept override { return faults_; }
+    uint64_t issues() const noexcept override {
+        return faults_ | (kernel_->fork_seen() ? PROFILE_ISSUE_MEMBERSHIP_UNCERTAIN : 0);
+    }
 
     Batch drain(bool final, bool periodic) override {
         seen_ = 0;

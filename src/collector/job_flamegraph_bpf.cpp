@@ -170,7 +170,8 @@ KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
     bpf_object__for_each_program(prog, obj) {
         const std::string_view name(bpf_program__name(prog));
         const bool regular = oncpu ? name == "jf_oncpu" : name == "jf_switch" || name == "jf_exit";
-        const bool load = regular || (timed && (name == "jf_session_exec" || name == "jf_session_exit"));
+        const bool load = regular || (timed && (name == "jf_session_exec" || name == "jf_session_exit" ||
+                                                name == "jf_session_fork"));
         check(bpf_program__set_autoload(prog, load), "select flamegraph BPF hooks");
     }
     if (oncpu) {
@@ -207,7 +208,7 @@ KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
             bpf_map__value_size(control) != sizeof(jf_session_control) || bpf_map__max_entries(control) != 1 ||
             !(bpf_map__map_flags(control) & BPF_F_MMAPABLE))
             throw std::runtime_error("incompatible flamegraph capture control layout");
-        const jf_session_control closed{1, 0, 0, 0};
+        const jf_session_control closed{1, 0, 0, 0, 0};
         const int fd = map_fd("jf_session_ctl");
         check(bpf_map_update_elem(fd, &zero, &closed, BPF_EXIST), "initialize timed flamegraph gate");
         const long page = sysconf(_SC_PAGESIZE);
@@ -241,7 +242,7 @@ KernelCapture::KernelCapture(const Options& options, uint64_t ns_per_tick,
         }
     }
     if (timed) {
-        for (const char* name : {"jf_session_exec", "jf_session_exit"})
+        for (const char* name : {"jf_session_exec", "jf_session_exit", "jf_session_fork"})
             p.links.push_back(link_for(bpf_program__attach(required_program(name)), "attach capture lifecycle hook"));
     }
 }
@@ -325,6 +326,11 @@ bool KernelCapture::verified(const Job& job) const
         if (bpf_map_lookup_elem(impl_->cgroup_job, &*id, &owner) == 0 && owner != job.JobID) return false;
     }
     return true;
+}
+
+bool KernelCapture::fork_seen() const noexcept
+{
+    return impl_->ctl && __atomic_load_n(&impl_->ctl->fork_seen, __ATOMIC_SEQ_CST);
 }
 
 bool KernelCapture::pending() const

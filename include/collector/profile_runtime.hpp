@@ -64,6 +64,7 @@ public:
     // Bounded capture producers: prepare off the registry lock, then arm
     // the already verified attachment under the execution fence.
     void prepare(const Job&) const;
+    void watchForks();
     bool armTimed(uint64_t duration_ns) noexcept;
     uint64_t beginEarliest() const noexcept;
     uint64_t beginLatest() const noexcept;

@@ -259,7 +259,7 @@ public:
     joblens::profile::Error withProfileExecution(
         const joblens::profile::Source& source,
         const std::function<joblens::profile::Error()>& publish,
-        const Job* frozen_membership = nullptr) const;
+        const Job* frozen_membership = nullptr, bool arming = false) const;
     std::shared_ptr<joblens::profile::StreamWriter> profileWriter() const;
 
     // --- Collection runtime seam ------------------------------------------
@@ -482,6 +482,10 @@ private:
     // a projection or a snapshot copy. Mutations publish under it briefly
     // after their durable commit; reads take it shared.
     mutable std::shared_mutex records_mtx_;
+    // One hint per job, never a queue of unverified PIDs. Both sets are
+    // protected by records_mtx_ so arming cannot race a pending refresh.
+    std::set<uint64_t> fork_pending_, fork_checking_;
+    void refreshForkedJobs();
     std::shared_ptr<joblens::capture::CaptureSessions> profile_sessions_; // guarded by records_mtx_
     std::weak_ptr<joblens::profile::StreamWriter> profile_writer_;  // guarded by records_mtx_
     std::string profile_db_uuid_;  // immutable after open

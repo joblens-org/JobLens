@@ -325,7 +325,10 @@ static int testKernel(const char* path, bool object_identity, bool stack)
         const auto name = std::string_view(bpf_program__name(program));
         const bool shared_exit = name == "io_shared_stack" || name == "io_shared_exit";
         const bool per_op_exit = name.find("io_stack_") == 0 || name.find("io_exit_") == 0;
-        if ((shared_exit && (!shared || name != (stack ? "io_shared_stack" : "io_shared_exit"))) ||
+        // This fixture uses an untimed gate (deadline_ns == 0). Only timed
+        // BankProducer captures attach the fork coverage hook.
+        if (name == "profile_fork" ||
+            (shared_exit && (!shared || name != (stack ? "io_shared_stack" : "io_shared_exit"))) ||
             (per_op_exit && shared) || (!object_identity && name.find("io_vfs_") == 0) ||
             (!stack && name.find("io_stack_") == 0) || (stack && name.find("io_exit_") == 0)) {
             check(bpf_program__set_autoload(program, false) == 0, "disable unselected program variant explicitly");

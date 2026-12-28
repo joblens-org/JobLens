@@ -181,7 +181,7 @@ BpfCapture::BpfCapture(const Job& job, uint64_t generation, std::string_view fil
     bpf_program* p = nullptr;
     bpf_object__for_each_program(p, object) {
         std::string_view name(bpf_program__name(p));
-        const bool used = name == "profile_exec" || name == "profile_exit" ||
+        const bool used = name == "profile_exec" || name == "profile_exit" || name == "profile_fork" ||
                           std::find(programs.begin(), programs.end(), name) != programs.end();
         if (int err = bpf_program__set_autoload(p, used); err != 0) {
             throw CaptureError("unsupported", "could not select BPF programs: " + std::to_string(err));
@@ -255,6 +255,11 @@ void BpfCapture::prepare(const Job& job) const
             }
         }
     }
+}
+
+void BpfCapture::watchForks()
+{
+    addLink(bpf_program__attach(program("profile_fork")));
 }
 
 void BpfCapture::start() noexcept

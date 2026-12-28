@@ -24,6 +24,7 @@
 #define PROFILE_ISSUE_ABI (1ull << 3)
 #define PROFILE_ISSUE_OVERFLOW (1ull << 4)
 #define PROFILE_ISSUE_CENSORED (1ull << 5)
+#define PROFILE_ISSUE_MEMBERSHIP_UNCERTAIN (1ull << 6)
 
 struct profile_expected_member {
     u64 job_id;
@@ -54,6 +55,7 @@ static inline int profile_cookie_matches(u32 slot, u64 cookie)
 #ifdef __VMLINUX_H__
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -232,6 +234,20 @@ static __always_inline void profile_invalidate_member(void)
             __sync_lock_test_and_set(&c->live, 2);
         }
     }
+}
+
+/* The child can be gone before userspace sees either event. Remember the
+ * fork locally, independently of pid2job and the shared event ring. Only
+ * the registry can verify whether the child belongs to this execution. */
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(profile_fork, struct task_struct *parent, struct task_struct *child)
+{
+    if (child->pid != child->tgid || !profile_birth_member(parent->tgid))
+        return 0;
+    struct profile_control *c = profile_control_get();
+    if (c && profile_load(&c->live) == 1 && bpf_ktime_get_ns() < profile_load(&c->deadline_ns))
+        __sync_fetch_and_or(&c->issues, PROFILE_ISSUE_MEMBERSHIP_UNCERTAIN);
+    return 0;
 }
 
 SEC("tracepoint/sched/sched_process_exec")

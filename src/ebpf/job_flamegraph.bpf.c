@@ -2,6 +2,7 @@
 #include "ebpf/vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
+#include <bpf/bpf_tracing.h>
 #include "ebpf/job_pid_track.h"
 #include "ebpf/job_flamegraph.h"
 
@@ -163,7 +164,7 @@ static __always_inline void emit_sample(const struct jf_sample *s, __u64 begin_n
     bpf_ringbuf_submit(record, BPF_RB_NO_WAKEUP);
 }
 
-static __always_inline void invalidate_session_member(struct jf_session_control *ctl)
+static __always_inline void session_member_event(struct jf_session_control *ctl, bool forked)
 {
     if (!ctl || !ctl->mode) return;
     __u32 zero = 0;
@@ -174,16 +175,30 @@ static __always_inline void invalidate_session_member(struct jf_session_control 
     if (cfg && cfg->ns_per_tick && verified && verified->member_epoch == JF_SESSION_EPOCH &&
         verified->start_ticks == BPF_CORE_READ(task, group_leader, start_boottime) / cfg->ns_per_tick) {
         __u64 deadline = jf_load(&ctl->deadline_ns);
+        if (forked) {
+            if (jf_load(&ctl->live) == 1 && bpf_ktime_get_ns() < deadline)
+                __sync_lock_test_and_set(&ctl->fork_seen, 1);
+            return;
+        }
         if (!deadline || bpf_ktime_get_ns() < deadline) JF_LOSS(JF_SESSION_COOKIE, censored);
         __sync_lock_test_and_set(&ctl->live, 2);
     }
+}
+
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(jf_session_fork, struct task_struct *parent, struct task_struct *child)
+{
+    (void)parent;
+    if (child->pid == child->tgid)
+        session_member_event(session_control(), true);
+    return 0;
 }
 
 SEC("tp/sched/sched_process_exec")
 int jf_session_exec(void *ctx)
 {
     (void)ctx;
-    invalidate_session_member(session_control());
+    session_member_event(session_control(), false);
     return 0;
 }
 
@@ -192,7 +207,7 @@ int jf_session_exit(void *ctx)
 {
     (void)ctx;
     __u64 id = bpf_get_current_pid_tgid();
-    if ((__u32)id == (id >> 32)) invalidate_session_member(session_control());
+    if ((__u32)id == (id >> 32)) session_member_event(session_control(), false);
     return 0;
 }
 
