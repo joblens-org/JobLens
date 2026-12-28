@@ -81,7 +81,7 @@ std::optional<std::string> JobRegistry::verifiedProfileExecution(const JobRecord
 joblens::profile::Error JobRegistry::withProfileExecution(
     const joblens::profile::Source& source,
     const std::function<joblens::profile::Error()>& publish,
-    const Job* frozen_membership) const {
+    const Job* frozen_membership, bool arming) const {
     using joblens::profile::Error;
     // Probe /proc outside the records lock, then fence publication with the
     // same lock that publishes retirement/replacement. Changes to selection
@@ -99,6 +99,12 @@ joblens::profile::Error JobRegistry::withProfileExecution(
     if (current == records_.end() || current->second.state == RecordState::Closing) return Error::Expired;
     if (!sameRecordExecution(*snapshot, current->second)) return Error::ExecutionMismatch;
     if (!may_stream(current->second)) return Error::ExecutionUnverified;
+    // An existing window has its own fork coverage guard. A new window
+    // cannot rely on that guard for children born before it was attached.
+    if (arming && (fork_pending_.count(source.job_id) || fork_checking_.count(source.job_id) ||
+                   (current->second.job.execution.cgroup_scope &&
+                    !current->second.job.execution.pid_identities_authoritative)))
+        return Error::ExecutionUnverified;
     if (frozen_membership && pid_identities_of(current->second.job) != pid_identities_of(*frozen_membership))
         return Error::ExecutionMismatch;
     return publish();

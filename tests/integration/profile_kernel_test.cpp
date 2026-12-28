@@ -80,7 +80,11 @@ struct Worker {
         struct iovec command{&c, 1};
         while (readv(p.command[0], &command, 1) == 1) {
             if (c == 'Q') _exit(0);
-            if (c == 'P') {
+            if (c == 'K') {
+                const auto child = fork();
+                if (!child) _exit(0);
+                if (child < 0 || waitpid(child, nullptr, 0) != child) _exit(16);
+            } else if (c == 'P') {
                 struct rusage usage{};
                 for (unsigned i = 0; i < p.count; ++i) {
                     if (syscall(SYS_getrusage, RUSAGE_SELF, &usage) != 0) _exit(3);
@@ -297,6 +301,22 @@ void runPoint(const Job& job, const Worker& target, const Worker& other, const j
     check(probe_fds() == initial_fds, "removal alone leaked BPF/perf resources");
     handle.deinit();
 }
+void runTransientFork(const Job& job, const Worker& target, const Worker& other)
+{
+    using namespace joblens::capture;
+    const auto presets = configuredPresets(json::object());
+    const auto& point = presets.at("point-getrusage");
+    auto probe = point.create(job, 1);
+    check(probe->arm(5000000000ULL), "arm fork coverage test");
+    other.run('K');
+    target.run('F'); // creates threads, not new TGIDs
+    check(probe->valid() && !probe->issues(), "neighbor fork or thread tainted capture");
+    target.run('K'); // child has exited before any userspace membership check
+    check(probe->valid() && probe->issues() == 64, "transient fork lost or blindly revoked capture");
+    probe->revoke();
+    check(probe->release(), "release after fork");
+}
+
 void runIoPreset(const Job& job, const Worker& target, const Worker& other, bool summary)
 {
     using namespace joblens::capture;
@@ -644,6 +664,7 @@ int main(int argc, char** argv)
             runSelection(job, neighbour, target, other, false, details);
             runSelection(job, neighbour, target, other, true, details);
         }
+        runTransientFork(job, target, other);
         auto syscall = json{{"group_by", "member"}, {"target", {{"kind", "syscall"}, {"name", "getrusage"}}}};
         runPoint(job, target, other, syscall, 'P', 200);
         std::cout << "PASS profile kernel syscall: 200 own, 0 neighbour, valid zero, NDJSON parity, closed probes\n";

@@ -31,6 +31,7 @@ public:
     bool arm(uint64_t deadline_ns) noexcept;
     void revoke() noexcept;
     bool live() const noexcept;
+    bool fork_seen() const noexcept;
     bool quiet() const noexcept;
     bool verified(const Job&) const;
     bool pending() const;

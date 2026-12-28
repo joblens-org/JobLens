@@ -9,7 +9,9 @@
 namespace joblens::capture {
 class BankProducer : public Producer, public WindowRotation {
 public:
-    explicit BankProducer(std::shared_ptr<::profile::BpfCapture> probe) : probe_(std::move(probe)) {}
+    explicit BankProducer(std::shared_ptr<::profile::BpfCapture> probe) : probe_(std::move(probe)) {
+        probe_->watchForks();
+    }
     bool arm(uint64_t ns) noexcept override { return probe_->armTimed(ns); }
     Bounds bounds() const noexcept override {
         return {probe_->beginEarliest(), probe_->beginLatest(), probe_->deadline()};

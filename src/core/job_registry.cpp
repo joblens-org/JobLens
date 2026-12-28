@@ -1424,6 +1424,44 @@ bool JobRegistry::reconcileNow() {
     return runPass(true, /*wait=*/true);
 }
 
+void JobRegistry::refreshForkedJobs() {
+    // Serialize with ordinary scans, but never wait for one or turn a burst
+    // of child processes into a machine-wide discovery/checkpoint pass.
+    std::unique_lock pass(pass_mtx_, std::try_to_lock);
+    if (!pass) return;
+    {
+        std::unique_lock lock(records_mtx_);
+        if (fork_checking_.empty()) fork_checking_.swap(fork_pending_);
+    }
+    // New arrivals (even for a job currently being read) stay in pending
+    // until this round finishes. Limit work per turn for shutdown and scans.
+    for (unsigned n = 0; n < 16; ++n) {
+        uint64_t id;
+        {
+            std::shared_lock lock(records_mtx_);
+            if (fork_checking_.empty()) break;
+            id = *fork_checking_.begin();
+        }
+        const auto record = ownRecord(id);
+        if (record && record->state == RecordState::Active) {
+            try {
+                Job job = record->job;
+                if (auto* adapter = namespaceAdapterOf(job)) {
+                    auto evidence = adapter->refreshFacts(job, process_probe_, cgroup_probe_);
+                    // Normal merge fences execution identity and read order.
+                    // A fork hint is never evidence for retiring a job.
+                    applyRefreshedRecord(*record, std::move(job), evidence);
+                }
+            } catch (const std::exception& error) {
+                noteHeartbeatError("fork membership refresh failed for JobID " +
+                                   std::to_string(id) + ": " + error.what());
+            }
+        }
+        std::unique_lock lock(records_mtx_);
+        fork_checking_.erase(id);
+    }
+}
+
 void JobRegistry::heartbeatLoop() {
     {
         std::lock_guard<std::mutex> lock(hb_mtx_);
@@ -1433,6 +1471,7 @@ void JobRegistry::heartbeatLoop() {
         std::chrono::milliseconds(static_cast<long long>(reconcile_interval_sec_) * 1000);
     const auto slice = std::chrono::milliseconds(kWaitSliceMs);
     auto next_full = std::chrono::steady_clock::now() + interval;
+    auto next_forks = std::chrono::steady_clock::now();
 
     std::unique_lock<std::mutex> lock(hb_mtx_);
     while (!hb_stopping_) {
@@ -1443,6 +1482,13 @@ void JobRegistry::heartbeatLoop() {
         hb_wake_ = false;
         if (hb_stopping_) break;
 
+        if (std::chrono::steady_clock::now() >= next_forks) {
+            lock.unlock();
+            refreshForkedJobs();
+            lock.lock();
+            if (hb_stopping_) break;
+            next_forks = std::chrono::steady_clock::now() + slice;
+        }
         const bool due = std::chrono::steady_clock::now() >= next_full;
         bool rescan = false;
         if (!due) {
@@ -2024,7 +2070,12 @@ void JobRegistry::attributionJobAddPid(uint64_t job_id, pid_t pid) {
     {
         std::unique_lock lg(records_mtx_);
         const auto it = records_.find(job_id);
-        if (it == records_.end() || it->second.job.execution.cgroup_scope) return;
+        if (it == records_.end() || it->second.state != RecordState::Active) return;
+        // A step binding is authoritative. Never admit or revoke based on
+        // inherited pid2job alone; re-read that step on the next heartbeat.
+        // Unscoped jobs also need birth identities for the next capture.
+        fork_pending_.insert(job_id);
+        if (it->second.job.execution.cgroup_scope) return;
         auto& pid_identities = it->second.job.execution.pid_identities;
         const bool known = std::any_of(
             pid_identities.begin(), pid_identities.end(),
@@ -3165,6 +3216,8 @@ void JobRegistry::eraseRecordLocked(uint64_t id) {
             identity_index_.erase(idx);
     }
     retireProfileLocked(it->second, nullptr);
+    fork_pending_.erase(id);
+    fork_checking_.erase(id);
     records_.erase(it);
 }
 

@@ -397,7 +397,7 @@ private:
             r.next_report = r.started + second; r.next_check = r.started + second / 4;
             r.probe = std::move(probe); r.phase = Phase::Running;
             return Error::None;
-        }, &*r.frozen);
+        }, &*r.frozen, /*arming=*/true);
         if (armed != Error::None) {
             if (!failure) {
                 if (armed == Error::Unavailable) failure = "registry_unavailable";

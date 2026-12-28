@@ -229,6 +229,12 @@ reason. No startup failure is a measurement of zero activity.
 
 The kernel admission deadline is `CLOCK_MONOTONIC`. Registry retirement or a
 change to the bound member set revokes admission without waiting for a reader.
+An inherited PID mapping is a hint, not proof of step membership. Fork hints
+are coalesced by job and serviced on the maintenance heartbeat, independently
+of the periodic full scan. A bound step is re-read before publishing a change.
+Arming can fail with `execution_unverified` while that check is outstanding
+or the bound step membership is incomplete. Re-read the execution before
+requesting another capture.
 A stopped or ended capture can be read by its own capture ID after the job exits. Reattach creates a separate
 capture ID and sequence, even on the same execution. The log is kept in Core RAM
 for up to five minutes after sealing, not persisted across Core restarts. Core
@@ -237,7 +243,14 @@ captures), and 64 records of at most 64 KiB each per capture. A terminal receipt
 complete coverage: inspect `coverage_state`, `tail_complete`, and `released`.
 Probe failure, job exit, and incomplete final drains can leave partial or
 unobserved results. `kernel_quality_flags` is a decimal string: low bits are the
-common probe flags, bit 16 reports producer/sample coverage loss, bit 17 an
+common probe flags. Bit 6 (`64`, `membership_uncertain`) means a verified
+member spawned a new process during this window. The child is **not** added
+to the frozen set. Even a child that exits before the registry refresh can
+make coverage partial. The flag is conservative: it does not prove that the
+child stayed in the step or executed any particular operation. Creating a
+thread in an existing TGID does not set it. An absent flag is not proof of
+complete process-tree coverage (for example, a pre-window fork or migration).
+Bit 16 reports producer/sample coverage loss, bit 17 an
 unfinished interval, and bit 18 an observation that could not be verified.
 A truncated, omitted, or unresolved sample can make coverage partial even if
 the remaining tail was drained. A censored interval is not synthesized as a

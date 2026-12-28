@@ -79,6 +79,7 @@ struct jf_session_control {
     __u64 live;
     __u64 deadline_ns;
     __u64 writers;
+    __u64 fork_seen;
 };
 
 struct jf_losses {
